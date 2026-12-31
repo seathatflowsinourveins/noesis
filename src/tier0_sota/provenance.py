@@ -2699,6 +2699,9 @@ class L1ReplayAuditV2(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     markout_horizon_ns: PosInt | None
+    # `research.L1_EVENT_ORDER`, stated by an eligible set. Manifests from before 2026-12-31 come
+    # from the other order. They lack this field, so they are refused.
+    event_order: Literal["trade-first"] | None
     order_outcomes: list[L1OrderOutcomeV2]
     gate1_ineligible_reasons: list[str]
     set_gate1_eligible: StrictBool
@@ -2717,6 +2720,8 @@ class L1ReplayAuditV2(BaseModel):
             )
         if self.set_gate1_eligible and self.gate1_ineligible_reasons:
             raise ValueError("replay_audit.set_gate1_eligible=True carries no ineligible reasons")
+        if self.set_gate1_eligible and self.event_order is None:
+            raise ValueError("replay_audit.set_gate1_eligible=True requires its event_order")
         if not self.set_gate1_eligible and not self.gate1_ineligible_reasons:
             raise ValueError("replay_audit: an ineligible set requires its recorded reasons")
         missing = {
@@ -3807,12 +3812,14 @@ def build_l1_replay_audit_v2(receipt: Mapping[str, Any]) -> dict[str, Any]:
         reasons.add(str(set_reason))
     horizons = [o.get("markout_horizon_ns") if isinstance(o, Mapping) else None for o in orders]
     common = horizons[0] if horizons else None
+    eligible = bool(set_ok and all(o["gate1_eligible"] for o in outcomes))
     uniform = bool(horizons) and all(type(h) is int and h >= 1 and h == common for h in horizons)
     return {
         "markout_horizon_ns": common if uniform else None,
+        "event_order": "trade-first" if eligible else None,
         "order_outcomes": outcomes,
         "gate1_ineligible_reasons": [r for r in GATE1_INELIGIBLE_REASONS_V2 if r in reasons],
-        "set_gate1_eligible": bool(set_ok and all(o["gate1_eligible"] for o in outcomes)),
+        "set_gate1_eligible": eligible,
     }
 
 

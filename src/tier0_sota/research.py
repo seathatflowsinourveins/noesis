@@ -485,7 +485,8 @@ def _order_gate1_ineligibility(evidence: Any) -> Gate1IneligibleReason | None:
     # R6 F1: every order must carry its own direction.
     if evidence.get("side") not in ("BUY", "SELL"):
         return "missing_replay_evidence"
-    if evidence["event_order"] != L1_EVENT_ORDER:
+    event_order = evidence["event_order"]
+    if not isinstance(event_order, str) or event_order != L1_EVENT_ORDER:
         return "missing_replay_evidence"
     if evidence["exchange_model"] not in HFTBACKTEST_EXCHANGE_MODELS:
         return "unknown_exchange_model"

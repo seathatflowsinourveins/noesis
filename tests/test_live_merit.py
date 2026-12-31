@@ -4043,6 +4043,20 @@ def test_todays_real_evidence_shape_yields_no_merit(tmp_path: Path) -> None:
     assert found[merit.DOSSIER_FILE] is True and found[merit.STAGE4_FILE] is True
 
 
+def test_a_sealed_manifest_pair_from_the_old_event_order_is_refused() -> None:
+    """Before 2026-12-31 a replay could count shares twice. Its manifests state no event order."""
+    dossier, parent = _dossier(), None
+    assert merit._validate_v2_key_a_dossier(dossier) == (True, None)
+    for manifest in (dossier["fit_manifest"], dossier["holdout_manifest"]):
+        for leg in ("LONG", "SHORT"):
+            del manifest["legs"]["primary"][leg]["l1"]["replay_audit"]["event_order"]
+        manifest["parent_manifest_sha256"] = parent
+        parent = prov.compute_unified_manifest_v2_sha256(manifest)
+        manifest["manifest_sha256"] = parent
+    refused = (False, "UNIFIED_V2_MANIFEST_SCHEMA_INVALID")
+    assert merit._validate_v2_key_a_dossier(dossier) == refused
+
+
 def test_demoted_short_leg_counts_only_rows_decided_after_its_demotion(tmp_path: Path) -> None:
     """The evidence floor is per leg, and for SHORT it covers the live-confirmed rows as well."""
     then = merit._read_evidence(_write_plan(tmp_path / "then", _base_plan()))

@@ -5206,11 +5206,13 @@ def test_r11_p1_1_cache_reuse_binds_direction_horizon_frames_and_preflight() -> 
             out = es(**kw, **supplied)
             assert out["promoted"] is True and fills(out) == (16, 16)
             # A stored result from the old event order states none, or another one.
-            for stated in ({}, {"event_order": "quote-first"}):
+            both = np.array([res.L1_EVENT_ORDER] * 2)
+            for stated in ({}, *({"event_order": x} for x in ("quote-first", np.ma.masked, both))):
                 old = copy.deepcopy(cache)
                 for order in old["LONG"]["order_receipts"] + old["SHORT"]["order_receipts"]:
                     del order["event_order"]
                     order |= stated
+                assert prov.build_l1_replay_audit_v2(old["LONG"])["event_order"] is None
                 out = es(**kw, **{key: old})
                 assert out["promoted"] is False
                 assert set(out["gate1_promotion_ineligible_reason_by_leg"].values()) == {
@@ -5234,6 +5236,13 @@ def test_r11_p1_1_cache_reuse_binds_direction_horizon_frames_and_preflight() -> 
             ),
             validator,
         )
+    # A stored manifest must state the event order too, neither missing nor null.
+    for stated in ({}, {"event_order": None}):
+        doc = _r5_promoted_doc()
+        audit = doc["legs"]["primary"]["LONG"]["l1"]["replay_audit"]
+        assert audit.pop("event_order") == res.L1_EVENT_ORDER
+        audit |= stated
+        _assert_all_four_manifest_interfaces_reject(_r5_reseal(doc), validator)
     # Pre-wall preflight runs before any reuse (lowered synthetic wall, +1 ns past it).
     cache = es(l1_slices=slices, **kw)["l1_markout"]
     wall = max(q["t_ns"].max(), t["t_ns"].max()) + res.FEED_LATENCY_NS + 5
