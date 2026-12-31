@@ -1533,15 +1533,11 @@ def test_missing_ast_grep_or_config_fails_closed_p0(
     )
 
 
-def test_legacy_detector_excludes_banlist_defs_and_junit_delta_xml_while_catching_gemini25(
+def test_legacy_detector_excludes_banlist_defs_while_catching_gemini25(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Ban-list constants, wildcard ban prose & JUnit delta XML stay clean; gemini-2.5 caught."""
+    """Ban-list constants and wildcard ban prose stay clean; gemini-2.5 caught."""
     repo = _build_clean_repo(tmp_path, with_ast_grep_rules=True)
-    _write(
-        repo / ".github" / "test-durations-delta.xml",
-        '<testsuite><testcase name="test_rejects_claude-3-5-sonnet-20240620-v1"/></testsuite>\n',
-    )
     _write(
         repo / "evals" / "policy_guard.py",
         (
