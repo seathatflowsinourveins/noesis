@@ -198,6 +198,13 @@ Rule N shows what the stop would block. Average result per trade after costs, wi
 - **Next question:** the entry. Before costs first trades earn less than their costs of 0.10 R (large stocks) to 0.58 R (small caps). None of the stopping and re-entering rules tested here repairs that.
 - **Not shown:** anything about follow-ups that start later than 30 minutes after the stop-out, rebounds after very large falls (8 to 12%), our scanner's own signals or the three cases in which our live code reverses. The plan lists [the other limits](preregistration-h131.md#what-this-study-cannot-show).
 
+### Added after publication
+
+Two later reviews of other pages led to these notes (31 December 2026). They change no figure and no verdict.
+
+- **Funds inside "Small-cap gap":** 373 of its 2,931 first trades were in funds, mostly leveraged ones. Before costs they gained 0.57 R (95% range +0.17 to +0.97), the companies lost 0.01 R (-0.14 to +0.13). After the cell's average costs the funds stood at +0.03 R (-0.39 to +0.44), the companies at -0.60 R. The follow-ups lost after costs in both parts, apart from one small group (133 re-entries in funds after sharp stop-outs, held to the session end: +0.13 R). We made this split afterwards, so it is a lead for the next question, not a result.
+- **An inaccuracy in the plan:** it calls 12% of the account outside regular hours a live limit. That limit exists only in our simulator and in paper trading. Live allows 20% at any hour. The simulated account keeps the 12% that was registered.
+
 ### Also reported
 
 Average price move after a stop-out in R. Positive means back in the direction of the first trade.
