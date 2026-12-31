@@ -35,4 +35,5 @@ PYTHONDONTWRITEBYTECODE = "1"
 # The toolchain pull request refreshes the lock with `mise lock --bump` (or `mise lock` after a minor bump).
 [settings]
 lockfile = true
+locked_verify_provenance = true
 minimum_release_age = "7d"
