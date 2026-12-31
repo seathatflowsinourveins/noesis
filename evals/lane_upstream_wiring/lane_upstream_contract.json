@@ -576,7 +576,7 @@
         {
           "name": "promptfoo",
           "package": "promptfoo",
-          "pinned_version": "0.127.0",
+          "pinned_version": "0.128.0",
           "upstream_repo_url": "https://github.com/promptfoo/promptfoo",
           "upstream_map_layer": "L8",
           "parity_source": "workflow_promptfoo",
