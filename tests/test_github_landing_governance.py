@@ -660,6 +660,15 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "caddy validate",
     ):
         assert cmd in evals_runs
+    # policy-gate.yml tests only the base policy, so this step tests the pull request's own.
+    # Compare the whole step: a changed command or an added `if` or `shell` could silence it.
+    assert [s for s in evals_job["steps"] if "opa " in str(s.get("run", ""))] == [
+        {
+            "name": "Test the live-surface policy of this change",
+            "run": "opa check --strict policy\n"
+            "opa test --fail-on-empty --strict-builtin-errors policy\n",
+        }
+    ]
 
     docs_pytest_job = ci_jobs["docs-governance-pytest"]
     assert docs_pytest_job["needs"] == ["change-scope"]

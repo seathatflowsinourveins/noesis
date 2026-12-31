@@ -50,7 +50,7 @@ jobs:
           enable-cache: false
 
       # A base policy that fails its own tests cannot judge the head. This tests
-      # the base checkout only; a PR's own policy edits are tested after merge.
+      # the base checkout only; ci.yml runs the Rego tests on a PR's own policy.
       - name: Test the base policy
         shell: bash
         run: |
