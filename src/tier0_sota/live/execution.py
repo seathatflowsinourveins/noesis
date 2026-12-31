@@ -5366,7 +5366,10 @@ class Guard:
             "lane_id": self.lane.profile["lane_id"],
             **(
                 {
-                    "strategy_assignment": self.strategy_assignment.model_dump(mode="json")
+                    "strategy_assignment": self.strategy_assignment.model_dump(
+                        mode="json",
+                        exclude={"choice_set"},  # in the ledger only
+                    )
                     if self.strategy_assignment
                     else {"account": self.lane.account, "lane_id": self.lane.profile["lane_id"]},
                     "auto_leverage": (
@@ -26774,6 +26777,27 @@ def run_execution(
                     if submit_conf_notional_pct <= 0:
                         _record_tick_skip("FEEDBACK_NOTIONAL_ZERO")
                         return
+            # The next scan replaces these plans, so the entry keeps what it was picked from.
+            entry_plan = entry_plan.model_copy(
+                update={
+                    "choice_set": tuple(
+                        plan.model_dump(
+                            mode="json",
+                            include={
+                                "symbol",
+                                "source_symbol",
+                                "side",
+                                "ref_price",
+                                "potential_priority_score",
+                                "expected_hit_rate_1r",
+                                "n_ignition_events",
+                                "estimate_symbol",
+                            },
+                        )
+                        for plan in paper_candidates.values()
+                    )
+                }
+            )
         if dyn_live_active:
             coverage_hold = _coverage_increase_hold(
                 coverage_summary,

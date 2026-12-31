@@ -118,6 +118,218 @@ def test_supervisor_keeps_candidate_binding_on_submit(
         ).fetchall() == [("hyp-supervisor", "supervisor-scan")]
 
 
+_ESTIMATE = {"expected_hit_rate_1r", "n_ignition_events", "estimate_symbol", "choice_set"}
+
+
+def _stored_plans(run: SimpleNamespace) -> dict[str, str]:
+    """The plan in the ledger for each symbol that the runner entered."""
+    plans: dict[str, str] = {}
+    for lane in run.farm.lanes.values():
+        if lane.trading_client.calls("submit_order"):
+            with paper_farm.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+                plans |= db.execute(
+                    "SELECT symbol, strategy_assignment FROM paper_entry_decisions"
+                ).fetchall()
+    return plans
+
+
+def _rank(hit_rate: float, events: int) -> dict[str, Any]:
+    """What the estimate needs from a rank of the scan."""
+    return {
+        "playback_scarcity": {
+            "n_ignition_events": events,
+            "reconcile_events_n": 0,
+            "mtf_intervals_available": 5,
+            "shrunk_hit_1r_rate": hit_rate,
+            "shrunk_rule612_survival_rate": 0.8,
+            "shrunk_reconcile_hit_rate": 0.5,
+        },
+        "mtf_alignment_score": 90.0,
+        "move_from_open_pct": 3.0,
+        "research_conviction_score": 80.0,
+        "crash_detected": False,
+        "bar_vol_ratio": 4.0,
+        "vol_zscore": 3.0,
+    }
+
+
+def test_entry_keeps_its_estimate_and_the_candidates_it_was_picked_from(tmp_path: Path) -> None:
+    # score, past events, their hit rate, estimate = (events * rate + 15 * 0.4095) / (events + 15)
+    ranked = {
+        "NVDA": (90.0, 35, 0.6, "0.542850"),
+        "AMD": (80.0, 15, 0.2, "0.304750"),
+        "IBM": (70.0, 0, 0.0, "0.409500"),
+        **{f"X{n:02}": (60.0 - n, 0, 0.0, "0.409500") for n in range(20)},
+    }
+    doc = tiers._scan_with_movers("KO", *sorted(ranked))
+    for row in doc["entries"]:
+        score, events, hit_rate, _ = ranked.get(row["symbol"], (95.0, 50, 0.9, ""))
+        row.update(
+            extreme_mover_eligible=row["symbol"] in ranked,
+            potential_priority_score=score,
+            n_ignition_events=events,
+            ignition_1r_hit_rate=hit_rate,
+        )
+    sims = tiers._paper_sims()
+    for sim in sims.values():
+        sim.set_price("AMD", "100.00")
+        sim.set_price("NVDA", "100.00")
+    run = tiers._run_p3_supervisor(
+        tmp_path,
+        sims,
+        session="RTH",
+        ticks=6,
+        scan_doc=doc,
+        script={  # the second-best prints first
+            3: lambda ctx: ctx.sip.deliver("AMD", "100.00"),
+            4: lambda ctx: ctx.sip.deliver("NVDA", "100.00"),
+        },
+    )
+    plans = _stored_plans(run)
+    for symbol in ("AMD", "NVDA"):
+        stored = json.loads(plans[symbol])
+        _, events, _, estimate = ranked[symbol]
+        assert (stored["expected_hit_rate_1r"], stored["n_ignition_events"]) == (estimate, events)
+        assert stored["choice_set"] == [  # NVDA's list still has AMD, which was bought before it
+            {
+                "symbol": other,
+                "source_symbol": other,
+                "side": "LONG",
+                "ref_price": "100",
+                "potential_priority_score": str(score),
+                "expected_hit_rate_1r": estimate,
+                "n_ignition_events": events,
+                "estimate_symbol": other,
+            }
+            for other, (score, events, _, estimate) in ranked.items()
+        ]
+        # Only the ledger keeps the list: the status file is written again with every report.
+        position = run.status["paper_lane_assignments"]["positions"][symbol]
+        assert position == {k: v for k, v in stored.items() if k != "choice_set"}
+        reloaded = paper_farm.PaperLaneEntryPlan.model_validate_json(plans[symbol])
+        assert reloaded == run.ctx.guards[symbol].strategy_assignment
+
+
+@pytest.mark.parametrize("fund_ranked", [False, True])
+def test_entry_into_a_fund_keeps_whose_estimate_it_is(tmp_path: Path, fund_ranked: bool) -> None:
+    doc, _, _ = tiers._scan_with_one_mover("RTH", "SHORT")
+    stock, fund = doc["entries"]
+    # Neither stock can be borrowed, so both lead to the same inverse fund.
+    stock |= {
+        "easy_to_borrow": False,
+        "shortable": False,
+        "peak_confirmed": True,
+        "last_price": 140,
+    }
+    fund |= {"symbol": "SOXS", "potential_priority_score": 50.0}
+    if fund_ranked:  # and it is a candidate of its own
+        fund |= {"extreme_mover_eligible": True} | _rank(0.2, 50)
+    doc["entries"] = [
+        stock | {"symbol": "AMD", "potential_priority_score": 90.0} | _rank(0.7, 35),
+        stock | {"symbol": "MU", "potential_priority_score": 80.0} | _rank(0.6, 25),
+        fund,
+    ]
+    sims = tiers._paper_sims()
+    for sim in sims.values():
+        sim.set_price("SOXS", "100.00")
+    run = tiers._run_p3_supervisor(
+        tmp_path,
+        sims,
+        session="RTH",
+        ticks=5,
+        scan_doc=doc,
+        script={3: lambda ctx: ctx.sip.deliver("SOXS", "100.00")},
+    )
+    stored = json.loads(_stored_plans(run)["SOXS"])
+    owner, estimate, events = ("SOXS", "0.200000", 50) if fund_ranked else ("AMD", "0.700000", 35)
+    row = {
+        "symbol": "SOXS",
+        "source_symbol": "AMD",
+        "side": "LONG",
+        "ref_price": "100",
+        "potential_priority_score": "50.0",
+        "expected_hit_rate_1r": estimate,
+        "n_ignition_events": events,
+        "estimate_symbol": owner,
+    }
+    assert stored["choice_set"] == [row]  # one row for the fund, with the first of its signals
+    assert {key: stored[key] for key in row} == row | {"ref_price": "100.01"}  # the tick's price
+
+
+def test_leveraged_fund_keeps_the_estimate_of_its_stock(tmp_path: Path) -> None:
+    doc = tiers._scan_with_movers("NVDA", "NVDL")
+    doc["macro_regime"]["stress_vix_level"] = 15
+    stock, fund = doc["entries"]
+    stock |= {"conviction_stage": "STAGE1_ETF_PROXY"} | _rank(0.7, 35)
+    fund |= _rank(0.2, 50)
+    rows = paper_farm._paper_scanner_rows(doc, {})
+    farm = _farm(tmp_path)
+    plan = farm.route_situations(rows["NVDA"], rows, macro_regime=1, session="RTH")
+    assert isinstance(plan, paper_farm.PaperLaneEntryPlan)
+    assert (plan.symbol, plan.source_symbol, plan.estimate_symbol) == ("NVDL", "NVDA", "NVDA")
+    assert (plan.expected_hit_rate_1r, plan.n_ignition_events) == (Decimal("0.7"), 35)
+    # A queued reverse is planned without a confidence and gets none of the new values.
+    bare = paper_farm.resolve_lane_entry_plan(
+        farm.lanes, symbol="NVDA", side="LONG", session="RTH", market_rows=rows
+    )
+    assert bare is not None
+    assert not _ESTIMATE & bare.model_dump().keys()
+
+
+def test_first_ledger_layout_takes_an_estimate_and_keeps_its_rows(tmp_path: Path) -> None:
+    farm = _farm(tmp_path)
+    doc = tiers._scan_with_movers("NVDA")
+    doc["entries"][0] |= {"n_ignition_events": 35, "ignition_1r_hit_rate": 0.6}
+    rows = paper_farm._paper_scanner_rows(doc, {})
+    plan = farm.route_situations(rows["NVDA"], rows, macro_regime=1, session="RTH")
+    assert isinstance(plan, paper_farm.PaperLaneEntryPlan)
+    assert plan.expected_hit_rate_1r == Decimal("0.542850")
+    lane = farm.lanes[plan.account]
+    with paper_farm.open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute(
+            "CREATE TABLE paper_entry_decisions ("
+            "client_order_id VARCHAR PRIMARY KEY, symbol VARCHAR, side VARCHAR, "
+            "decision_price DECIMAL(18,6), arrival_price DECIMAL(18,6), session VARCHAR, "
+            "origin VARCHAR, annual_rate DECIMAL(18,10), prior_close DECIMAL(18,6), "
+            "initial_stop DECIMAL(18,6), natr_pct DECIMAL(18,8), closed_at TIMESTAMPTZ, "
+            "active_stop DECIMAL(18,6), exit_triggered BOOLEAN DEFAULT false, "
+            "decided_at TIMESTAMPTZ DEFAULT current_timestamp)"
+        )
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, closed_at) "
+            "VALUES ('first-layout', 'IBM', 'LONG', now())"
+        )
+        (old_row,) = db.execute("SELECT * FROM paper_entry_decisions").fetchall()
+    assert lane.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=plan.ref_price,
+        natr_pct=plan.natr_pct,
+        session="RTH",
+        client_order_id="noesis-new",
+        entry_plan=plan,
+    )
+    with paper_farm.open_bounded_duckdb(lane.duckdb_path) as db:
+        kept, _ = db.execute("SELECT * FROM paper_entry_decisions ORDER BY decided_at").fetchall()
+        assert kept[: len(old_row)] == old_row
+        stored = dict(
+            db.execute(
+                "SELECT client_order_id, strategy_assignment FROM paper_entry_decisions"
+            ).fetchall()
+        )
+        assert set(stored) == {"first-layout", "noesis-new"} and stored["first-layout"] is None
+        assert paper_farm.PaperLaneEntryPlan.model_validate_json(stored["noesis-new"]) == plan
+        # A plan stored before these values existed: a restart reads it as it was written.
+        before = plan.model_dump_json(exclude=_ESTIMATE)
+        db.execute(
+            "UPDATE paper_entry_decisions SET strategy_assignment = ? "
+            "WHERE client_order_id = 'noesis-new'",
+            [before],
+        )
+    restored = execution.restore_guards(farm, {plan.account: {}})["NVDA"].strategy_assignment
+    assert restored is not None and restored.model_dump_json() == before
+
+
 def test_scanner_lineage_respects_row_identity_and_missing_binding() -> None:
     doc = {
         "macro_regime": {"regime": 1},

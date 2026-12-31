@@ -3114,6 +3114,11 @@ class SymbolOpportunityConfidence(BaseModel):
     dilution_risk_flag: bool = False
     disarmed: bool = False
     playback_edge_confidence: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    # The chance of +1R before the stop that this confidence is built on. For events from the
+    # playback file, R is 2.0% of the price, or 1.5% before the open, not the stop of an order.
+    expected_hit_rate_1r: Decimal | None = Field(
+        default=None, ge=_ZERO, le=_ONE, allow_inf_nan=False
+    )
     early_extreme_volume_confirmed: bool
     opportunity_quality_score: Decimal = Field(ge=_ZERO, le=Decimal("100"), allow_inf_nan=False)
     confidence_score: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
@@ -3720,6 +3725,7 @@ def evaluate_symbol_opportunity_confidence(
         dilution_risk_flag=dilution_risk_flag,
         disarmed=disarmed,
         playback_edge_confidence=playback_edge_confidence,
+        expected_hit_rate_1r=shrunk_hit.quantize(_Q6, rounding=ROUND_HALF_UP),
         early_extreme_volume_confirmed=early_extreme_volume_confirmed,
         opportunity_quality_score=opportunity_quality_score,
         confidence_score=confidence_score,
