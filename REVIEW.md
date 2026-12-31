@@ -119,7 +119,7 @@ just review-codex-diff
 ```
 
 - Use `just review-claude` for an Opus review with tools and MCP servers disabled. For interactive review, use `/code-review` in Claude Code.
-- For Claude-authored PRs, `just review-codex-diff` requires a clean worktree, including untracked files. It runs native `codex exec` with `-m gpt-6.3-astra`, a read-only sandbox and MCP disabled, using `review --base <base>`. The existing file-output commands remain `just codex-review <out> <prompt>` and its alias `just review-codex <out> <prompt>`.
+- For Claude-authored PRs, `just review-codex-diff` requires a clean worktree, including untracked files. It runs native `codex exec` in a read-only sandbox with `-m gpt-6.3-astra`, `--effort xhigh`, `--no-read-memories`, and `--ephemeral`, using `review --base <base>`. The `--ignore-user-config` flag keeps user and untrusted project MCP servers disabled without `-c mcp_servers.*` overrides. The existing file-output commands remain `just codex-review <out> <prompt>` and its alias `just review-codex <out> <prompt>`.
 
 ### Interactive benchmark setup
 
