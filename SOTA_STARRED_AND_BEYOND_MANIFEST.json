@@ -531,6 +531,7 @@
         "koalaman/shellcheck",
         "zizmorcore/zizmor",
         "open-policy-agent/opa",
+        "cloudflare/pint",
         "github/codeql",
         "dependabot/dependabot-core",
         "snyk/agent-scan (admitted offline CLI just agent-scan)"

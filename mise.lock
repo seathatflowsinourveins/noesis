@@ -456,6 +456,53 @@ checksum_source = "mise-versions"
 url = "https://github.com/open-policy-agent/opa/releases/download/v1.23.3/opa_windows_amd64.exe"
 url_api = "https://api.github.com/repos/open-policy-agent/opa/releases/assets/892011647"
 
+[[tools.pint]]
+version = "0.91.0"
+backend = "aqua:cloudflare/pint"
+specifiers = ["0.91"]
+
+[tools.pint."platforms.linux-arm64"]
+checksum = "sha256:332a98328864df2eafc3bf270f700b99bfd50bf929f0e385c54999b7798001fd"
+checksum_source = "mise-versions"
+url = "https://github.com/cloudflare/pint/releases/download/v0.91.0/pint-0.91.0-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/cloudflare/pint/releases/assets/896552381"
+
+[tools.pint."platforms.linux-arm64-musl"]
+checksum = "sha256:332a98328864df2eafc3bf270f700b99bfd50bf929f0e385c54999b7798001fd"
+checksum_source = "mise-versions"
+url = "https://github.com/cloudflare/pint/releases/download/v0.91.0/pint-0.91.0-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/cloudflare/pint/releases/assets/896552381"
+
+[tools.pint."platforms.linux-x64"]
+checksum = "sha256:fd424e5b44fa7520a8e4bfa9a946a7a401b795e02a6a3b4bcd327b418cf0ef4b"
+checksum_source = "mise-versions"
+url = "https://github.com/cloudflare/pint/releases/download/v0.91.0/pint-0.91.0-linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/cloudflare/pint/releases/assets/896552536"
+
+[tools.pint."platforms.linux-x64-musl"]
+checksum = "sha256:fd424e5b44fa7520a8e4bfa9a946a7a401b795e02a6a3b4bcd327b418cf0ef4b"
+checksum_source = "mise-versions"
+url = "https://github.com/cloudflare/pint/releases/download/v0.91.0/pint-0.91.0-linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/cloudflare/pint/releases/assets/896552536"
+
+[tools.pint."platforms.macos-arm64"]
+checksum = "sha256:0d183070518fd71c8ab0944a4b9a20ef1261129d8f232f2940d0fd8934fc49cd"
+checksum_source = "mise-versions"
+url = "https://github.com/cloudflare/pint/releases/download/v0.91.0/pint-0.91.0-darwin-arm64.tar.gz"
+url_api = "https://api.github.com/repos/cloudflare/pint/releases/assets/896552393"
+
+[tools.pint."platforms.macos-x64"]
+checksum = "sha256:16c492d288d9221601f3f23620e54be8f3c22d7be2686a8cb243fc539ce1a1d3"
+checksum_source = "mise-versions"
+url = "https://github.com/cloudflare/pint/releases/download/v0.91.0/pint-0.91.0-darwin-amd64.tar.gz"
+url_api = "https://api.github.com/repos/cloudflare/pint/releases/assets/896552388"
+
+[tools.pint."platforms.windows-x64"]
+checksum = "sha256:d046497da3ac49c28d43c465bdc29449eec4f5d30fbeb6604cdc8399ad5a3bf8"
+checksum_source = "mise-versions"
+url = "https://github.com/cloudflare/pint/releases/download/v0.91.0/pint-0.91.0-windows-amd64.tar.gz"
+url_api = "https://api.github.com/repos/cloudflare/pint/releases/assets/896552535"
+
 [[tools.powershell]]
 version = "7.6.11"
 backend = "aqua:PowerShell/PowerShell"

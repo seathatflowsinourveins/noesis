@@ -2739,6 +2739,29 @@ def test_monitoring_files_are_checked_in_their_pinned_images() -> None:
     assert f"docker run --rm -v {mount} {validate}" in audit_body.splitlines()
 
 
+def test_alert_rules_are_linted_and_unit_tested_in_ci() -> None:
+    """ADR-0032 §4: pint lints each rule file Prometheus loads, promtool runs docker/*.test.yml."""
+    jobs = _load_workflows()["ci.yml"]["jobs"]
+    lint_steps = jobs["safety-evals-and-containers"]["steps"]
+    test_steps = jobs["pr-lock-and-compose-proof"]["steps"]
+    (install,) = [s for s in lint_steps if s.get("uses", "").startswith("jdx/mise-action@")]
+    assert {"--locked", "pint"} <= set(install["with"]["install_args"].split())
+    docker = REPO_ROOT / "docker"
+    loaded = yaml.safe_load((docker / "prometheus.yml").read_text("utf-8"))["rule_files"]
+    rules = " ".join(f"docker/{Path(path).name}" for path in loaded)
+    tests = " ".join(f"/rules/{path.name}" for path in sorted(docker.glob("*.test.yml")))
+    assert rules and tests
+    run = "docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull"
+    mount = '--volume "${PWD}/docker:/rules:ro"'
+    for steps, command in (
+        (lint_steps, f"pint --offline lint --fail-on=warning {rules}"),
+        (test_steps, f"{run} {mount} --entrypoint promtool prometheus test rules {tests}"),
+    ):
+        # The whole command, and no `if` or `continue-on-error` beside it.
+        (step,) = [s for s in steps if s.get("run") == command]
+        assert step.keys() == {"name", "run"}
+
+
 def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     """ADR-0032 §4: docker-proof refuses :latest; prod-sync enforces main/clean/risk/ports."""
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")

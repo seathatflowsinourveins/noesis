@@ -458,11 +458,11 @@ jobs:
       - name: Sync locked environment
         run: uv sync --frozen --no-progress
 
-      - name: Install Just, Quint and Gitleaks for offline checks
+      - name: Install Just, Quint, Gitleaks and Pint for offline checks
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           version: 2026.12.0
-          install_args: --locked just github:quint-co/quint gitleaks
+          install_args: --locked just github:quint-co/quint gitleaks pint
           cache: false
 
       - name: Inspect AI deterministic safety & clean-harness suite (7/7)
@@ -478,6 +478,10 @@ jobs:
 
       - name: Sample Tier-3 promotion and entry-hold specifications
         run: time just spec
+
+      # pint rates an alert that can never fire as a warning. Its default, `bug`, would let it pass.
+      - name: Lint the Prometheus rules
+        run: pint --offline lint --fail-on=warning docker/prometheus_rules.yml
 
       - name: Validate Caddyfile
         run: |
@@ -797,6 +801,13 @@ jobs:
           docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull loki -config.file=/etc/loki/local-config.yaml -verify-config
           docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull --entrypoint promtool prometheus check config /etc/prometheus/prometheus.yml
           docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull --entrypoint amtool alertmanager check-config /etc/alertmanager/alertmanager.yml
+
+      # `check config` only reads the rules. This runs them on sample data and compares the results.
+      - name: Run the unit tests of the Prometheus rules
+        run: >-
+          docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull
+          --volume "${PWD}/docker:/rules:ro" --entrypoint promtool prometheus
+          test rules /rules/prometheus_genai.test.yml
 
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
