@@ -14,6 +14,7 @@ from typing import Any
 
 import evals.banked_api_sota.planner as planner
 import pytest
+import time_machine
 from evals.banked_api_pool_ledger import (
     PoolLedger,
     PoolLedgerCapExceededError,
@@ -1079,6 +1080,7 @@ def test_v4_static_headroom_deducts_today_adjustments_and_settled_reserves(
 # --- 5. Wave 35 Gemini 4 Thinking-Token Output Floor & Budget Headroom -------------------------
 
 
+@time_machine.travel("2026-12-11T20:00:00+00:00", tick=False)
 def test_w35_gemini4_output_token_floors_and_wsl_g01_budget_headroom(tmp_path: Path) -> None:
     catalog = planner.load_workload_catalog()
     assert catalog.global_guardrails.gemini4_single_case_min_output_tokens == 4096

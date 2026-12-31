@@ -198,6 +198,9 @@ def _isolate_workstation_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.delenv("TIER0_OPTUNA_STORAGE_URL", raising=False)
     # Let DuckDB derive a private .tmp path from each file-backed database.
     monkeypatch.delenv("DUCKDB_TEMP_DIRECTORY", raising=False)
+    # A balance read on this machine carries its own time, which a test's fixed clock contradicts.
+    monkeypatch.delenv("TIER0_BANKED_API_POOL_METERED_BALANCE_USD", raising=False)
+    monkeypatch.delenv("TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC", raising=False)
 
 
 @pytest.fixture

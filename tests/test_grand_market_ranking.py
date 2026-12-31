@@ -197,6 +197,42 @@ def test_mtf_volume_playback_strict_causal_pit_and_scarcity() -> None:
         disc.evaluate_symbol_mtf_volume_playback(post_df, symbol="NVDA", fail_closed_postwall=False)
 
 
+@pytest.mark.parametrize(
+    ("counts", "spikes", "reversals"),
+    [
+        ({"n_ignition_events": 2, "n_reconcile_events": 40}, 2, 40),
+        ({"n_ignition_events": 0, "n_reconcile_events": 40}, 0, 40),
+        ({"n_ignition_events": 7, "n_reconcile_events": 40}, 7, 40),
+        ({"n_ignition_events": 8, "n_reconcile_events": 40}, 8, 40),
+        ({"n_ignition_events": 40, "n_reconcile_events": 0}, 40, 0),
+        ({"ignition_events": 2, "n_reconcile_events": 40, "playback_event_count": 42}, 2, 40),
+        ({"n_ignition_events": 35, "n_reconcile_events": 12, "playback_event_count": 2}, 2, 12),
+        # The total stands in for a missing number, as before.
+        ({"n_reconcile_events": 40, "playback_event_count": 42}, 42, 40),
+        ({"playback_event_count": 42}, 42, 21),
+    ],
+)
+def test_each_rate_counts_only_its_own_events(
+    counts: dict[str, int], spikes: int, reversals: int
+) -> None:
+    """As in `discovery`. And with fewer than 8 spikes there is no leverage (ADR-0040)."""
+    rates = {"ignition_1r_hit_rate": 1.0, "ignition_stop_survival_rate": 1.0}
+    rates |= {"reconcile_reversal_hit_rate": 1.0}
+    mtf = {"mtf_alignment_score": 90.0, "intervals_available_count": 5}
+    stats, _, scarce = scanner._compute_scarcity_and_playback_stats({}, counts | rates, {}, mtf)
+
+    def pulled(prior: float, events: int) -> Any:
+        return pytest.approx((events + 15 * prior) / (events + 15), abs=1e-4)
+
+    hit, survival = stats["shrunk_hit_1r_rate"], stats["shrunk_rule612_survival_rate"]
+    reversal = stats["shrunk_reconcile_hit_rate"]
+    assert (hit, survival) == (pulled(0.4095, spikes), pulled(0.7358, spikes))
+    assert reversal == pulled(0.5, reversals)
+    assert scarce is (spikes < 8)
+    confidence = (0.45 * hit + 0.3 * survival + 0.25 * reversal) * min(1, max(0.3, spikes / 8))
+    assert stats["playback_confidence"] == pytest.approx(confidence, abs=1e-4)
+
+
 def test_causal_decisive_reversal_state_classification() -> None:
     """Evaluate NONE, APPROACHING_REVERSAL_POINT, and AT_DECISIVE_REVERSAL (LONG & SHORT)."""
     none_res = disc.evaluate_causal_decisive_reversal_state(
