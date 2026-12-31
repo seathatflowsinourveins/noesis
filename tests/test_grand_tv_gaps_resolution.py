@@ -442,9 +442,9 @@ def test_gap_tv_11_playbook_hooks_adr0013_fix_adr0050_and_immutable_risk() -> No
     assert "At 21:00 ET" in adr13
     adr50 = (REPO_ROOT / "docs" / "adr" / "ADR-0050.md").read_text()
     assert "2026-10-01" in adr50 and "exposed" in adr50
-    assert "0.127.0" in adr50
+    assert "0.128.0" in adr50
     assert (
-        'test "$(promptfoo --version)" = "0.127.0"'
+        'test "$(promptfoo --version)" = "0.128.0"'
         in (REPO_ROOT / ".github/workflows/t4-promptfoo.yml").read_text()
     )
     actual_risk_sha = hashlib.sha256(

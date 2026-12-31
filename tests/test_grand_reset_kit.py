@@ -513,6 +513,33 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         'lane="live"' in (route.get("matchers") or []) for route in am_doc["route"]["routes"]
     )
 
+    # Always-firing dead-man's-switch heartbeat: default route only, never inhibited.
+    watchdogs = [
+        r for grp in rules_doc["groups"] for r in grp["rules"] if r.get("alert") == "Watchdog"
+    ]
+    assert len(watchdogs) == 1
+    watchdog = watchdogs[0]
+    assert watchdog["expr"] == "vector(1)"
+    assert watchdog["labels"] == {"severity": "none"}
+    assert "for" not in watchdog
+    assert "dead-man's-switch" in watchdog["annotations"]["summary"]
+    for phrase in ("Healthchecks.io", "docker/alertmanager.yml", "tier0-ntfy-local"):
+        assert phrase in watchdog["annotations"]["description"]
+    assert "chat_id" not in am_raw
+    assert am_doc["route"]["repeat_interval"] == "2h"
+    # Exact equality, not a bespoke matcher parser: rejects empty lists and compound strings.
+    assert [rule.get("target_matchers") for rule in am_doc["inhibit_rules"]] == [
+        ['severity=~"warning|info"'],
+        ['category=~"momentum|lossless_trailing"', 'lane="paper"'],
+    ]
+    assert [route.get("matchers") for route in am_doc["route"]["routes"]] == [
+        ['lane="live"'],
+        ['category="momentum"'],
+        ['category="lossless_trailing"'],
+        ['category="risk_ops"'],
+    ]
+    assert {route.get("receiver") for route in am_doc["route"]["routes"]} == {"tier0-ntfy-local"}
+
 
 def test_grand_reset_scripts_ps1_ast_dryrun_and_wsl_safety() -> None:
     gr_dir = REPO_ROOT / "scripts" / "grand_reset"

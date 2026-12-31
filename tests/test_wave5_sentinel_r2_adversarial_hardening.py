@@ -69,24 +69,24 @@ def test_r2_p1_10_lane_wiring_rejects_echo_bypass_unpinned_image_and_ast_overwri
     """Promptfoo YAML check and terminal manifest AST check defeat adversarial spoof payloads."""
     real_wf = (REPO_ROOT / ".github/workflows/t4-promptfoo.yml").read_text(encoding="utf-8")
     assert (
-        _verify_promptfoo_workflow_yaml(real_wf, package="promptfoo", pinned_version="0.127.0")
+        _verify_promptfoo_workflow_yaml(real_wf, package="promptfoo", pinned_version="0.128.0")
         is True
     )
 
-    # Counterexample A: echo-wrapped `test "$(promptfoo --version)" = "0.127.0"`
+    # Counterexample A: echo-wrapped `test "$(promptfoo --version)" = "0.128.0"`
     echo_cli_wf = real_wf.replace(
-        'test "$(promptfoo --version)" = "0.127.0"',
-        'echo test "$(promptfoo --version)" = "0.127.0"',
+        'test "$(promptfoo --version)" = "0.128.0"',
+        'echo test "$(promptfoo --version)" = "0.128.0"',
     )
     assert (
-        _verify_promptfoo_workflow_yaml(echo_cli_wf, package="promptfoo", pinned_version="0.127.0")
+        _verify_promptfoo_workflow_yaml(echo_cli_wf, package="promptfoo", pinned_version="0.128.0")
         is False
     )
 
     # Counterexample B: unpinned docker image paired with a separate `echo ...@sha256:...`
     digest_ref = (
         "ghcr.io/promptfoo/promptfoo@sha256:"
-        "814334a8184f5b8513660c0aa0f297484d73fe118a86e9d59bfe353cedab7018"
+        "19b002614059f5bac94e987af2ee4b9ae6881b20aa3dd3de71808225a267abe8"
     )
     unpinned_plus_echo_wf = (
         "jobs:\n"
@@ -97,11 +97,11 @@ def test_r2_p1_10_lane_wiring_rejects_echo_bypass_unpinned_image_and_ast_overwri
         "    steps:\n"
         "      - run: |\n"
         f"          echo {digest_ref}\n"
-        '          test "$(promptfoo --version)" = "0.127.0"\n'
+        '          test "$(promptfoo --version)" = "0.128.0"\n'
     )
     assert (
         _verify_promptfoo_workflow_yaml(
-            unpinned_plus_echo_wf, package="promptfoo", pinned_version="0.127.0"
+            unpinned_plus_echo_wf, package="promptfoo", pinned_version="0.128.0"
         )
         is False
     )
@@ -114,24 +114,24 @@ def test_r2_p1_10_lane_wiring_rejects_echo_bypass_unpinned_image_and_ast_overwri
         "      - run: |\n"
         f"          echo {digest_ref}\n"
         "          docker run --rm ghcr.io/promptfoo/promptfoo:latest /bin/sh -ec '\n"
-        '            test "$(promptfoo --version)" = "0.127.0"\n'
+        '            test "$(promptfoo --version)" = "0.128.0"\n'
         "          '\n"
     )
     assert (
         _verify_promptfoo_workflow_yaml(
-            unpinned_docker_run_wf, package="promptfoo", pinned_version="0.127.0"
+            unpinned_docker_run_wf, package="promptfoo", pinned_version="0.128.0"
         )
         is False
     )
 
     # Counterexample A2 (R3 P1 #2a): quoted `;` inside echo must not spoof standalone `test`
     quoted_semicolon_echo_wf = real_wf.replace(
-        'test "$(promptfoo --version)" = "0.127.0"',
-        'echo "skip; test $(promptfoo --version) = 0.127.0 ;"',
+        'test "$(promptfoo --version)" = "0.128.0"',
+        'echo "skip; test $(promptfoo --version) = 0.128.0 ;"',
     )
     assert (
         _verify_promptfoo_workflow_yaml(
-            quoted_semicolon_echo_wf, package="promptfoo", pinned_version="0.127.0"
+            quoted_semicolon_echo_wf, package="promptfoo", pinned_version="0.128.0"
         )
         is False
     )
@@ -149,12 +149,12 @@ def test_r2_p1_10_lane_wiring_rejects_echo_bypass_unpinned_image_and_ast_overwri
         '          echo "$PROMPTFOO_IMAGE"\n'
         '          PROMPTFOO_IMAGE="ghcr.io/promptfoo/promptfoo:latest"\n'
         '          docker run --rm --entrypoint /bin/sh "$PROMPTFOO_IMAGE" -ec \'\n'
-        '            test "$(promptfoo --version)" = "0.127.0"\n'
+        '            test "$(promptfoo --version)" = "0.128.0"\n'
         "          '\n"
     )
     assert (
         _verify_promptfoo_workflow_yaml(
-            reassigned_image_var_wf, package="promptfoo", pinned_version="0.127.0"
+            reassigned_image_var_wf, package="promptfoo", pinned_version="0.128.0"
         )
         is False
     )
@@ -165,7 +165,7 @@ def test_r2_p1_10_lane_wiring_rejects_echo_bypass_unpinned_image_and_ast_overwri
     )
     assert (
         _verify_promptfoo_workflow_yaml(
-            export_override_wf, package="promptfoo", pinned_version="0.127.0"
+            export_override_wf, package="promptfoo", pinned_version="0.128.0"
         )
         is False
     )
@@ -182,12 +182,12 @@ def test_r2_p1_10_lane_wiring_rejects_echo_bypass_unpinned_image_and_ast_overwri
         '          echo "$PROMPTFOO_IMAGE" # log digest\n'
         '          PROMPTFOO_IMAGE="ghcr.io/promptfoo/promptfoo:latest"\n'
         '          docker run --rm --entrypoint /bin/sh "$PROMPTFOO_IMAGE" -ec \'\n'
-        '            test "$(promptfoo --version)" = "0.127.0"\n'
+        '            test "$(promptfoo --version)" = "0.128.0"\n'
         "          '\n"
     )
     assert (
         _verify_promptfoo_workflow_yaml(
-            comment_before_override_wf, package="promptfoo", pinned_version="0.127.0"
+            comment_before_override_wf, package="promptfoo", pinned_version="0.128.0"
         )
         is False
     )
@@ -195,12 +195,12 @@ def test_r2_p1_10_lane_wiring_rejects_echo_bypass_unpinned_image_and_ast_overwri
     # R4 P1 #2b: Appending `|| true` / `|| :` neutralizes the version check -> MUST fail closed!
     for neutralized_tail in ("|| true", "|| :"):
         neutralized_wf = real_wf.replace(
-            'test "$(promptfoo --version)" = "0.127.0"',
-            f'test "$(promptfoo --version)" = "0.127.0" {neutralized_tail}',
+            'test "$(promptfoo --version)" = "0.128.0"',
+            f'test "$(promptfoo --version)" = "0.128.0" {neutralized_tail}',
         )
         assert (
             _verify_promptfoo_workflow_yaml(
-                neutralized_wf, package="promptfoo", pinned_version="0.127.0"
+                neutralized_wf, package="promptfoo", pinned_version="0.128.0"
             )
             is False
         )

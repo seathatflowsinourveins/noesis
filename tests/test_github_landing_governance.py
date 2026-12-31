@@ -4930,7 +4930,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-30T23:43:53Z",
+        "measured_at": "2026-12-31T00:39:27Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 10395,
@@ -6119,278 +6119,338 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_w12_live_client_timeout.py::test_live_clients_stalled_request_fails_"
                 "closed_without_retry_fake_session"
             ),
-            "tests/test_w12_real_risk_proofs.py::test_absent_engine_reports_unchecked_parity",
             (
-                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_duplicate_and_missin"
-                "g_definitions[DailyDrawdownBreaker]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_absent_engine_reports_unchecked_parity"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_duplicate_and_missin"
-                "g_definitions[ProtectiveExitRateBudget]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_ast_digests_reject_duplicate_and_missing_"
+                "definitions[DailyDrawdownBreaker]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_duplicate_and_missin"
-                "g_definitions[_compute_capped_stop_ticks]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_ast_digests_reject_duplicate_and_missing_"
+                "definitions[ProtectiveExitRateBudget]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_duplicate_and_missin"
-                "g_definitions[size_position_by_risk]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_ast_digests_reject_duplicate_and_missing_definitions[_compute_"
+                "capped_stop_ticks]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[br"
-                "eaker_node]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_ast_digests_reject_duplicate_and_missing_definitions[size_"
+                "position_by_risk]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[bu"
-                "dget_node]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_ast_digests_reject_single_node_drift[breaker_node]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[de"
-                "fault_factory_lambda]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_ast_digests_reject_single_node_drift[budget_node]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[do"
-                "cstring]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_ast_digests_reject_single_node_drift[default_factory_lambda]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[me"
-                "thod_default]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_ast_digests_reject_single_node_drift[docstring]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[si"
-                "ze_node]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_ast_digests_reject_single_node_drift[method_default]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_ast_digests_reject_single_node_drift[st"
-                "op_kernel_node]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_ast_digests_reject_single_node_drift[size_node]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_cold_engine_import_rejects_a_mutated_re"
-                "serve_fraction"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_ast_digests_reject_single_node_drift[stop_kernel_node]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_cold_engine_import_runs_on_the_verified"
-                "_kernel"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_cold_engine_import_rejects_a_mutated_reserve_fraction"
             ),
-            "tests/test_w12_real_risk_proofs.py::test_crosshair_contracts_call_the_live_kernel",
-            "tests/test_w12_real_risk_proofs.py::test_crosshair_enforces_offline_flag_and_env",
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_harness_ignores_poisoned_risk"
-                "_modules"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_cold_engine_import_runs_on_the_verified_kernel"
             ),
-            "tests/test_w12_real_risk_proofs.py::test_crosshair_harness_rejects_sha256_drift",
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_live_contracts_have_no_counte"
-                "rexample"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_contracts_call_the_live_kernel"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_refutes_mutated_risk_copy[ent"
-                "ries_use_exit_reserve]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_enforces_offline_flag_and_env"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_refutes_mutated_risk_copy[fus"
-                "e_unlatches]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_harness_ignores_poisoned_risk_modules"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_refutes_mutated_risk_copy[siz"
-                "e_rounds_up]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_harness_rejects_sha256_drift"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_refutes_mutated_risk_copy[sto"
-                "p_rounds_outward]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_live_contracts_have_no_counterexample"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[error_fetch_prices]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_refutes_mutated_risk_copy[entries_use_exit_reserve]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[gaierror]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_refutes_mutated_risk_copy[fuse_unlatches]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[hint_without_uv_error]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_refutes_mutated_risk_copy[size_rounds_up]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[import_dns_error]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_refutes_mutated_risk_copy[stop_rounds_outward]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[import_fetch_prices]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[error_fetch_prices]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[index_named_by_indented_line]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[gaierror]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[index_named_by_unrelated_line]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[hint_without_uv_error]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[index_named_mid_line]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[import_dns_error]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[index_url_on_indented_line]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[import_fetch_prices]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[long_cause_chain]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[index_named_by_"
+                "indented_line]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[no_solution_while_online]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[index_named_by_"
+                "unrelated_line]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[package_in_filename]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[index_named_mid_line]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[path_hyphen_crosshair_tool]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[index_url_on_indented_"
+                "line]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[path_underscore_crosshair_tool]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[long_cause_chain]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[prices_network_disabled]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[no_solution_while_"
+                "online]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[system_exit_fetch_prices]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[package_in_filename]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[traceback_network_disabled]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[path_hyphen_crosshair_"
+                "tool]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[uv_connectivity_disabled]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[path_underscore_"
+                "crosshair_tool]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[uv_download_network_disabled]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[prices_network_"
+                "disabled]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[uv_exit_zero]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[system_exit_fetch_"
+                "prices]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[uv_fetch_backticks]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[traceback_network_"
+                "disabled]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[uv_offline_dependency_wheel]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[uv_connectivity_"
+                "disabled]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[uv_offline_no_solution]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[uv_download_network_"
+                "disabled]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_crosshair_skips_only_uv_download_failur"
-                "es[uv_unreachable_dependency_wheel]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[uv_exit_zero]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_engine_parity_rejects_one_drifted_venue"
-                "_profile[EXECUTION_VENUE_PROFILES]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[uv_fetch_backticks]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_engine_parity_rejects_one_drifted_venue"
-                "_profile[_AB]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[uv_offline_dependency_"
+                "wheel]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_engine_parity_rejects_one_drifted_venue"
-                "_profile[_PROFILES]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[uv_offline_no_solution]"
             ),
-            "tests/test_w12_real_risk_proofs.py::test_engine_reaches_risk_only_through_rk",
-            "tests/test_w12_real_risk_proofs.py::test_every_proof_rejects_sha256_drift",
-            "tests/test_w12_real_risk_proofs.py::test_formal_harness_contract",
-            "tests/test_w12_real_risk_proofs.py::test_live_risk_kernel_is_verified",
             (
-                "tests/test_w12_real_risk_proofs.py::test_live_runtime_checks_reject_mutants[entr"
-                "ies_use_exit_reserve]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_crosshair_skips_only_uv_download_failures[uv_unreachable_"
+                "dependency_wheel]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_live_runtime_checks_reject_mutants[fuse"
-                "_unlatches]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_engine_parity_rejects_one_drifted_venue_profile[EXECUTION_VENUE_"
+                "PROFILES]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_live_runtime_checks_reject_mutants[size"
-                "_rounds_up]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_engine_parity_rejects_one_drifted_venue_profile[_AB]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_live_runtime_checks_reject_mutants[stop"
-                "_rounds_outward]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_engine_parity_rejects_one_drifted_venue_profile[_PROFILES]"
             ),
-            "tests/test_w12_real_risk_proofs.py::test_live_runtime_rejects_falsy_over_cap_stop[0]",
             (
-                "tests/test_w12_real_risk_proofs.py::test_live_runtime_rejects_falsy_over_cap_sto"
-                "p[False]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_engine_reaches_risk_only_through_rk"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_live_runtime_rejects_falsy_over_cap_sto"
-                "p[None]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_every_proof_rejects_sha256_drift"
             ),
-            "tests/test_w12_real_risk_proofs.py::test_missing_engine_dependency_propagates[polars]",
             (
-                "tests/test_w12_real_risk_proofs.py::test_missing_engine_dependency_propagates[ti"
-                "er0_sota.risk]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_formal_harness_contract"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_module_not_found_inside_engine_parity_p"
-                "ropagates"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_live_risk_kernel_is_verified"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_overlapping_parity_runs_stay_on_the_ver"
-                "ified_kernel[A_first]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_live_runtime_checks_reject_mutants[entries_use_exit_reserve]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_overlapping_parity_runs_stay_on_the_ver"
-                "ified_kernel[B_first]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_live_runtime_checks_reject_mutants[fuse_unlatches]"
             ),
-            "tests/test_w12_real_risk_proofs.py::test_proofs_are_enforced_under_python_optimize",
-            "tests/test_w12_real_risk_proofs.py::test_proofs_ignore_poisoned_sys_modules",
             (
-                "tests/test_w12_real_risk_proofs.py::test_proofs_reject_out_of_range_constants[bp"
-                "s_zero]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_live_runtime_checks_reject_mutants[size_rounds_up]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_proofs_reject_out_of_range_constants[fu"
-                "se_one]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_live_runtime_checks_reject_mutants[stop_rounds_outward]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_proofs_reject_out_of_range_constants[fu"
-                "se_zero]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_live_runtime_rejects_falsy_over_cap_stop[0]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_proofs_reject_out_of_range_constants[pc"
-                "t_diverged]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_live_runtime_rejects_falsy_over_cap_stop[False]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_proofs_reject_out_of_range_constants[re"
-                "serve_over_1]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_live_runtime_rejects_falsy_over_cap_stop[None]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_proofs_reject_out_of_range_constants[re"
-                "serve_zero]"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_missing_engine_dependency_propagates[polars]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_refute_rejects_counterexamples_and_vacu"
-                "ous_constraints"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_missing_engine_dependency_propagates[tier0_sota.risk]"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_size_kernel_rounds_at_decimal_context_p"
-                "recision"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_module_not_found_inside_engine_parity_propagates"
             ),
             (
-                "tests/test_w12_real_risk_proofs.py::test_verdict_count_cannot_hide_an_unanalysed"
-                "_contract"
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_overlapping_parity_runs_stay_on_the_verified_kernel[A_first]"
             ),
+            (
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_overlapping_parity_runs_stay_on_the_verified_kernel[B_first]"
+            ),
+            (
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_proofs_are_enforced_under_python_optimize"
+            ),
+            (
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_proofs_ignore_poisoned_sys_modules"
+            ),
+            (
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_proofs_reject_out_of_range_constants[bps_zero]"
+            ),
+            (
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_proofs_reject_out_of_range_constants[fuse_one]"
+            ),
+            (
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_proofs_reject_out_of_range_constants[fuse_zero]"
+            ),
+            (
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_proofs_reject_out_of_range_constants[pct_diverged]"
+            ),
+            (
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_proofs_reject_out_of_range_constants[reserve_over_1]"
+            ),
+            (
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_proofs_reject_out_of_range_constants[reserve_zero]"
+            ),
+            (
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_refute_rejects_counterexamples_and_vacuous_constraints"
+            ),
+            (
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_size_kernel_rounds_at_decimal_context_precision"
+            ),
+            (
+                r"tests/test_w12_real_risk_proofs.py::"
+                "test_verdict_count_cannot_hide_an_unanalysed_contract"
+            ),
+            (
+                "tests/test_w13b_live_confirm_preset_sha256.py::test_live_preview_reordered_or_"
+                "omitted"
+            ),
+            "tests/test_w13b_live_confirm_preset_sha256.py::test_refusal_before_broker[False]",
+            "tests/test_w13b_live_confirm_preset_sha256.py::test_refusal_before_broker[True]",
             (
                 "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_google_plan"
                 "_enforces_key_and_endpoint_isolation"
@@ -10862,23 +10922,28 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " --junitxml=.github/test-durations-delta.xml tests/test_item1616_unread_quote.py"
             " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
             " --junitxml=.github/test-durations-delta.xml tests/test_w12_live_client_timeout.py"
-            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --"
-            "tb=short --junitxml=w12_risk_r5_junit.xml tests/test_w12_real_risk_proof"
-            "s.py && uv run --no-sync python -c 'import re, subprocess; from pathlib "
-            'import Path; base = subprocess.check_output(["git", "show", "origin/main'
-            ':.github/test-durations-delta.xml"], text=True); s3 = re.search(r"<tests'
-            'uite\\b.*?</testsuite>", Path("w12_risk_r5_junit.xml").read_text(), re.S)'
-            '.group(0); s3 = re.sub(r"hostname=\\"[^\\"]*\\"", "hostname=\\"redacted\\"", '
-            's3, count=1); Path(".github/test-durations-delta.xml").write_text(base[:'
-            '-13] + s3 + "</testsuites>", encoding="utf-8")\''
+            " && TZ=UTC uv run --no-sync pytest -p no:xdist -p no:cacheprovider -q --tb=short"
+            " --junitxml=.github/test-durations-delta.xml"
+            " tests/test_w13b_live_confirm_preset_sha256.py"
+            " && TZ=UTC UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:. pytest"
+            " -p no:xdist -p no:cacheprovider -q --tb=short -rs"
+            " --junitxml=/tmp/w12_risk_sync_junit.xml"
+            " tests/test_w12_real_risk_proofs.py && python -c 'import re, subprocess;"
+            ' from pathlib import Path; xml = Path(".github/test-durations-delta.xml");'
+            ' base_xml = subprocess.check_output(["git", "show",'
+            ' f"origin/main:{xml}"]); (suite,) ='
+            ' re.findall(rb"<testsuite\\b.*?</testsuite>",'
+            ' Path("/tmp/w12_risk_sync_junit.xml").read_bytes(), re.S); s4 ='
+            ' re.sub(rb"hostname=\\"[^\\"]*\\"", b"hostname=\\"redacted\\"", suite,'
+            ' count=1); xml.write_bytes(base_xml[:-13] + s4 + b"</testsuites>")\''
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "493f78dd5a918280aafa53aa6c3c75e4820f3221bbc3d3fbc5a7b2e4c397dd8e",
-        "delta_pairs_sha256": "1c9b465eaf0698c7a0e32e8becac09d4678e12e065edc7655075653fcc484cf7",
+        "junit_xml_sha256": "9a13bf0c3cfaded55fedf76535736288f3264a2409c8194bbdf14c20f6514c4b",
+        "delta_pairs_sha256": "64903854696dcdfe7a2f6f19e586e5c9e26628a552a9c114b09f1f06bb2d2d0c",
     },
-    "pair_count": 11017,
-    "pairs_sha256": "00124bd694e38e10de0a8009f5e070cfb04dda13f275e15db495377c16214251",
-    "provenance_sha256": "e88e0da106a17d7da4af389aca4e4ced5bd96a0aca1c46a59344b2b227ea49be",
+    "pair_count": 11020,
+    "pairs_sha256": "d70fab2840f22b66e3428774cf159db04356826cc52657d52520dac3623da6b4",
+    "provenance_sha256": "d2d7fdfda09067698fde2338d6f3deea4b493bde88fa54df7a04bc9b98e45e9e",
 }
 
 
