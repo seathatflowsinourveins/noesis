@@ -615,18 +615,21 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
 
     pytest_job = shard_wf["jobs"]["pytest-shard"]
     assert pytest_job["timeout-minutes"] == 15
-    pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
-    # No shard may leave tests out: the whole tests/ folder is collected and nothing is excluded.
+    # No shard may leave tests out: pytest collects the whole tests/ folder, and its exact
+    # command only splits that set. A path, -k, -m, --ignore or --deselect fails here.
     pytest_config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pytest_config["tool"]["pytest"]["ini_options"]["testpaths"] == ["tests"]
-    assert "--ignore" not in pytest_runs and "--deselect" not in pytest_runs
-    for cmd in (
-        "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
-        "pytest ",
-        '--splits "$SHARD_TOTAL" --group "$SHARD_INDEX" --splitting-algorithm least_duration',
-        "scripts/sync_manifest.py --check",
-    ):
-        assert cmd in pytest_runs
+    ini_options = pytest_config["tool"]["pytest"]["ini_options"]
+    assert ini_options["testpaths"] == ["tests"] and "addopts" not in ini_options
+    assert "PYTEST_ADDOPTS" not in str(shard_wf)
+    (pytest_step,) = [s for s in pytest_job["steps"] if " pytest " in str(s.get("run", ""))]
+    assert " ".join(pytest_step["run"].replace("\\\n", " ").split()) == (
+        "set -euo pipefail env -u INSPECT_LOG_DIR TMPDIR=/tmp uv run --no-sync pytest -n auto "
+        '--maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q '
+        '--splits "$SHARD_TOTAL" --group "$SHARD_INDEX" --splitting-algorithm least_duration '
+        '--junitxml="$JUNIT_XML_PATH"'
+    )
+    pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
+    assert "scripts/sync_manifest.py --check" in pytest_runs
     (junit_upload,) = [
         s for s in pytest_job["steps"] if s.get("name") == "Upload JUnit XML test report"
     ]
