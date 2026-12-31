@@ -89,10 +89,6 @@ RAW_TRADES_SCHEMA: pl.Schema = pl.Schema(
 )
 
 
-def _ny_date_from_ns(ts_ns: int) -> date:
-    return datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC).astimezone(_NY_TZ).date()
-
-
 def _to_utc_ns(val: Any) -> int | None:
     if val is None or isinstance(val, bool):
         return None

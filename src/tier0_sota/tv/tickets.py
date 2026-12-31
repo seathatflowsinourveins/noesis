@@ -6930,13 +6930,6 @@ def _wl_aliases(obj: Any) -> tuple[Any, ...]:
     return tuple(obj.get(k) for k in ("cloud_watchlist_id", "watchlist_id", "id"))
 
 
-def _wl_role_aliases(container: Any, role: str) -> tuple[Any, ...]:
-    if not isinstance(container, Mapping):
-        return ()
-    wls = container.get("watchlists")
-    return _wl_aliases(wls.get(role) if isinstance(wls, Mapping) else None)
-
-
 def _resolve_authorized_watchlist_id(*candidates: Any, label: str) -> str | None:
     """Validate watchlist IDs against canonical authorized destinations (reject retired/drift)."""
     found: list[str] = []

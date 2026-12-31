@@ -640,11 +640,6 @@ def extract_canonical_ranking_rows(
     return rows_by_sym, meta
 
 
-def _extract_ranking_rows(ranking_doc: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
-    rows_by_sym, _ = extract_canonical_ranking_rows(ranking_doc)
-    return rows_by_sym
-
-
 def _classify_symbol_slots(
     *,
     symbol: str,

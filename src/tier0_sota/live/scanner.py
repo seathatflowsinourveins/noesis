@@ -2613,42 +2613,6 @@ def _detect_technical_breakout_leader(
     )
 
 
-def _classify_potential_category(
-    *,
-    symbol: str,
-    is_ext: bool,
-    is_tech_breakout_leader: bool,
-    vol_buildup_ratio: float,
-    rvol_normalized: float,
-    lit_iso_sweep_ratio: float | None,
-    trf_val: float | None,
-    trf_block_ratio: float | None,
-    hidden_volume_ratio: float,
-    uoa_active: bool,
-) -> str:
-    """Classify each ranked mover into a deterministic early-find potential category."""
-    if is_ext:
-        return "EXTREME_READY"
-    if symbol in INVERSE_ETF_ANNUAL_EXPENSE_RATES:
-        return "CRASH_HEDGE_INVERSE"
-    if (
-        vol_buildup_ratio >= 2.0
-        or rvol_normalized >= 2.5
-        or (lit_iso_sweep_ratio is not None and lit_iso_sweep_ratio >= 0.25)
-    ):
-        return "SUDDEN_VOLUME_SURGE"
-    if (
-        uoa_active
-        or (trf_val is not None and trf_val >= 0.35)
-        or (trf_block_ratio is not None and trf_block_ratio >= 0.15)
-        or hidden_volume_ratio >= 1.5
-    ):
-        return "UV_DARKPOOL_OPRA_BUILDUP"
-    if is_tech_breakout_leader:
-        return "TECHNICAL_BREAKOUT_LEADER"
-    return "PINNED_STANDBY"
-
-
 def _classify_calibrated_category(
     *,
     symbol: str,
@@ -11438,12 +11402,6 @@ def _extract_bar_ts_ns_strict(bar: Any) -> tuple[bool, int | None]:
         if math.isfinite(val):
             return True, int(val if abs(val) >= 1e15 else val * 1_000_000_000)
     return True, None
-
-
-def _extract_bar_ts_ns(bar: Any) -> int | None:
-    """Extract canonical bar timestamp in UTC nanoseconds (None if absent or invalid)."""
-    _, ts_ns = _extract_bar_ts_ns_strict(bar)
-    return ts_ns
 
 
 def _extract_bar_raw_volume(bar: Any) -> Any:

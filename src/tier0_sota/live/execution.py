@@ -458,24 +458,6 @@ async def _publish_resp_once(
                 await asyncio.wait_for(writer.wait_closed(), timeout=0.05)
 
 
-def publish_valkey_once(
-    payload: Mapping[str, Any] | str,
-    *,
-    host: str = DEFAULT_VALKEY_HOST,
-    port: int = DEFAULT_VALKEY_PORT,
-    channel: str = DEFAULT_VALKEY_EXECUTION_CHANNEL,
-    timeout_s: float = 0.25,
-) -> bool:
-    """Synchronously publish one JSON payload to Valkey (best-effort, never raises)."""
-    body = payload if isinstance(payload, str) else json.dumps(payload, separators=(",", ":"))
-    try:
-        return asyncio.run(
-            _publish_resp_once(body, host=host, port=port, channel=channel, timeout_s=timeout_s)
-        )
-    except (OSError, RuntimeError, TimeoutError):
-        return False
-
-
 def build_valkey_execution_payload(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     """Attach OpenBB /ws/live_positions `rows` (keyed by `POS:<acct>:<sym>`) to execution state."""
     rows: list[dict[str, Any]] = []
@@ -28624,12 +28606,6 @@ def _mover_prior_close(row: Mapping[str, Any] | None) -> Decimal | None:
         if val.is_finite() and val > 0:
             return val
     return None
-
-
-def _lookup_mover_prior_close(
-    manifest_dir: Path, symbol: str, doc: Mapping[str, Any] | None = None
-) -> Decimal | None:
-    return _mover_prior_close(_lookup_mover_entry(manifest_dir, symbol, doc))
 
 
 _SSR_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")

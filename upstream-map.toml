@@ -1725,7 +1725,7 @@ retirement_plan = "Keep frozen in [self_invention_debt_register]; alibaba/open-c
 path = "evals/pr_review_eval_v2/meter_and_grade.py"
 adr = "ADR-0057"
 status = "frozen_delete_to_add"
-max_loc = 823
+max_loc = 818
 replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo"]
 retirement_plan = "Keep frozen in [self_invention_debt_register]; promote E3_VERIFIED alibaba/open-code-review@v1.14.11 as primary local/CI PR reviewer, migrate 20 blinded cases into native inspect_ai.Task + offline Promptfoo schema gate, and retire module."
 

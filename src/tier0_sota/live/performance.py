@@ -2671,12 +2671,6 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
     return values, "protected", holds_total
 
 
-def _live_coverage_gauges(manifest: dict[str, Any]) -> dict[str, float]:
-    """Use NaN for unknown observations, including archived missing-manifest defaults."""
-    gauges, _, _ = _live_coverage_metrics(manifest)
-    return gauges
-
-
 # Per-lane keys of the Audit 799 completeness block that are published in the manifests (the
 # ``_``-prefixed working values of ``compute_anchored_lane_accounting`` are not).
 def _public_completeness_fields(block: Mapping[str, Any]) -> dict[str, Any]:
@@ -5435,7 +5429,6 @@ def record_otel_metrics(
     }
 
 
-OTEL_GENAI_SEMCONV_VERSION: str = "0.66b2"
 GENAI_METER_RECEIPT_FILENAME: str = "genai_otel_meter_receipt.v1.json"
 GENAI_METER_RECEIPT_SCHEMA: str = "tier0.genai-otel-meter-receipt.v1"
 GENAI_OTEL_DEDUP_STATE_FILENAME: str = ".genai_otel_emitted_state.v1.json"
@@ -6524,77 +6517,6 @@ def _emit_genai_otel_receipt(
         "absent_observations": absent_observations,
         "deduplicated_observations": deduplicated_observations,
         "deduplicated_batch_lifecycles": deduplicated_batch_lifecycles,
-    }
-
-
-def record_genai_otel_metrics(
-    receipt: Any,
-    *,
-    otlp_endpoint: str | None = None,
-    meter_provider: MeterProvider | None = None,
-    now_utc: datetime | None = None,
-    consumer_max_age_seconds: float = DEFAULT_GENAI_RECEIPT_MAX_AGE_SECONDS,
-    expected_source_ids: frozenset[str] = _GENAI_ALLOWED_RECEIPT_SOURCE_IDS,
-    expected_content_sha256: str | None = None,
-    genai_dedup_state_path: Path | None = None,
-) -> dict[str, Any]:
-    """Validate & emit a versioned Item 500 GenAI receipt via the existing OTel/OTLP emitter."""
-    in_memory_reader = InMemoryMetricReader()
-    readers: list[MetricReader] = [in_memory_reader]
-    otlp_exported = False
-    if otlp_endpoint:
-        from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
-
-        readers.append(PeriodicExportingMetricReader(OTLPMetricExporter(endpoint=otlp_endpoint)))
-        otlp_exported = True
-
-    owned_provider = meter_provider is None
-    provider = (
-        meter_provider
-        if meter_provider is not None
-        else MeterProvider(
-            resource=Resource.create(
-                {
-                    "service.name": "tier0-paper-farm",
-                    "service.instance.id": "noesis-paper-farm",
-                    "tier0.paper_only": True,
-                }
-            ),
-            metric_readers=readers,
-        )
-    )
-    try:
-        meter = provider.get_meter("tier0_sota.live.performance", version="1.0.0")
-        summary = _emit_genai_otel_receipt(
-            receipt,
-            meter,
-            now_utc=now_utc,
-            consumer_max_age_seconds=consumer_max_age_seconds,
-            expected_source_ids=expected_source_ids,
-            expected_content_sha256=resolve_expected_genai_content_sha256(expected_content_sha256),
-            dedup_state_path=genai_dedup_state_path,
-            dedup_scope=otlp_endpoint or "default",
-        )
-        recorded_names: list[str] = []
-        point_count = 0
-        if owned_provider:
-            metrics_data = in_memory_reader.get_metrics_data()
-            if metrics_data is not None:
-                for rm in metrics_data.resource_metrics:
-                    for sm in rm.scope_metrics:
-                        for metric in sm.metrics:
-                            recorded_names.append(metric.name)
-                            point_count += len(metric.data.data_points)
-    finally:
-        if owned_provider:
-            provider.shutdown()
-
-    return {
-        "semconv_version": OTEL_GENAI_SEMCONV_VERSION,
-        "otel_metric_names": sorted(set(recorded_names)),
-        "otel_data_points": point_count,
-        "otel_otlp_exported": otlp_exported,
-        **summary,
     }
 
 

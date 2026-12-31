@@ -7247,38 +7247,6 @@ def run_live_self_check(manifest_dir: Path, *, shared_dir: Path) -> dict[str, An
 
 LIVE_TIER3_STATUS_SCHEMA = "tier0.live-tier3-status.v1"
 LIVE_PROMOTION_STATE_LOCK_FILENAME = ".live_promotion_state.lock"
-_LIVE_EVIDENCE_OBSERVATION_TS_KEYS: tuple[str, ...] = (
-    "as_of_utc",
-    "observed_at_utc",
-    "evidence_as_of_utc",
-    "observed_at",
-)
-_LIVE_EVIDENCE_METADATA_TS_KEYS: tuple[str, ...] = (
-    "generated_at_utc",
-    "updated_at",
-)
-_LIVE_EVIDENCE_TS_KEYS: tuple[str, ...] = (
-    *_LIVE_EVIDENCE_OBSERVATION_TS_KEYS,
-    *_LIVE_EVIDENCE_METADATA_TS_KEYS,
-)
-
-
-def _validate_live_evidence_freshness(
-    live_ev: Mapping[str, Any] | None,
-    *,
-    now_utc: datetime,
-    max_age_hours: int,
-    future_skew_tolerance: timedelta,
-) -> tuple[bool, str | None]:
-    """Delegate live-evidence freshness validation to canonical ``tier0_sota.live.merit`` helper."""
-    from tier0_sota.live import merit
-
-    return merit.validate_live_evidence_freshness(
-        live_ev,
-        now_utc=now_utc,
-        max_age_hours=max_age_hours,
-        future_skew_tolerance=future_skew_tolerance,
-    )
 
 
 def _evaluate_tier3_state_with_freshness(

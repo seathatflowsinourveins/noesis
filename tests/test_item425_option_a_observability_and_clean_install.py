@@ -644,7 +644,6 @@ def _publish(receipt_dir: Path | None, suffix: str, *, now: datetime) -> dict[st
 def test_meter_receipt_producer_mirrors_the_consumer_contract() -> None:
     assert gmr.GENAI_METER_RECEIPT_FILENAME == performance.GENAI_METER_RECEIPT_FILENAME
     assert gmr.GENAI_METER_RECEIPT_SCHEMA == performance.GENAI_METER_RECEIPT_SCHEMA
-    assert gmr.OTEL_GENAI_SEMCONV_VERSION == performance.OTEL_GENAI_SEMCONV_VERSION
     assert performance.DEFAULT_GENAI_RECEIPT_MAX_AGE_SECONDS == gmr.DEFAULT_RECEIPT_MAX_AGE_SECONDS
     assert performance._GENAI_ALLOWED_RECEIPT_SOURCE_IDS == gmr.ALLOWED_RECEIPT_SOURCE_IDS
     assert performance._GENAI_ALLOWED_RECEIPT_SOURCE_KINDS == gmr.ALLOWED_RECEIPT_SOURCE_KINDS
