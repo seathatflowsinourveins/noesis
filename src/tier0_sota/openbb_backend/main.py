@@ -5831,7 +5831,7 @@ def persymbol_e2e_matrix(
         if yr_f:
             if yr_f.isdigit():
                 clauses.append("year = ?")
-                params.append(int(yr_f))
+                params.append(_safe_int(yr_f))
             else:
                 clauses.append("upper(year_regime) LIKE ?")
                 params.append(f"%{yr_f}%")
@@ -5911,7 +5911,7 @@ def persymbol_e2e_matrix(
                     "strategy_id": strat_f or "COVERAGE_GAP_OR_UNRUN",
                     "arm_id": str(c.get("nautilus_catalog_source") or "NONE"),
                     "leg": leg_f or "ALL",
-                    "year": int(c.get("year") or 0) if str(c.get("year") or "").isdigit() else 0,
+                    "year": _safe_int(c.get("year")) if str(c.get("year") or "").isdigit() else 0,
                     "year_regime": str(c.get("year_regime") or ""),
                     "trades_count": 0,
                     "win_rate_pct": None,
@@ -8581,7 +8581,7 @@ def _parse_629b_positive_int_qty(raw_qty: Any) -> int:
     if isinstance(raw_qty, int):
         qty = raw_qty
     elif isinstance(raw_qty, str) and re.fullmatch(r"[0-9]+", raw_qty.strip()):
-        qty = int(raw_qty.strip())
+        qty = _safe_int(raw_qty.strip())
     else:
         raise HTTPException(
             status_code=400,

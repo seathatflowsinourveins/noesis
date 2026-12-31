@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -231,3 +233,21 @@ def test_enabled_submit_still_requires_bound_confirmation(tmp_path: Path, record
     path.write_text(json.dumps(_record()))
     assert client.post(SUBMIT, json=pending).status_code == 409
     recorder.assert_called_once()
+
+
+# `int` refuses the first two and reads the third as 20202021.
+@pytest.mark.parametrize(
+    "digits", ["\u00b2", "9" * 5000, "2020_2021"], ids=["superscript two", "too long", "two years"]
+)
+def test_unusual_digits_are_neither_a_year_nor_a_server_error(
+    tmp_path: Path, recorder: Mock, request: pytest.FixtureRequest, digits: str
+) -> None:
+    request.addfinalizer(partial(sys.set_int_max_str_digits, sys.get_int_max_str_digits()))
+    sys.set_int_max_str_digits(4300)  # Python's own limit, which a setting can change
+    client = TestClient(main.app, raise_server_exceptions=False)
+    (tmp_path / "persymbol_e2e_2020_2026_rows.parquet").touch()  # else no query is built
+    matrix = client.get("/tier0/persymbol-e2e-matrix", params={"year_regime": digits})
+    preview = client.post(PREVIEW, json={"alert_id": "x", "qty": digits, "dry_run": True})
+    assert (matrix.status_code, preview.status_code) == (200, 400)
+    assert matrix.json()[0]["year"] == 0
+    recorder.assert_not_called()

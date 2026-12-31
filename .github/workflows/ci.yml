@@ -518,6 +518,12 @@ jobs:
             tests/test_wave25_cicd_velocity_and_native_cli.py tests/test_wave24_b29a_regressions.py \
             tests/test_item425_option_a_observability_and_clean_install.py tests/test_item736_sota_dagster_otel.py
 
+      # On its own, because Schemathesis changes Hypothesis for the whole process.
+      - name: Random requests to every HTTP route of the workspace API
+        run: >-
+          uv run --frozen --isolated --group api-fuzz python -m pytest -p no:xdist -q
+          tests/test_openbb_backend_fuzz.py
+
       - name: Read-only MCP 2 and GitHub review loopback contracts
         shell: bash
         env:
