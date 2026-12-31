@@ -11,6 +11,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -154,6 +156,57 @@ def test_backtest_node_catalog_streaming_and_fail_closed_prewall(tmp_path: Path)
             symbols=("NVDA",),
             end_time=post_wall_ns,
         )
+
+
+_BOTH_TIMES = ("ts_event", "ts_init")
+_NS, _US, _MS = (pa.timestamp(unit, tz="UTC") for unit in ("ns", "us", "ms"))
+
+
+@pytest.mark.parametrize(
+    ("late_columns", "year", "stored_as", "int96", "folder"),
+    [
+        pytest.param(_BOTH_TIMES, 2026, (_NS, pa.int64()), False, "", id="integer"),
+        pytest.param(("ts_event",), 2026, (_NS,), False, "", id="only-ts_event"),
+        pytest.param(("ts_init",), 2026, (_NS,), False, "", id="only-ts_init"),
+        pytest.param(_BOTH_TIMES, 2026, (_NS,), False, "", id="nanoseconds"),
+        pytest.param(_BOTH_TIMES, 2026, (_US,), False, "", id="microseconds"),
+        pytest.param(_BOTH_TIMES, 2026, (_MS,), False, "", id="milliseconds"),
+        pytest.param(_BOTH_TIMES, 2600, (_US,), False, "", id="year-2600"),
+        pytest.param(_BOTH_TIMES, 2600, (_US,), True, "", id="year-2600-int96"),
+        # The library replays deeper folders too. "[1]" must not be taken for a pattern.
+        pytest.param(_BOTH_TIMES, 2026, (_NS,), False, "copy[1]", id="one-folder-deeper"),
+    ],
+)
+def test_catalog_backtest_refuses_one_bar_after_the_wall(
+    tmp_path: Path,
+    late_columns: tuple[str, ...],
+    year: int,
+    stored_as: tuple[pa.DataType, ...],
+    int96: bool,
+    folder: str,
+) -> None:
+    """One bar from 16 October 2026 on stops the run, whatever its folder and format."""
+    bars_df = _build_prewall_bars_df().filter(pl.col("symbol") == "NVDA").tail(5)
+    populate_nautilus_parquet_catalog(bars_df, tmp_path, clear_existing=True)
+    rep = eng.run_nautilus_catalog_backtest_node(tmp_path, symbols=("NVDA",))
+    assert rep["per_strategy"]["NVDA"]["bars_processed"] == 5  # 15 October is allowed
+
+    path = next((tmp_path / "data" / "bars").rglob("*.parquet"))
+    table = pq.read_table(path)
+    for name in _BOTH_TIMES:
+        times = table[name].cast(_US).to_pylist()
+        if name in late_columns:
+            times[-1] = datetime(year, 10, 16, tzinfo=UTC)
+        column = pa.array(times, type=_US)
+        for dtype in stored_as:
+            column = column.cast(dtype)
+        table = table.set_column(table.column_names.index(name), name, column)
+    target = path.parents[1] / folder / path.parent.name / path.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, target, use_deprecated_int96_timestamps=int96)
+
+    with pytest.raises(disc.PreWallViolationError):
+        eng.run_nautilus_catalog_backtest_node(tmp_path, symbols=("NVDA",))
 
 
 def test_collared_limit_oto_and_order_emulator_rth_parity() -> None:
