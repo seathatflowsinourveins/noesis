@@ -796,8 +796,15 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
 
-      - name: Verify lockfile is current
-        run: uv lock --check
+      # `uv lock --check` alone trusts every entry of a lock that fits its pyproject.toml.
+      # --refresh asks PyPI and counts the 7 days from now (ADR-0032).
+      - name: Verify all three lockfiles against PyPI
+        run: |
+          # To renew a refused lock: uv lock --refresh --no-build. The plain `uv lock` that uv suggests is not enough.
+          set -x
+          uv lock --check --refresh --no-build
+          uv lock --check --refresh --no-build --project ops/openbb-mcp
+          uv lock --check --refresh --no-build --project ops/openbb-odp
 
       - name: Sync locked dev environment
         run: uv sync --frozen --only-group dev --no-install-project --no-progress
