@@ -59,11 +59,7 @@ ANTHROPIC_EDGAR_JOB_CONFIG = {
         }
     }
 }
-ANTHROPIC_PROMPTFOO_JOB_CONFIG = {
-    "ops": {
-        "promptfoo_regression_op": {"config": {"provider": "anthropic", "model": "claude-opus-5-6"}}
-    }
-}
+ANTHROPIC_PROMPTFOO_CONFIG = {"provider": "anthropic", "model": "claude-opus-5-6"}
 T0 = datetime(2026, 12, 9, 21, 30, tzinfo=UTC)
 # The pool resolver takes its clock as an argument, so these tests never depend on today's date.
 POOL_NOW = datetime(2026, 12, 9, 21, 30, tzinfo=UTC)
@@ -1479,7 +1475,9 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
 
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", _recording_suite)
     with pytest.raises(dm.DailyBudgetExceededError, match="no banked-API pool headroom"):
-        defs.promptfoo_regression_job.execute_in_process(run_config=ANTHROPIC_PROMPTFOO_JOB_CONFIG)
+        defs.promptfoo_regression_op(
+            defs.PromptfooRegressionScheduleConfig.model_validate(ANTHROPIC_PROMPTFOO_CONFIG)
+        )
     assert started == []
     assert not (tmp_path / "op-root" / "manifests").exists()
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", real_suite)
@@ -2765,10 +2763,10 @@ def test_promptfoo_regression_op_names_the_receipt_dir_and_records_the_pool_sour
         }
 
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", _fake_suite)
-    result = defs.promptfoo_regression_job.execute_in_process(
-        run_config=ANTHROPIC_PROMPTFOO_JOB_CONFIG
+    result = defs.promptfoo_regression_op(
+        defs.PromptfooRegressionScheduleConfig.model_validate(ANTHROPIC_PROMPTFOO_CONFIG)
     )
-    assert result.success is True
+    assert result["status"] == "OK"
     assert captured["genai_meter_receipt_dir"] == tmp_path / "manifests"
     assert captured["mlflow_uri"] == LOOPBACK_MLFLOW
     assert captured["pool_balance"].balance_source == "static_fallback"

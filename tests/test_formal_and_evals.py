@@ -390,7 +390,6 @@ def test_dspy_reflection_module_and_dagster_definitions(
     assert schedule_names == [
         "daily_compounding_reflection_schedule",
         "daily_frontier_and_parity_schedule",
-        "weekday_promptfoo_regression_schedule",
         "weekday_pydantic_dbos_edgar_catalyst_schedule",
     ]
 
