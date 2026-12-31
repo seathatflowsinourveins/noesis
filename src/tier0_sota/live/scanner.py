@@ -1605,7 +1605,18 @@ def fetch_corporate_actions_paginated(
                         continue
                     for item in items:
                         if isinstance(item, Mapping):
-                            merged_raw.setdefault(str(bucket), []).append(dict(item))
+                            row = dict(item)
+                            # Alpaca also sends processed splits without their CUSIP, and alpaca-py
+                            # then refuses the whole answer. Nothing here reads the CUSIP.
+                            if (
+                                str(row.get("symbol") or "").strip()
+                                and (_safe_finite(row.get("old_rate")) or 0.0) > 0.0
+                                and (_safe_finite(row.get("new_rate")) or 0.0) > 0.0
+                                and _parse_iso_date_opt(row.get("ex_date"))
+                            ):
+                                for name in ("cusip", "old_cusip", "new_cusip"):
+                                    row[name] = row.get(name) or ""
+                            merged_raw.setdefault(str(bucket), []).append(row)
                         else:
                             merged_objs.setdefault(str(bucket), []).append(item)
             next_tok = resp.get("next_page_token")
