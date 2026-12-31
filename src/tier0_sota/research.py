@@ -9,6 +9,8 @@ import json
 import math
 import os
 import re
+import sys
+import warnings
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -1386,20 +1388,84 @@ def evaluate_hftbacktest_multi_order_markout(
     return primary
 
 
-def _compute_cpcv_pbo(trial_returns: Sequence[np.ndarray]) -> float | None:
-    elig = [
-        a
-        for r in trial_returns
-        if (a := np.asarray(r, float)).size >= MIN_CPCV_SAMPLES
-        and bool(np.all(np.isfinite(a)))
-        and float(np.std(a)) > 1e-12
-    ]
-    if len(elig) < 2:
+def _real_1d_native(value: Any, label: str) -> np.ndarray:
+    if type(value) is not np.ndarray or value.ndim != 1 or value.dtype.kind not in "fiu":
+        raise ValueError(f"{label} must be a 1D real-valued np.ndarray, got {type(value)}")
+    return value
+
+
+def _exact_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    """Finite elementwise equality with no lossy int64/uint64 -> float64 promotion."""
+    if a.shape != b.shape or not (np.isfinite(a).all() and np.isfinite(b).all()):
+        return False
+    if a.dtype.kind == b.dtype.kind == "f":
+        return bool(np.array_equal(a, b))
+    return a.tolist() == b.tolist()
+
+
+def _is_nonconstant(a: np.ndarray) -> bool:
+    with np.errstate(over="ignore", invalid="ignore"):
+        if a.size < 2 or not bool(np.isfinite(a).all()) or float(np.ptp(a)) <= 0.0:
+            return False
+        sd = float(np.std(a - np.median(a), ddof=1))
+    return math.isfinite(sd) and sd > 1e-12
+
+
+def _dated_series_info(value: Any, pd: Any, label: str) -> Any:
+    if (
+        pd is None
+        or type(value) is not pd.Series
+        or type(value.index) is not pd.DatetimeIndex
+        or value.index.hasnans
+        or not value.index.is_unique
+        or not isinstance(value.dtype, np.dtype)
+        or value.dtype.kind not in "fiu"
+    ):
+        raise ValueError(f"{label} must be a real pd.Series on a unique, NaT-free DatetimeIndex")
+    return value.sort_index()
+
+
+def _parse_trial_panel(raw: Any) -> tuple[Any, Any, Any, np.ndarray | None, Any, Any]:
+    """Return (dated series, native arms, float arms, valid matrix, its native columns, dates)."""
+    pd = sys.modules.get("pandas")
+    is_frame = pd is not None and type(raw) is pd.DataFrame
+    raw = [raw.iloc[:, i] for i in range(raw.shape[1])] if is_frame else raw
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray, tuple)):
+        raise ValueError(f"Unsupported trial panel type {type(raw)}")
+    series, joined_idx = None, None
+    if not (is_frame or (pd is not None and len(raw) > 0 and type(raw[0]) is pd.Series)):
+        arm_nat = [_real_1d_native(a, f"trial arm {i}") for i, a in enumerate(raw)]
+        m_len = min((a.size for a in arm_nat), default=0)
+        nat_cols = [a[:m_len] for a in arm_nat]
+    else:
+        if pd is None or len(raw) < 2:
+            raise ValueError("A dated trial panel needs >= 2 arms")
+        series = [_dated_series_info(a, pd, f"trial arm {i}") for i, a in enumerate(raw)]
+        joined = pd.concat(series, axis=1, join="inner").sort_index()
+        joined_idx = joined.index
+        if type(joined_idx) is not pd.DatetimeIndex:
+            raise ValueError("Trial arms mix tz-aware and tz-naive dates")
+        arm_nat = [a.to_numpy(copy=False) for a in series]
+        nat_cols = [joined.iloc[:, i].to_numpy(copy=False) for i in range(joined.shape[1])]
+    arms = [a.astype(np.float64) for a in arm_nat]
+    cols = [c.astype(np.float64) for c in nat_cols]
+    ok = len(arms) >= 2 and all(
+        a.size >= MIN_CPCV_SAMPLES and _is_nonconstant(a) for a in (*arms, *cols)
+    )
+    return series, arm_nat, arms, np.column_stack(cols) if ok else None, nat_cols, joined_idx
+
+
+def _same_instants(a: Any, b: Any) -> bool:
+    return len(a) == len(b) and (a.tz is None) == (b.tz is None) and bool((a == b).all())
+
+
+def _compute_cpcv_pbo(trial_returns: Any) -> float | None:
+    return _aligned_cpcv_pbo(_parse_trial_panel(trial_returns)[3])
+
+
+def _aligned_cpcv_pbo(mat: np.ndarray | None) -> float | None:
+    if mat is None or mat.shape[0] < cpcv_min_samples():
         return None
-    m_len = min(r.size for r in elig)
-    if m_len < cpcv_min_samples():
-        return None
-    mat = np.column_stack([r[:m_len] for r in elig])
     cpcv = _cpcv()
     is_r, oos_r = [], []
     for tri, tei in cpcv.split(mat):
@@ -1412,32 +1478,110 @@ def _compute_cpcv_pbo(trial_returns: Sequence[np.ndarray]) -> float | None:
     return float(mstats.compute_pbo(np.vstack(is_r), np.vstack(oos_r)).pbo)
 
 
-def _compute_empirical_trial_sr_variance(trial_returns: Sequence[np.ndarray]) -> float | None:
+def _compute_empirical_trial_sr_variance(trial_returns: Any) -> float | None:
     """Compute empirical cross-sectional variance of native-frequency trial Sharpe ratios."""
-    srs: list[float] = []
-    for r in trial_returns:
-        a = np.asarray(r, dtype=float)
-        if a.size < MIN_CPCV_SAMPLES or not bool(np.all(np.isfinite(a))):
-            continue
-        sd = float(np.std(a, ddof=1))
-        if sd > 1e-12:
-            srs.append(float(np.mean(a)) / sd)
-    if len(srs) < 2:
+    _, _, arms, mat, _, _ = _parse_trial_panel(trial_returns)
+    if mat is None:
         return None
+    srs = [float(np.mean(a)) / float(np.std(a - np.median(a), ddof=1)) for a in arms]
     var = float(np.var(np.asarray(srs, dtype=float), ddof=1))
     return max(1e-6, var) if math.isfinite(var) else None
 
 
 def falsify_trade_returns(
-    trade_returns: np.ndarray, *, n_trials_total: int, **o: Any
+    trade_returns: np.ndarray | Any, *, n_trials_total: int, **o: Any
 ) -> dict[str, Any]:
-    """Run skfolio CPCV, ml4t DSR/MinTRL/PBO, arch Hansen SPA & statsmodels HAC gates."""
-    tr_r = np.asarray(trade_returns, dtype=float)
+    """Run skfolio CPCV, ml4t DSR/MinTRL/PBO, arch Hansen SPA & statsmodels HAC gates.
+
+    For dated or explicitly aligned trials, identify the exact native arm with
+    candidate_trial_index or attest independence with candidate_is_independent=True.
+    """
+    pd, tr_s = sys.modules.get("pandas"), None
+    if pd is not None and type(trade_returns) is pd.Series:
+        tr_s = _dated_series_info(trade_returns, pd, "trade_returns")
+        tr_nat = tr_s.to_numpy(copy=False)
+    else:
+        tr_nat = _real_1d_native(trade_returns, "trade_returns")
+    tr_r = tr_nat.astype(np.float64)
     n_s, n_t = int(tr_r.size), max(1, int(n_trials_total))
-    pbo = o.get("pbo")
-    trial_rets = o.get("trial_returns")
-    if trial_rets is not None and pbo is None:
-        pbo = _compute_cpcv_pbo(trial_rets)
+    finite = bool(np.all(np.isfinite(tr_r)))
+    pbo, raw, trials = o.get("pbo"), o.get("trial_panel"), o.get("trial_returns")
+    aligned, cand = o.get("trials_are_aligned"), o.get("candidate_trial_index")
+    indep = o.get("candidate_is_independent")
+    if raw is not None and trials is not None:
+        raise ValueError("Pass either trial_panel or trial_returns, not both")
+    raw = trials if raw is None else raw
+    if type(aligned) not in (bool, type(None)) or type(cand) not in (int, type(None)):
+        raise ValueError("trials_are_aligned must be a bool and candidate_trial_index an int")
+    if type(indep) not in (bool, type(None)):
+        raise ValueError("candidate_is_independent must be a bool")
+    if raw is None and (aligned is not None or cand is not None or indep is not None):
+        raise ValueError(
+            "trials_are_aligned/candidate_trial_index/candidate_is_independent "
+            "require a trial panel"
+        )
+    if cand is not None and indep is True:
+        raise ValueError(
+            "Pass either candidate_trial_index or candidate_is_independent=True, not both"
+        )
+    arm_s, arm_nat, arms, mat, _, joined_idx = (
+        _parse_trial_panel(raw) if raw is not None else (None, [], [], None, [], None)
+    )
+    if indep is True and arm_s is None and not aligned:
+        raise ValueError(
+            "candidate_is_independent requires a dated trial panel or trials_are_aligned=True"
+        )
+    raw_arms: list[Any] = [*raw] if isinstance(raw, Sequence) else [raw]
+    if arm_s and tr_s is None and not all(a.index.is_monotonic_increasing for a in raw_arms):
+        raise ValueError(
+            "Unsorted dated trial panel requires a DatetimeIndex-indexed pd.Series candidate"
+        )
+    if (
+        tr_s is not None
+        and arm_s is not None
+        and joined_idx is not None
+        and (tr_s.index.tz is None) != (joined_idx.tz is None)
+    ):
+        raise ValueError("Candidate and dated trial panel mix tz-aware and tz-naive DatetimeIndex")
+    if cand is not None and not (
+        0 <= cand < len(arm_nat)
+        and _exact_equal(tr_nat, arm_nat[cand])
+        and (tr_s is None or arm_s is None or _same_instants(tr_s.index, arm_s[cand].index))
+    ):
+        raise ValueError("candidate_trial_index does not match trade_returns")
+    spa_scope, spa_in_bm, spa_mats = "candidate_only", None, [tr_r.reshape(-1, 1)]
+    joint_mat: np.ndarray | None = None
+    joint_cand_col: int | None = None
+    if raw is not None:
+        if mat is None:
+            spa_scope = "panel_invalid_fail_closed"
+        elif arm_s is None and not aligned:
+            spa_scope = "candidate_only_unaligned_trials"
+        elif cand is not None:
+            spa_scope, spa_mats = "panel_selected_member", [mat]
+        elif indep is True:
+            spa_scope, spa_mats = "panel_and_separate_candidate", [mat, *spa_mats]
+            if pd is not None and tr_s is not None and arm_s is not None and joined_idx is not None:
+                dated_mat = pd.DataFrame(mat, index=joined_idx)
+                ov = pd.concat([dated_mat, tr_s.astype(float)], axis=1, join="inner").sort_index()
+                if len(ov) >= MIN_CPCV_SAMPLES:  # else a disjoint holdout window
+                    joint_mat = ov.to_numpy(dtype=np.float64, copy=True)
+            elif len(tr_r) == len(mat):
+                joint_mat = np.column_stack([mat, tr_r])
+            else:
+                spa_scope = "panel_invalid_fail_closed"
+            if joint_mat is not None:
+                if all(_is_nonconstant(col) for col in joint_mat.T):
+                    spa_mats.append(joint_mat)
+                    joint_cand_col = mat.shape[1]
+                else:
+                    spa_scope = "panel_invalid_fail_closed"
+        else:
+            spa_scope = "panel_invalid_fail_closed"
+    if spa_scope == "panel_invalid_fail_closed":
+        spa_in_bm, spa_mats, pbo = False, [], None
+    if pbo is None and spa_scope != "panel_invalid_fail_closed":
+        pbo = _aligned_cpcv_pbo(mat)
     worst_pct = round(float(np.min(tr_r)) * 100.0, 4) if n_s > 0 else 0.0
     hlz_t = hlz_t_hurdle(n_t)
     if n_s < MIN_CPCV_SAMPLES:
@@ -1460,6 +1604,8 @@ def falsify_trade_returns(
             "hlz_t_hurdle_raw": hlz_t,
             "spa_p": 1.0,
             "spa_p_upper": 1.0,
+            "spa_scope": spa_scope,
+            "spa_candidate_in_better_models": spa_in_bm,
             "gate_checks": {
                 "2_return_positive": False,
                 "3_cpcv_oos_positive": False,
@@ -1474,46 +1620,78 @@ def falsify_trade_returns(
     cpcv_ok = n_s >= min_cpcv_n
     splits: list[Any] = list(_cpcv().split(tr_r.reshape(-1, 1))) if cpcv_ok else []
     te_idx = [np.concatenate(te) if isinstance(te, (list, tuple)) else te for _, te in splits]
-    split_oos_means = [float(np.mean(tr_r[idx])) for idx in te_idx] if cpcv_ok else []
-    cpcv_oos_m = float(np.mean(split_oos_means)) if split_oos_means else 0.0
-    cpcv_oos_min = float(np.min(split_oos_means)) if split_oos_means else 0.0
-    cpcv_oos_med = float(np.median(split_oos_means)) if split_oos_means else 0.0
-    cpcv_oos_p05 = float(np.percentile(split_oos_means, 5)) if split_oos_means else 0.0
-    mean_r, std_r = float(np.mean(tr_r)), float(np.std(tr_r, ddof=1))
-    if o.get("variance_trials") is not None:
-        vt = max(1e-6, float(o["variance_trials"]))
-    elif trial_rets is not None and (emp_vt := _compute_empirical_trial_sr_variance(trial_rets)):
-        vt = emp_vt
-    else:
-        vt = 0.25
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        split_oos_means = [float(np.mean(tr_r[idx])) for idx in te_idx] if cpcv_ok else []
+        cpcv_oos_m = float(np.mean(split_oos_means)) if split_oos_means else 0.0
+        cpcv_oos_min = float(np.min(split_oos_means)) if split_oos_means else 0.0
+        cpcv_oos_med = float(np.median(split_oos_means)) if split_oos_means else 0.0
+        cpcv_oos_p05 = float(np.percentile(split_oos_means, 5)) if split_oos_means else 0.0
+        mean_r, nonconst_tr = float(np.mean(tr_r)), _is_nonconstant(tr_r)
+        if o.get("variance_trials") is not None:
+            vt = max(1e-6, float(o["variance_trials"]))
+        elif mat is not None:
+            srs = [float(np.mean(a)) / float(np.std(a - np.median(a), ddof=1)) for a in arms]
+            var = float(np.var(np.asarray(srs, dtype=float), ddof=1))
+            vt = max(1e-6, var) if math.isfinite(var) else 0.25
+        else:
+            vt = 0.25
     dsr_val, min_trl = 0.0, None
-    if std_r > 1e-12:
+    if nonconst_tr:
         from ml4t.diagnostic.evaluation import stats as mstats
         from scipy.stats import kurtosis, skew
 
-        dsr_res = mstats.deflated_sharpe_ratio_from_statistics(
-            mean_r / std_r,
-            n_s,
-            n_t,
-            vt,
-            skewness=float(skew(tr_r)),
-            excess_kurtosis=float(kurtosis(tr_r)),
-            frequency="daily",
-        )
-        dsr_val = float(dsr_res.probability)
-        mt_res = mstats.compute_min_trl(returns=tr_r, target_sharpe=0.0, frequency="daily")
-        min_trl = float(mt_res.min_trl) if np.isfinite(mt_res.min_trl) else None
+        cx = tr_r - np.median(tr_r)  # centering keeps the moments accurate at large offsets
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            sd_r, sk_val, ku_val = float(np.std(cx, ddof=1)), float(skew(cx)), float(kurtosis(cx))
+        if math.isfinite(sk_val) and math.isfinite(ku_val):
+            dsr_res = mstats.deflated_sharpe_ratio_from_statistics(
+                mean_r / sd_r,
+                n_s,
+                n_t,
+                vt,
+                skewness=sk_val,
+                excess_kurtosis=ku_val,
+                frequency="daily",
+            )
+            dsr_val = float(dsr_res.probability)
+            try:
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    mt_res = mstats.compute_min_trl(
+                        returns=tr_r, target_sharpe=0.0, frequency="daily"
+                    )
+                min_trl = float(mt_res.min_trl) if np.isfinite(mt_res.min_trl) else None
+            except OverflowError:
+                min_trl = None
     hac_t, spa_p, spa_pu = 0.0, 1.0, 1.0
-    if std_r > 1e-12:
+    if nonconst_tr:
         import statsmodels.api as sm
         from arch.bootstrap import SPA
 
         nw = max(1, int(4 * (n_s / 100.0) ** (2.0 / 9.0)))
         ols = sm.OLS(tr_r, np.ones((n_s, 1))).fit(cov_type="HAC", cov_kwds={"maxlags": nw})
         hac_t = float(ols.tvalues[0])
-        spa = SPA(np.zeros_like(tr_r), (-tr_r).reshape(-1, 1), block_size=2, reps=300, seed=42)
-        spa.compute()
-        spa_p, spa_pu = float(spa.pvalues["consistent"]), float(spa.pvalues["upper"])
+        # arch warns about a zero-variance differential in SPA.__init__, then reports p=0.0.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            spas = [SPA(np.zeros(len(m)), -m, block_size=2, reps=300, seed=42) for m in spa_mats]
+            for spa in spas:
+                spa.compute()
+        # An overflowing kernel variance also yields p=0.0, so check the variances themselves.
+        lr_vars = [getattr(s, "_loss_diff_var", None) for s in spas]
+        if any("loss differential has a variance of 0" in str(w.message) for w in caught) or any(
+            v is not None and not bool(np.all(np.isfinite(v) & (np.asarray(v, float) > 0.0)))
+            for v in lr_vars
+        ):
+            spa_p, spa_pu, spa_in_bm, pbo = 1.0, 1.0, False, None
+        elif spas:  # componentwise worst p-value; any non-finite p-value propagates as NaN
+            # The only member SPA or the final joint SPA contains the candidate column.
+            cand_col = cand if spa_scope == "panel_selected_member" else joint_cand_col
+            if cand_col is not None:
+                bm_c = spas[-1].better_models(pvalue=0.05, pvalue_type="consistent")
+                bm_u = spas[-1].better_models(pvalue=0.05, pvalue_type="upper")
+                spa_in_bm = cand_col in np.intersect1d(bm_c, bm_u)
+            ps = np.array([[float(s.pvalues[k]) for k in ("consistent", "upper")] for s in spas])
+            spa_p, spa_pu = map(float, np.where(np.isfinite(ps), ps, np.nan).max(axis=0))
     # Evaluate all gate booleans ONCE from raw unrounded finite floats (prevents rounding flips).
     n_oos_paths = int(_cpcv().n_test_paths) if cpcv_ok else 0
     mean_ok = bool(math.isfinite(mean_r) and mean_r > 0.0)
@@ -1533,6 +1711,7 @@ def falsify_trade_returns(
         and pbo_ok
     )
     spa_ok = bool(math.isfinite(spa_p) and math.isfinite(spa_pu) and spa_p < 0.05 and spa_pu < 0.05)
+    spa_ok = spa_ok and spa_in_bm is not False
     hac_ok = bool(math.isfinite(hac_t) and math.isfinite(hlz_t) and hac_t >= hlz_t)
     gate_checks = {
         "2_return_positive": mean_ok,
@@ -1542,6 +1721,7 @@ def falsify_trade_returns(
         "6_hac_t_stat_significant": hac_ok,
     }
     prom = all(gate_checks.values())
+    discard = "DISCARD" if cpcv_ok or not finite else "DISCARD_INSUFFICIENT_PATHS"
     return {
         "n_trades": n_s,
         "worst_trade_pct": worst_pct,
@@ -1562,9 +1742,11 @@ def falsify_trade_returns(
         "hlz_t_hurdle_raw": hlz_t,
         "spa_p": round(spa_p, 4),
         "spa_p_upper": round(spa_pu, 4),
+        "spa_scope": spa_scope,
+        "spa_candidate_in_better_models": spa_in_bm,
         "gate_checks": gate_checks,
         "promoted": prom,
-        "verdict": "PROMOTE" if prom else ("DISCARD" if cpcv_ok else "DISCARD_INSUFFICIENT_PATHS"),
+        "verdict": "PROMOTE" if prom else discard,
     }
 
 
@@ -4553,7 +4735,7 @@ def calibrate_extreme_mover_weights_optuna(
         holdout_features_df, weights=baseline_weights, score_threshold=0.38, top_k=top_k
     )
 
-    trial_daily_f1_series: list[np.ndarray] = []
+    trial_daily_f1_series: list[Any] = []
 
     def _objective(trial: optuna.Trial) -> float:
         raw_w = {col: trial.suggest_float(col, 0.05, 1.0) for col in disc.EARLY_MOVER_FEATURE_COLS}
@@ -4562,9 +4744,14 @@ def calibrate_extreme_mover_weights_optuna(
         ev = disc.evaluate_early_mover_detection(
             train_features_df, weights=norm_w, score_threshold=thr, top_k=top_k
         )
-        f1_arr = np.asarray([float(d["f1_at_k"]) for d in ev["daily_metrics"]], dtype=float)
-        if f1_arr.size >= 2:
-            trial_daily_f1_series.append(f1_arr)
+        dm = ev["daily_metrics"]
+        d_s = pl.Series([date.fromisoformat(str(d["trade_date"])) for d in dm], dtype=pl.Date)
+        f1_s = pl.Series([float(d["f1_at_k"]) for d in dm], dtype=pl.Float64)
+        trial_daily_f1_series.append(
+            pl.DataFrame({"d": d_s.cast(pl.Datetime("us")), "v": f1_s})
+            .to_pandas()
+            .set_index("d")["v"]
+        )
         lead_bonus = max(0.0, min(1.0, float(ev["median_lead_minutes_to_peak"]) / 180.0))
         return (
             0.45 * float(ev["recall_at_k"]) + 0.35 * float(ev["precision_at_k"]) + 0.20 * lead_bonus
