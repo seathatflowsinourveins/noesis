@@ -1922,19 +1922,9 @@ def test_live_tier2_tv_confirm_and_tier3_status_cli_modes(
     # 2. --confirm-tv-alert-live delegates cleanly to execution.submit_confirmed_tv_preset_live.
     captured: dict[str, Any] = {}
 
-    def fake_submit_live(
-        evidence_dir: Path, *, alert_id: str, live_manifest_dir: Path, qty: int, dry_run: bool
-    ) -> dict[str, Any]:
-        captured.update(
-            {
-                "shared_dir": evidence_dir,
-                "alert_id": alert_id,
-                "live_dir": live_manifest_dir,
-                "qty": qty,
-                "dry_run": dry_run,
-            }
-        )
-        return {"ok": True, "tier": "TIER_2_OPERATOR_CONFIRMED", "dry_run": dry_run}
+    def fake_submit_live(evidence_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs, shared_dir=evidence_dir)
+        return {"ok": True, "dry_run": kwargs["dry_run"]}
 
     monkeypatch.setattr(execution, "submit_confirmed_tv_preset_live", fake_submit_live)
     monkeypatch.setattr(
@@ -1957,9 +1947,11 @@ def test_live_tier2_tv_confirm_and_tier3_status_cli_modes(
     assert captured == {
         "shared_dir": shared_dir,
         "alert_id": "aa00000000000001",
-        "live_dir": live_dir,
+        "live_manifest_dir": live_dir,
         "qty": 2,
         "dry_run": True,
+        "expected_preset_sha256": None,
+        "price_limit": None,
     }
 
     # 3. --live-tier3-status with --init-merit-state initializes state once without overwriting.

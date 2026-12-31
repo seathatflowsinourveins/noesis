@@ -16058,6 +16058,10 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
                 now_utc=sess_sim.now,
                 farm=sess_farm,
                 data_client=_quotes_at(sess_sim.now),
+                expected_preset_sha256=execution._preset_sha256(
+                    execution._load_staged_tv_preset(shared_dir, alert_id)[0]
+                ),
+                price_limit=Decimal("101"),
             )
         assert res["ok"] is True and res["submitted"] is True and res["qty"] == 2
         assert res["session"] == sess and res["order_type"] == exp_mode
