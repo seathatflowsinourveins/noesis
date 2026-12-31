@@ -2498,7 +2498,7 @@ review-codex-diff base="origin/main": (_review-guard base)
       --ignore-user-config --disable apps --disable plugins --disable skill_mcp_dependency_install \
       -c mcp_servers.edgartools.enabled=false -c mcp_servers.xerj.enabled=false \
       -c mcp_servers.nautilus-engine.enabled=false -c mcp_servers.codebase-memory.enabled=false \
-      --effort xhigh --no-read-memories review --base "$1"
+      --effort xhigh --no-read-memories --ephemeral review --base "$1"
 
 # Enter /eval-builder in the interactive Claude Code session.
 [script("bash", "-euo", "pipefail")]
