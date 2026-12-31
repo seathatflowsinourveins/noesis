@@ -458,6 +458,7 @@ def test_native_review_argv_stdin_and_refusals(repo: Path, recipe: str, model: s
         assert not capture.exists() and not (repo / "injected").exists()
     (repo / "message.txt").write_text("blocked-payload\n")
     _git(repo, "commit", "-qm", "synthetic leak", "--", "message.txt")
+    (repo / "message.txt").write_text("clean again\n")  # HEAD still holds the leak.
     refused = review("HEAD^")
     assert refused.returncode == 2 and "Gitleaks" in refused.stderr and not capture.exists()
     assert "blocked-payload" not in refused.stdout + refused.stderr
@@ -466,6 +467,76 @@ def test_native_review_argv_stdin_and_refusals(repo: Path, recipe: str, model: s
     _git(repo, "commit", "-qm", "protected path")
     refused = review("HEAD^")
     assert refused.returncode == 2 and "protected" in refused.stderr and not capture.exists()
+
+
+@POSIX
+@pytest.mark.parametrize("recipe", ["pr-review-parallel", "pr-review-full"])
+def test_multi_reviewer_recipes_refuse_credentials(repo: Path, recipe: str) -> None:
+    # Never start a provider: stand-ins for every reviewer and linter only record a start.
+    tools, started = repo / ".git/tools", repo / ".git/started"
+    tools.mkdir()
+    clis = ("codex", "claude", "pi", "omp", "opencode", "gemini", "agy", "reviewdog", "uv", "ruff")
+    for cli in clis:
+        (tools / cli).write_text(
+            f"#!/bin/sh\n: > '{started}'\n"
+            'for arg; do case "$arg" in *.rdjson) : > "$arg" ;; esac; done\n'
+        )
+        (tools / cli).chmod(0o755)
+    env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(tools), "TMPDIR": str(tools)}
+
+    def review_last_commit() -> tuple[int, bool]:
+        started.unlink(missing_ok=True)
+        command = [_executable("just"), recipe, "HEAD^"]
+        run = subprocess.run(command, cwd=repo, env=env, capture_output=True, timeout=60)
+        return run.returncode, started.exists()
+
+    changes = [["config.json"], ["deploy/token"], ["küche/Auth.JSON"], [".env.d/prod"], ["id.pem"]]
+    changes += [["age.txt"], ["live-age.txt"], ["tokens"]]
+    # More names than a pipe holds: `git diff | grep -q` under pipefail let this change through.
+    deep = "/".join(letter * 200 for letter in "abc")
+    changes.append([".env.local", *(f"{deep}/{i}" for i in range(300))])
+    for paths in changes:
+        for path in paths:
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text("fixture only\n")
+        _git(repo, "add", "-f", ".")
+        _git(repo, "commit", "-qm", "credential file")
+        assert review_last_commit() == (2, False), paths[0]
+    _git(repo, "mv", "id.pem", "id.txt")
+    _git(repo, "commit", "-qm", "renamed credential file")
+    assert review_last_commit() == (2, False)
+    (repo / "REVIEW.md").write_text("plain edit\n")
+    _git(repo, "commit", "-qam", "plain edit")
+    assert review_last_commit() == (0, True)
+    # The guard uses the head that it is given, also if HEAD has moved to an older commit.
+    plain = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-q", "--detach", "HEAD~3")
+    command = [_executable("just"), "_review-guard", f"{plain}^", plain]
+    assert subprocess.run(command, cwd=repo, env=env, capture_output=True).returncode == 0
+    _git(repo, "checkout", "-q", plain)
+    # Only pr-review-parallel sends uncommitted changes of tracked files.
+    parallel = recipe == "pr-review-parallel"
+    _git(repo, "mv", "id.txt", "id.key")
+    assert review_last_commit() == ((2, False) if parallel else (0, True))
+    _git(repo, "mv", "id.key", "id.txt")
+    # A secret saved right after the guard: the patch scan refuses it (1), next time the guard (2).
+    (tools / "gitleaks").write_text(
+        f"#!/bin/sh\n'{_executable('gitleaks')}' \"$@\" && echo blocked-payload > REVIEW.md\n"
+    )
+    (tools / "gitleaks").chmod(0o755)
+    for code in (1, 2):
+        assert review_last_commit() == ((code, False) if parallel else (0, True))
+    _git(repo, "commit", "-qam", "synthetic leak")
+    assert review_last_commit() == (2, False)
+    # The patch leaves uv.lock out. Renamed, it enters the patch as a new file with all its text.
+    (tools / "gitleaks").unlink()
+    (repo / "REVIEW.md").write_text("clean again\n")
+    (repo / "uv.lock").write_text("blocked-payload\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "leak in the lock file")
+    _git(repo, "mv", "uv.lock", "notes.txt")
+    _git(repo, "commit", "-qm", "renamed lock file")
+    assert review_last_commit() == (1, False)
 
 
 def test_review_corpus_and_immutable_defaults() -> None:

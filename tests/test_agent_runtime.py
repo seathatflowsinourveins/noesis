@@ -2681,7 +2681,7 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
     # pr-review-full binds strictly to committed base..HEAD, includes ARCHITECTURE_MANIFEST.json,
     # and explicitly accounts for excluded lockfiles and merge-tree status.
     assert 'head_sha="$(git rev-parse --verify HEAD)"' in just_text
-    assert 'changed_files="$(git diff --name-only "$base_sha" "$head_sha" --)"' in just_text
+    assert 'just _review-guard "$base_sha" "$head_sha"' in just_text
     expected_diff_cmd = (
         'git diff --no-ext-diff --no-textconv --output="$out/changes.patch" '
         "\"$base_sha\" \"$head_sha\" -- . ':!uv.lock' ':!mise.lock'"
