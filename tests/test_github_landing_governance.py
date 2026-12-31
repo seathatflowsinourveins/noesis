@@ -1019,12 +1019,25 @@ def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
         body = _extract_just_os_recipe(just, "pr-review-parallel", os_name)
         assert f'[{os_name}]\npr-review-parallel base="origin/main":' in just
         assert "git rev-parse --verify --end-of-options" in body and "{{base}}" not in body
-        assert "git merge-base HEAD" in body and "changes.patch" in body
+        assert "Commit your changes first" in body and "changes.patch" in body
         (diff,) = [line for line in body.splitlines() if line.startswith("git diff ")]
         assert diff.startswith("git diff --no-ext-diff --no-textconv ")
         assert diff.endswith(" -- . ':!uv.lock' ':!mise.lock' ':!ARCHITECTURE_MANIFEST.json'")
         assert "just --jobs 4 _pr-reviews" in body
 
+    unix = _extract_just_os_recipe(just, "pr-review-parallel", "unix")
+    assert 'just _review-guard "$base_sha" "$head_sha"\n' in unix
+    # PowerShell cannot run the Bash guard, so the Windows body repeats its list of paths.
+    guard = _extract_just_os_recipe(just, "_review-guard", "unix")
+    guarded, repeated = (re.findall(r"':\(glob,icase\)\S+'", text) for text in (guard, body))
+    assert guarded and repeated == guarded
+    # From 7.4 on PowerShell stops at a failed command when this preference is set.
+    assert body.startswith("#Requires -Version 7.4\n")
+    assert "$PSNativeCommandUseErrorActionPreference = $true\n" in body
+    assert "@(git diff --name-only --no-renames $env:PR_REVIEW_BASE $head -- `\n" in body
+    assert 'changes.patch" $env:PR_REVIEW_BASE $head -- . ' in body
+    assert "\nif ($secretHits.Count -gt 0) { throw " in body
+    assert 'changes.patch" | gitleaks stdin --redact --no-banner\njust --jobs 4 ' in body
     assert "[parallel]\n_pr-reviews: _pr-codex _pr-claude _pr-pi _pr-reviewdog" in just
     assert "_pr-codex:\n    just codex-review " in just
     assert "_pr-pi:\n    just review-pi " in just
@@ -4369,7 +4382,7 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
     full_rev = _extract_just_os_recipe(just, "pr-review-full", "unix")
     for token in (
         "chmod 700",
-        "Refusing protected credential path in review diff",
+        'just _review-guard "$base_sha" "$head_sha"',
         "just codex-review",
         "launch claude bash -c 'env -u ANTHROPIC_API_KEY claude --model claude-opus-5-6 "
         "--effort high -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob",
