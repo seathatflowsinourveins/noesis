@@ -443,6 +443,7 @@ def test_compounding_reflection_cross_leg_empirical_pbo_and_no_hardcoded_pbo(
     import re
 
     import numpy as np
+    import optuna
     from scripts.run_compounding_reflection import run_compounding_reflection
 
     from tier0_sota.research import cpcv_min_samples, falsify_trade_returns
@@ -502,10 +503,19 @@ def test_compounding_reflection_cross_leg_empirical_pbo_and_no_hardcoded_pbo(
     assert rep["dspy"]["live_reflection"]["executed_live"] is False
     assert rep["dspy"]["live_reflection"]["metric_score"] is None
 
-    # Second run on the same optuna.db must carry cumulative n_trials_total >= 6 (no undercounting).
+    # A stored trial of an older run counts, but its score cannot pick the profile of this run.
+    study = optuna.load_study(
+        study_name=rep["optuna"]["study_name"], storage=rep["optuna"]["storage_url"]
+    )
+    old = next(t for t in study.trials if t.params["profile"] != rep["optuna"]["best_profile"])
+    study.add_trial(
+        optuna.trial.create_trial(params=old.params, distributions=old.distributions, value=99.0)
+    )
+    # Second run on the same optuna.db must carry every earlier trial (no undercounting).
     rep2 = run_compounding_reflection(offline=True, mode="offline", manifest_dir=tmp_path)
-    assert rep2["optuna"]["trials_total"] == 6
-    assert rep2["cross_leg_falsification"]["COMBINED"]["n_trials_total"] >= 6
+    assert rep2["optuna"]["best_profile"] == rep["optuna"]["best_profile"]
+    assert rep2["optuna"]["trials_total"] == 7
+    assert rep2["cross_leg_falsification"]["COMBINED"]["n_trials_total"] >= 7
 
 
 def test_dspy_gepa_quantitative_metric_and_live_offline_separation() -> None:

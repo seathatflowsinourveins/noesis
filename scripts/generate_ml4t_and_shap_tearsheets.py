@@ -734,7 +734,8 @@ def run_skfolio_cpcv_analysis(
     sel_rets: np.ndarray | None = None
     sel_sr_daily: float | None = None
     sel_sr_ann: float | None = None
-    dsr_res = None
+    luck: float | None = None
+    dsr_val: float | None = None
     min_trl_val: float | None = None
     if selected_arm_id is not None and selected_arm_id in arm_list:
         rets = returns_1x[:, arm_list.index(selected_arm_id)]
@@ -742,7 +743,7 @@ def run_skfolio_cpcv_analysis(
         sel_std = float(np.std(rets, ddof=1))
         sr_daily = (sel_mean / sel_std) if sel_std > 1e-12 else 0.0
         sel_rets, sel_sr_daily, sel_sr_ann = rets, sr_daily, sr_daily * math.sqrt(252.0)
-        if n_trials_total is not None:
+        if n_trials_total is not None and n_trials_total > 0:
             arm_daily_srs = [
                 float(
                     np.mean(returns_1x[:, i]) / max(float(np.std(returns_1x[:, i], ddof=1)), 1e-12)
@@ -750,14 +751,14 @@ def run_skfolio_cpcv_analysis(
                 for i in range(n_arms)
             ]
             var_trials = max(1e-6, float(np.var(np.asarray(arm_daily_srs, dtype=float), ddof=1)))
-            dsr_res = mstats.deflated_sharpe_ratio_from_statistics(
-                observed_sharpe=sr_daily,
-                n_samples=int(rets.size),
-                n_trials=int(n_trials_total),
-                variance_trials=var_trials,
-                skewness=float(skew(rets)) if sel_std > 1e-12 else 0.0,
-                excess_kurtosis=float(kurtosis(rets)) if sel_std > 1e-12 else 0.0,
-                frequency="daily",
+            # Bailey and Lopez de Prado (2014), as in research.falsify_trade_returns.
+            luck = mstats.compute_expected_max_sharpe(int(n_trials_total), var_trials)
+            dsr_val = mstats.probabilistic_sharpe_ratio(
+                sr_daily,
+                luck,
+                int(rets.size),
+                float(skew(rets)) if sel_std > 1e-12 else 0.0,
+                float(kurtosis(rets, fisher=False)) if sel_std > 1e-12 else 3.0,
             )
         min_trl_res = mstats.compute_min_trl(returns=rets, target_sharpe=0.0, frequency="daily")
         if np.isfinite(float(min_trl_res.min_trl)):
@@ -798,12 +799,8 @@ def run_skfolio_cpcv_analysis(
             "n_trials_total": n_trials_total,
             "observed_sharpe_ann": _finite_or_none(sel_sr_ann, 4),
             "observed_sharpe_daily": _finite_or_none(sel_sr_daily, 6),
-            "dsr_probability": (
-                _finite_or_none(dsr_res.probability, 6) if dsr_res is not None else None
-            ),
-            "expected_max_sharpe_daily": (
-                _finite_or_none(dsr_res.expected_max_sharpe, 6) if dsr_res is not None else None
-            ),
+            "dsr_probability": _finite_or_none(dsr_val, 6),
+            "expected_max_sharpe_daily": _finite_or_none(luck, 6),
             "pbo": _finite_or_none(pbo_res.pbo, 4),
             "pbo_n_combinations": int(pbo_res.n_combinations),
             "min_trl_sessions": min_trl_val,
