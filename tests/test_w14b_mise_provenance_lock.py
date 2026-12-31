@@ -1,4 +1,4 @@
-"""Offline contract for mise locked installs and their recorded provenance."""
+"""Offline checks for mise lock settings, platform coverage, downloads, and provenance."""
 
 import re
 import tomllib
@@ -8,6 +8,41 @@ from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CHECKSUM = re.compile(r"sha256:[0-9a-fA-F]{64}|sha512:[0-9a-fA-F]{128}")
+
+ALL_SEVEN_PLATFORMS = (
+    "linux-arm64",
+    "linux-arm64-musl",
+    "linux-x64",
+    "linux-x64-musl",
+    "macos-arm64",
+    "macos-x64",
+    "windows-x64",
+)
+MACOS_PLATFORMS = ("macos-arm64", "macos-x64")
+SEVEN_PLATFORM_TOOLS = (
+    "age",
+    "ast-grep",
+    "duckdb",
+    "fnox",
+    "github:abhinav/git-spice",
+    "github:quint-co/quint",
+    "gitleaks",
+    "just",
+    "node",
+    "opa",
+    "prek",
+    "python",
+    "reviewdog",
+    "ruff",
+    "syft",
+    "trivy",
+    "uv",
+    "zizmor",
+)
+REQUIRED_LOCKED_PLATFORMS = frozenset(
+    {(tool, platform) for tool in SEVEN_PLATFORM_TOOLS for platform in ALL_SEVEN_PLATFORMS}
+    | {("powershell", platform) for platform in MACOS_PLATFORMS}
+)
 
 # Each of these tools records the same method on all seven platforms.
 REQUIRED_PROVENANCE = frozenset(
@@ -22,15 +57,7 @@ REQUIRED_PROVENANCE = frozenset(
         "uv": "github-attestations",
         "zizmor": "github-attestations",
     }.items()
-    for platform in (
-        "linux-arm64",
-        "linux-arm64-musl",
-        "linux-x64",
-        "linux-x64-musl",
-        "macos-arm64",
-        "macos-x64",
-        "windows-x64",
-    )
+    for platform in ALL_SEVEN_PLATFORMS
 )
 
 
@@ -50,6 +77,13 @@ def test_mise_locked_provenance_settings() -> None:
     assert settings["lockfile"] is True
     assert settings["locked_verify_provenance"] is True
     assert settings["minimum_release_age"] == "7d"
+
+
+def test_mise_lock_retains_all_expected_platforms() -> None:
+    present_list = [(tool, platform) for tool, platform, _ in _locked_platforms()]
+    assert len(REQUIRED_LOCKED_PLATFORMS) == 128
+    assert len(present_list) == len(set(present_list))
+    assert set(present_list) >= REQUIRED_LOCKED_PLATFORMS
 
 
 def test_mise_lock_retains_recorded_provenance() -> None:
