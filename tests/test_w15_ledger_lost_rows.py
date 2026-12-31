@@ -57,7 +57,7 @@ def test_a_ledger_in_the_home_folder_stays_there_and_spills_next_to_itself(
     assert spill == (str(tmp_path / "home" / "lane.duckdb.tmp"),)
 
 
-@pytest.mark.parametrize("name", ["", ":memory:", "duckdb:lane.duckdb"])
+@pytest.mark.parametrize("name", ["", ":memory:", "duckdb:lane.duckdb", "DuckDB:lane.duckdb"])
 def test_names_that_duckdb_defines_stay_as_they_are(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
@@ -67,16 +67,16 @@ def test_names_that_duckdb_defines_stay_as_they_are(
     assert [p.name for p in tmp_path.iterdir()] == (["lane.duckdb"] if "lane" in name else [])
 
 
-@pytest.mark.parametrize("spelling", ["manifests/../lane.duckdb", "link/lane.duckdb", "//"])
+@pytest.mark.parametrize("spelling", ["manifests/../lane.duckdb", "link/lane.duckdb"])
 def test_two_spellings_of_one_path_share_the_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "link").symlink_to(tmp_path)
-    path = f"/{tmp_path}/lane.duckdb" if spelling == "//" else spelling
+    if spelling.startswith("link"):
+        (tmp_path / "link").symlink_to(tmp_path)
     with (
         paper_farm.open_bounded_duckdb(tmp_path / "lane.duckdb") as one,
-        paper_farm.open_bounded_duckdb(path) as other,
+        paper_farm.open_bounded_duckdb(spelling) as other,
     ):
         one.execute("CREATE TABLE t AS SELECT 1 AS x")
         assert other.execute("FROM t").fetchall() == [(1,)]

@@ -703,7 +703,7 @@ def test_shared_duckdb_evidence_readers(tmp_path: Path, monkeypatch: pytest.Monk
     with duckdb.connect(lane, config=dict(cfg)) as db:
         db.execute("CREATE TABLE evidence(i INT)")
     with (
-        duckdb.connect(lane, read_only=True, config=dict(res.duckdb_runtime_config())),
+        duckdb.connect(f"duckdb:{lane.resolve()}", config=dict(res.duckdb_runtime_config())),
         pytest.raises(duckdb.ConnectionException, match="different configuration"),
     ):
         e2e.load_postwall_paper_tca_by_symbol(tmp_path)
@@ -723,12 +723,19 @@ def paper_lane(tmp_path: Path) -> Path:
     return lane
 
 
+def _another_program_can_write(ledger: Path) -> bool:
+    code = "import duckdb, sys; duckdb.connect(sys.argv[1])"
+    return not subprocess.run([sys.executable, "-c", code, ledger], capture_output=True).returncode
+
+
 @pytest.mark.parametrize("explicit_spill", [False, True])
 def test_paper_lane_readers_share_canonical_connection(
     paper_lane: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_spill: bool
 ) -> None:
     from tier0_sota.live.paper_farm import open_bounded_duckdb
+    from tier0_sota.openbb_backend import main as cockpit
 
+    monkeypatch.setattr(cockpit, "MANIFEST_DIR", tmp_path / "manifests")
     if explicit_spill:
         monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
     else:
@@ -742,6 +749,11 @@ def test_paper_lane_readers_share_canonical_connection(
             0,
             [],
         )
+        cockpit.sim_vs_paper_tca_reconciliation()
+        cockpit.persymbol_tca_parity_strata()
+        # If one of them had opened the file a second time, closing it would have released the lock.
+        assert not _another_program_can_write(paper_lane)
+    assert _another_program_can_write(paper_lane)
 
 
 @contextmanager
@@ -906,7 +918,7 @@ def test_local_snapshot_errors_escape_reconciliation(
                 stack.enter_context(_deny_duckdb_open(fault, paper_lane))
             else:
                 stack.enter_context(
-                    duckdb.connect(paper_lane, read_only=True, config={"threads": 1})
+                    duckdb.connect(f"duckdb:{paper_lane.resolve()}", config={"threads": 1})
                 )
 
         def positions():
@@ -1314,7 +1326,6 @@ def test_compute_call_contract(path: str) -> None:
                 config = assignments[0]
             assert isinstance(config, ast.Call) and ast.unparse(config.func) in (
                 "duckdb_runtime_config",
-                "paper_lane_duckdb_config",
                 "res.duckdb_runtime_config",
             ), where
         elif name == "ProcessPoolExecutor":

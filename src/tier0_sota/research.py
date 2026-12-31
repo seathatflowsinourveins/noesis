@@ -20,7 +20,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Literal, TypeIs, get_args
+from typing import TYPE_CHECKING, Any, Literal, TypeIs, get_args
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -31,6 +31,9 @@ from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
 from tier0_sota.discovery import assert_pre_wall_date, assert_pre_wall_ns
 from tier0_sota.engine import run_nautilus_signal_backtest
+
+if TYPE_CHECKING:
+    import duckdb
 
 MIN_CPCV_SAMPLES: int = 16
 CPCV_N_FOLDS: int = 8
@@ -174,14 +177,17 @@ def _validate_duckdb_spill_directory(temp_dir: Path) -> None:
         ) from exc
 
 
-def paper_lane_duckdb_config() -> dict[str, str]:
-    """Match open_bounded_duckdb defaults, including DuckDB's native spill path when unset."""
-    from tier0_sota.live.paper_farm import duckdb_connect_config
+def read_lane_ledger(path: Path) -> duckdb.DuckDBPyConnection:
+    """Open a lane ledger to read it, under the same name as all other code in this process.
+
+    Under a second name DuckDB opens the file twice, and closing one of them releases the lock.
+    """
+    from tier0_sota.live.paper_farm import open_bounded_duckdb
 
     spill = os.environ.get("DUCKDB_TEMP_DIRECTORY", "").strip()
     if spill:
         _validate_duckdb_spill_directory(Path(spill))
-    return duckdb_connect_config(max_threads=4)
+    return open_bounded_duckdb(path, read_only=True, lock_attempts=1)
 
 
 def duckdb_runtime_config(
