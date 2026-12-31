@@ -6,6 +6,7 @@ import json
 import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -346,6 +347,43 @@ def test_breathing_r_lock_tiers_and_risk_cap_invariant() -> None:
     )
     assert (t1, t2, t3, t4) == (1, 2, 3, 4)
     assert entry < b_t1 < b_t2 < b_t3 < b_t4
+
+
+@pytest.mark.parametrize(
+    ("side", "fills", "stop"),
+    [
+        ("SHORT", ((1, "90.34"), (2, "90.33")), "92.13"),  # was refused
+        ("LONG", ((11, "0.93"), (38, "0.94")), "0.9191"),
+        ("LONG", ((107, "1.37"), (330, "1.38")), "1.36"),
+        ("LONG", ((815, "24.01"), (17, "24.02")), "23.54"),
+    ],
+)
+def test_every_average_price_gets_a_stop_inside_the_cap(
+    side: rk.Side, fills: tuple[tuple[int, str], ...], stop: str
+) -> None:
+    average = sum((n * Decimal(px) for n, px in fills), Decimal()) / sum(n for n, _ in fills)
+    _, price = eng._hard_stop(average, side, eng.SESSION_PROTECTION_24X5["RTH"])
+    assert price == Decimal(stop)
+    # Fractions do not round.
+    assert abs(Fraction(price) / Fraction(average) - 1) <= Fraction(rk.MAX_STOP_LOSS_PCT)
+
+
+def test_a_position_opened_in_two_parts_gets_a_stop(tmp_path: Path) -> None:
+    """A short sale fills 1 share at 90.34 and 2 at 90.33, because its bar has only 4 shares."""
+    t0 = int(datetime(2026, 9, 30, 9, 45, tzinfo=_NY_TZ).timestamp()) * 1_000_000_000
+    frame = pl.DataFrame(
+        {"symbol": "NVDA", "t_ns": [t0 + i * disc.BAR_DURATION_NS for i in range(6)]}
+        | {column: [90.34] * 6 for column in "ohlc"}
+        | {"v": [5e5, 5e5, 4.0, 5e5, 5e5, 5e5]}
+    )
+    populate_nautilus_parquet_catalog(frame, tmp_path)
+    rep = eng.run_nautilus_catalog_backtest_node(
+        tmp_path,
+        signals_by_symbol={"NVDA": {t0 + 2 * disc.BAR_DURATION_NS: -1}},
+        strategy_kwargs={"fixed_qty": 3},
+        rth_entry_mode="MARKET",
+    )
+    assert (rep["open_positions_at_eof"], rep["unprotected_shares_count"]) == (1, 0)
 
 
 def test_hftbacktest_multi_order_risk_adverse_and_prob_queue_sensitivity() -> None:
