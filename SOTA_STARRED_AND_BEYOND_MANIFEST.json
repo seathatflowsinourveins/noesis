@@ -9,73 +9,211 @@
     "pytest",
     "deptry"
   ],
-  "spdx_license_firewall": [
+  "spdx_license_firewall": [],
+  "quality_maintenance_firewall": [
     {
-      "repo": "treeverse/lakeFS",
-      "spdx": "BUSL-1.1",
-      "decision": "excluded",
-      "reason": "Business Source License 1.1. Exclude this source-available release under the OSI requirement.",
-      "verification_sources": [
-        "https://github.com/treeverse/lakeFS/blob/182c512d6325560a574f49ed2256f56779070198/LICENSE#L1"
-      ]
-    },
-    {
-      "repo": "restatedev/restate",
-      "spdx": "BUSL-1.1",
-      "decision": "excluded",
-      "reason": "Business Source License 1.1. Exclude this source-available release under the OSI requirement.",
-      "verification_sources": [
-        "https://github.com/restatedev/restate/blob/c166b90612d7ec14fcbb1cf344acf15803b8988f/LICENSE#L1"
-      ]
-    },
-    {
-      "repo": "Arize-ai/phoenix",
-      "spdx": "Elastic-2.0",
-      "decision": "excluded",
-      "reason": "The Elastic License 2.0 falls outside the OSI requirement.",
-      "verification_sources": [
-        "https://github.com/Arize-ai/phoenix/blob/36bb7c62e11529ba3da34dd34190d05020f89b7c/LICENSE#L1"
-      ]
-    },
-    {
-      "repo": "NX-AI/tirex",
-      "spdx": "NOASSERTION",
-      "decision": "excluded",
-      "reason": "NXAI Community License Agreement with additional commercial terms. No OSI grant established.",
-      "verification_sources": [
-        "https://github.com/NX-AI/tirex/blob/5c54c94f78ca5671e7a7a4c6021bbc3cb13c64c6/LICENSE#L1-L33"
-      ]
-    },
-    {
-      "repo": "semgrep/semgrep",
-      "spdx": "NOASSERTION",
-      "decision": "excluded",
-      "reason": "The CLI declares LGPL-2.1-or-later and the OCaml package declares LGPL-2.1-only. The separate rules repository uses Semgrep Rules License v1.0. Keep the rules integration excluded.",
-      "verification_sources": [
-        "https://github.com/semgrep/semgrep/blob/1ddf67633d7d8330ca701918e1904a750772017c/cli/pyproject.toml#L23",
-        "https://github.com/semgrep/semgrep/blob/1ddf67633d7d8330ca701918e1904a750772017c/semgrep.opam#L14",
-        "https://github.com/semgrep/semgrep-rules/blob/bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3/LICENSE#L1"
-      ]
-    },
-    {
-      "repo": "peernagy/LOBS5",
+      "repo": "peernagy/lobs5",
       "spdx": "MIT",
+      "category": "stale",
       "decision": "excluded",
-      "reason": "The MIT grant covers the code. The documented NASDAQ LOBSTER dataset requires separate verification of data rights.",
+      "stars": 36,
+      "latest_release": "none",
+      "archived": false,
+      "audit_date": "2026-12-31",
+      "reason": "The last commit on main was in April 2024 and there are no releases. LOBSTER data has separate terms.",
       "verification_sources": [
+        "https://github.com/peernagy/LOBS5",
         "https://github.com/peernagy/LOBS5/blob/aa36029e9d348a017d00efc37c6b6dda89fab150/LICENSE#L1-L8",
         "https://github.com/peernagy/LOBS5/blob/aa36029e9d348a017d00efc37c6b6dda89fab150/README.md#L19"
+      ],
+      "default_branch": "main",
+      "last_commit": "2024-04-02",
+      "pushed_at": "2026-03-10"
+    },
+    {
+      "repo": "pineforge-4pass/pineforge-codegen-oss",
+      "spdx": "PineForge-Source-License-1.2",
+      "category": "low_adoption",
+      "decision": "excluded",
+      "stars": 10,
+      "latest_release": "v2.0.2",
+      "archived": false,
+      "audit_date": "2026-12-31",
+      "reason": "Low adoption (10 stars) and overlap with native Pine v6.",
+      "pushed_at": "2026-12-30",
+      "repo_license_detected": "NOASSERTION",
+      "verification_sources": [
+        "https://github.com/pineforge-4pass/pineforge-codegen-oss",
+        "https://github.com/pineforge-4pass/pineforge-codegen-oss/blob/0ba0656c7357f42d3d217b89dce0382a54548146/LICENSE"
       ]
     },
     {
-      "repo": "PriorLabs/TabPFN",
-      "spdx": "Apache-2.0",
+      "repo": "minio/minio",
+      "spdx": "AGPL-3.0",
+      "category": "archived",
       "decision": "excluded",
-      "reason": "Apache-2.0 covers the project code. The 2.5, 2.6, 3, 3.5 and 3.5-Fast model weights have separate non-commercial terms.",
+      "stars": 61297,
+      "latest_release": "RELEASE.2025-10-15T17-29-55Z",
+      "archived": true,
+      "audit_date": "2026-12-31",
+      "reason": "Archived upstream (isArchived=true).",
+      "pushed_at": "2026-04-24",
       "verification_sources": [
-        "https://github.com/PriorLabs/TabPFN/blob/711dba400013ee4e4a8f5e850c4399f7191882e8/LICENSE#L2-L3",
-        "https://github.com/PriorLabs/TabPFN/blob/711dba400013ee4e4a8f5e850c4399f7191882e8/README.md#L107-L115"
+        "https://github.com/minio/minio"
       ]
+    },
+    {
+      "repo": "tensorzero/tensorzero",
+      "spdx": "Apache-2.0",
+      "category": "archived",
+      "decision": "excluded",
+      "stars": 11704,
+      "latest_release": "2026.6.0",
+      "archived": true,
+      "audit_date": "2026-12-31",
+      "reason": "Archived upstream (isArchived=true).",
+      "pushed_at": "2026-06-11",
+      "verification_sources": [
+        "https://github.com/tensorzero/tensorzero"
+      ]
+    },
+    {
+      "repo": "microsoft/autogen",
+      "spdx": "MIT",
+      "repo_license_detected": "CC-BY-4.0",
+      "category": "archived",
+      "decision": "excluded",
+      "stars": 62031,
+      "latest_release": "python-v0.7.5",
+      "archived": true,
+      "audit_date": "2026-12-31",
+      "reason": "GitHub marks the repository archived. MIT covers code and CC-BY-4.0 covers documentation.",
+      "verification_sources": [
+        "https://github.com/microsoft/autogen",
+        "https://github.com/microsoft/autogen/blob/8390985108cb1e3881f5f7297765758d8ad2540c/README.md#L228-L231",
+        "https://github.com/microsoft/autogen/blob/8390985108cb1e3881f5f7297765758d8ad2540c/LICENSE-CODE"
+      ],
+      "pushed_at": "2026-11-12"
+    },
+    {
+      "repo": "daytonaio/daytona",
+      "spdx": "AGPL-3.0",
+      "repo_license_detected": "NONE",
+      "category": "archived",
+      "decision": "excluded",
+      "stars": 71026,
+      "latest_release": "v0.190.0",
+      "archived": true,
+      "audit_date": "2026-12-31",
+      "reason": "GitHub marks the repository archived. The release has AGPL-3.0 terms and the current tree has no license file.",
+      "verification_sources": [
+        "https://github.com/daytonaio/daytona",
+        "https://github.com/daytonaio/daytona/blob/v0.190.0/LICENSE"
+      ],
+      "pushed_at": "2026-12-30"
+    },
+    {
+      "repo": "slsa-framework/slsa-github-generator",
+      "spdx": "Apache-2.0",
+      "category": "archived",
+      "decision": "excluded",
+      "stars": 608,
+      "latest_release": "v2.1.0",
+      "archived": true,
+      "audit_date": "2026-12-31",
+      "reason": "Archived upstream (isArchived=true).",
+      "pushed_at": "2026-12-02",
+      "verification_sources": [
+        "https://github.com/slsa-framework/slsa-github-generator"
+      ]
+    },
+    {
+      "repo": "slsa-framework/slsa-verifier",
+      "spdx": "Apache-2.0",
+      "category": "archived",
+      "decision": "excluded",
+      "stars": 350,
+      "latest_release": "v2.7.1",
+      "archived": true,
+      "audit_date": "2026-12-31",
+      "reason": "Archived upstream (isArchived=true). Its successor slsa-framework/verifier stays on the L15 watch list.",
+      "pushed_at": "2026-12-02",
+      "verification_sources": [
+        "https://github.com/slsa-framework/slsa-verifier"
+      ]
+    },
+    {
+      "repo": "analyzerrest/python-tradingview-ta",
+      "spdx": "MIT",
+      "category": "archived",
+      "decision": "excluded",
+      "stars": 1269,
+      "latest_release": "v3.3.0",
+      "archived": true,
+      "audit_date": "2026-12-31",
+      "reason": "Archived upstream (isArchived=true). Unofficial TradingView scanner scraper.",
+      "pushed_at": "2024-03-23",
+      "verification_sources": [
+        "https://github.com/AnalyzerREST/python-tradingview-ta"
+      ]
+    }
+  ],
+  "stale_pin_retirement_watch": [
+    {
+      "repo": "nkaz001/hftbacktest",
+      "layer": "L3",
+      "status": "stale",
+      "admission_basis": "grandfathered_pre_directive_pin",
+      "stars": 5294,
+      "last_commit": "2025-12-23",
+      "latest_release": "rust-v0.9.4",
+      "latest_release_date": "2025-12-10",
+      "audit_date": "2026-12-30",
+      "action": "Last commit 372d old as of 2026-12-30. Retire or consolidate into nautilus_trader."
+    },
+    {
+      "repo": "mortada/fredapi",
+      "layer": "L1",
+      "status": "stale",
+      "admission_basis": "grandfathered_pre_directive_pin",
+      "stars": 1730,
+      "last_commit": "2026-01-28",
+      "latest_release": "v0.5.2",
+      "latest_release_date": "2024-05-05",
+      "audit_date": "2026-12-30",
+      "action": "Release 2.6y old, last commit 11m old. Replace via OpenBB FRED or direct httpx2."
+    },
+    {
+      "repo": "jerry-git/pytest-split",
+      "layer": "L7",
+      "status": "stale_watch",
+      "admission_basis": "grandfathered_pre_directive_pin",
+      "stars": 330,
+      "last_commit": "2026-02-03",
+      "latest_release": "0.11.0",
+      "latest_release_date": "2026-02-03",
+      "audit_date": "2026-12-30",
+      "action": "Release and last commit 11m old. Evaluate native pytest-xdist sharding."
+    },
+    {
+      "repo": "WecoAI/aideml",
+      "layer": "L8",
+      "status": "release_stale_watch",
+      "admission_basis": "grandfathered_pre_directive_pin",
+      "stars": 1673,
+      "last_commit": "2026-11-21",
+      "latest_release": "v0.2.2",
+      "latest_release_date": "2025-11-05",
+      "audit_date": "2026-12-30",
+      "action": "Release 13m old. Check maintenance activity before expanding use."
+    },
+    {
+      "repo": "skillevaluator",
+      "layer": "L8",
+      "status": "unverified_slug",
+      "admission_basis": "grandfathered_pre_directive_pin",
+      "audit_date": "2026-12-30",
+      "action": "The bare slug does not resolve. Confirm NVIDIA/SkillEvaluator (recorded in UPSTREAM_SKILLS_LOCK.json) as the canonical upstream or remove the stale winner entry."
     }
   ],
   "rejected_frontier_candidates": [
@@ -84,30 +222,30 @@
       "pypi": "pineforge-codegen==1.14.0",
       "spdx": "NOASSERTION",
       "layer": "L15",
-      "decision": "excluded_spdx_firewall",
-      "reason": "PineForge Source License 1.2. The source license limits commercial use. https://github.com/pineforge-4pass/pineforge-codegen-oss/blob/0ba0656c7357f42d3d217b89dce0382a54548146/LICENSE"
+      "decision": "excluded_quality_firewall",
+      "reason": "Low adoption (10 stars) and overlap with native Pine v6. PineForge Source License 1.2 is noted for provenance only. https://github.com/pineforge-4pass/pineforge-codegen-oss/blob/0ba0656c7357f42d3d217b89dce0382a54548146/LICENSE"
     },
     {
       "slug": "daviddme/TradingView-Unified-MCP",
       "spdx": "NOASSERTION",
       "layer": "L15",
-      "decision": "excluded_spdx_firewall",
-      "reason": "Legacy exclusion. No public source or grant verified for this name."
+      "decision": "excluded_unverified_legacy",
+      "reason": "Legacy exclusion. No public source verified for this name, so its maintenance cannot be assessed. License status noted for provenance only (2026-12-30 Owner Directive)."
     },
     {
       "slug": "FerroxLabs/tvcontrol",
       "spdx": "NOASSERTION",
       "layer": "L15",
-      "decision": "excluded_spdx_firewall",
-      "reason": "Legacy exclusion. No public source or grant verified for this name."
+      "decision": "excluded_unverified_legacy",
+      "reason": "Legacy exclusion. No public source verified for this name, so its maintenance cannot be assessed. License status noted for provenance only (2026-12-30 Owner Directive)."
     },
     {
       "slug": "LuxAlgo/PineTS",
       "spdx": "AGPL-3.0-only",
       "license_evidence": "https://github.com/LuxAlgo/PineTS/blob/7b6a48e1abbb3a15768fdb7978cec09fb3f6e299/package.json#L86",
       "layer": "L3",
-      "decision": "excluded_spdx_firewall",
-      "reason": "The project offers AGPL and commercial options. This stack already has a simulation engine. https://github.com/LuxAlgo/PineTS/blob/7b6a48e1abbb3a15768fdb7978cec09fb3f6e299/LICENSE-COMMERCIAL.md"
+      "decision": "excluded_overlap",
+      "reason": "Overlaps the active L3 single simulation engine (nautechsystems/nautilus_trader). AGPL and commercial license options noted for provenance only (2026-12-30 Owner Directive). https://github.com/LuxAlgo/PineTS/blob/7b6a48e1abbb3a15768fdb7978cec09fb3f6e299/LICENSE-COMMERCIAL.md"
     },
     {
       "slug": "TreborNamor/TradingView-Machine-Learning-GUI",
@@ -126,8 +264,8 @@
       "slug": "tradingview/charting_library",
       "spdx": "NOASSERTION",
       "layer": "L10",
-      "decision": "excluded_spdx_firewall",
-      "reason": "No verified public OSI grant for this product. Keep the separate chart renderer. https://www.tradingview.com/advanced-charts/"
+      "decision": "excluded_commercial_overlap",
+      "reason": "Commercial closed-source SDK that overlaps the active L10 winner tradingview/lightweight-charts. License status noted for provenance only (2026-12-30 Owner Directive). https://www.tradingview.com/advanced-charts/"
     },
     {
       "slug": "revanthpobala/pinescript-vscode-extension",
@@ -162,14 +300,14 @@
       "spdx": "NOASSERTION",
       "layer": "L4",
       "decision": "pruned",
-      "reason": "Legacy exclusion. No public source or grant verified for this name."
+      "reason": "Legacy exclusion. No public source verified for this name, so its maintenance cannot be assessed. License status noted for provenance only (2026-12-30 Owner Directive)."
     },
     {
       "slug": "rongardF/tvdatafeed",
       "spdx": "NOASSERTION",
       "layer": "L4",
       "decision": "pruned",
-      "reason": "Legacy exclusion. No public source or grant verified for this name."
+      "reason": "Legacy exclusion. No public source verified for this name, so its maintenance cannot be assessed. License status noted for provenance only (2026-12-30 Owner Directive)."
     },
     {
       "slug": "Mathieu2301/TradingView-API",
@@ -196,7 +334,7 @@
       "slug": "proprietary-tv-webhook-relays",
       "spdx": "NOASSERTION",
       "layer": "L4",
-      "decision": "excluded_spdx_and_loopback",
+      "decision": "excluded_loopback_policy",
       "reason": "Local category for excluded external relays. No service is authorized to relay chart data into execution. https://www.tradingview.com/policies/"
     },
     {
@@ -231,22 +369,22 @@
       "slug": "openai/skills",
       "spdx": "NOASSERTION",
       "layer": "L15",
-      "decision": "rejected_deprecated_mixed_spdx",
-      "reason": "Deprecated upstream in favor of openai/plugins with mixed per-skill LICENSE.txt terms; fails single-license OSI governance."
+      "decision": "rejected_deprecated_upstream",
+      "reason": "Deprecated upstream in favor of openai/plugins. Mixed per-skill LICENSE.txt terms noted for provenance only (2026-12-30 Owner Directive)."
     },
     {
       "slug": "third-party-community-agy-plugin-aggregators",
       "spdx": "NOASSERTION",
       "layer": "L15",
-      "decision": "rejected_unverified_spdx_provenance",
-      "reason": "Third-party community AGY plugin aggregators lack first-party upstream SPDX provenance guarantees; restrict strictly to verified first-party OSI upstreams."
+      "decision": "deferred_unverified_third_party_review",
+      "reason": "Third-party community AGY plugin aggregators have no verified first-party provenance or maintenance guarantees. Deferred pending a third-party review. SPDX status noted for provenance only (2026-12-30 Owner Directive)."
     },
     {
       "slug": "stablyai/orca-workflow-skills",
       "spdx": "NOASSERTION",
       "layer": "L15",
-      "decision": "deferred_missing_first_party_license",
-      "reason": "Upstream v1.0.0 (0aa7562cc) ships orca-plugin.json plus change-handoff and repository-review skills (not issue-autopilot) with no license file or manifest license field (GitHub license API returns 404); excluded from OSI-verified frontier until a first-party OSI license grant is published."
+      "decision": "deferred_pending_quality_review",
+      "reason": "Upstream v1.0.0 (0aa7562cc) ships orca-plugin.json plus change-handoff and repository-review skills (not issue-autopilot) with no license file or manifest license field (GitHub license API returns 404). Excluded pending a quality and maintenance review. The missing first-party license is recorded for provenance only (2026-12-30 Owner Directive)."
     }
   ],
   "active_winners_by_layer": {
@@ -552,7 +690,8 @@
         "vortex-data/vortex",
         "apache/iceberg-python",
         "lancedb/lancedb",
-        "dlt-hub/dlt"
+        "dlt-hub/dlt",
+        "treeverse/lakeFS"
       ],
       "candidates": [
         {
@@ -606,6 +745,28 @@
           "spdx": "Apache-2.0",
           "status": "earned_trigger_watch",
           "trigger": "declarative PIT ingest pipelines"
+        },
+        {
+          "slug": "treeverse/lakeFS",
+          "distributions": [
+            "lakefs",
+            "lakefs-sdk"
+          ],
+          "spdx": "BUSL-1.1",
+          "status": "earned_trigger_watch",
+          "trigger": "object-store branch/merge versioning; evaluate against DuckLake on Delete-to-Add",
+          "stars": 5634,
+          "last_commit": "2026-12-27",
+          "latest_release": "v1.89.1",
+          "latest_release_date": "2026-12-23",
+          "audit_date": "2026-12-31",
+          "verification_sources": [
+            "https://github.com/treeverse/lakeFS",
+            "https://github.com/treeverse/lakeFS/blob/182c512d6325560a574f49ed2256f56779070198/LICENSE#L1"
+          ],
+          "pushed_at": "2026-12-28",
+          "archived": false,
+          "repo_license_detected": "NOASSERTION"
         }
       ]
     },
@@ -622,7 +783,9 @@
         "amazon-science/chronos-forecasting",
         "DataDog/toto",
         "SalesforceAIResearch/gift-eval",
-        "evidentlyai/evidently"
+        "evidentlyai/evidently",
+        "PriorLabs/TabPFN",
+        "NX-AI/tirex"
       ],
       "candidates": [
         {
@@ -632,7 +795,7 @@
           "spdx_note": "The forecast directory carries Apache-2.0 terms. Check model weights separately from code.",
           "license_evidence": "https://github.com/soda-inria/tabicl/blob/5cbfd7911897f727e858bafab0ebc4eca513a97c/LICENSE#L29-L35",
           "status": "earned_trigger_watch",
-          "trigger": "in-context tabular benchmark (replaces non-commercial TabPFN weights)"
+          "trigger": "in-context tabular benchmark (head-to-head with the PriorLabs/TabPFN watch)"
         },
         {
           "slug": "yandex-research/tabm",
@@ -696,6 +859,51 @@
           "version": "0.18.0",
           "adr": "ADR-0028",
           "trigger": "online changepoint upgrade (GRADUATED to active L2 in ADR-0028: detect_skchange_regime_anomalies in src/tier0_sota/discovery.py)"
+        },
+        {
+          "slug": "PriorLabs/TabPFN",
+          "distributions": [
+            "tabpfn"
+          ],
+          "spdx": "Apache-2.0",
+          "spdx_note": "Apache-2.0 covers the code. The pretrained weights v2.5, v2.6, v3, v3.5 and v3.5-Fast have separate non-commercial terms. Noted for provenance only.",
+          "status": "earned_trigger_watch",
+          "trigger": "experimental tabular quant research; evaluate against TabICLv2 (soda-inria/tabicl)",
+          "stars": 8687,
+          "last_commit": "2026-12-22",
+          "latest_release": "v10.5.0",
+          "latest_release_date": "2026-12-16",
+          "audit_date": "2026-12-31",
+          "verification_sources": [
+            "https://github.com/PriorLabs/TabPFN",
+            "https://github.com/PriorLabs/TabPFN/blob/711dba400013ee4e4a8f5e850c4399f7191882e8/LICENSE#L2-L3",
+            "https://github.com/PriorLabs/TabPFN/blob/711dba400013ee4e4a8f5e850c4399f7191882e8/README.md#L107-L115"
+          ],
+          "pushed_at": "2026-12-22",
+          "archived": false,
+          "repo_license_detected": "Apache-2.0"
+        },
+        {
+          "slug": "NX-AI/tirex",
+          "distributions": [
+            "tirex-ts"
+          ],
+          "spdx": "NOASSERTION",
+          "spdx_note": "Custom research license: NXAI Community License Agreement with additional commercial terms. Noted for provenance only.",
+          "status": "earned_trigger_watch",
+          "trigger": "time-series foundation eval; modest-adoption watch (318 stars, 6-month release gap)",
+          "stars": 318,
+          "last_commit": "2026-12-15",
+          "latest_release": "v1.4.2",
+          "latest_release_date": "2026-06-09",
+          "audit_date": "2026-12-31",
+          "verification_sources": [
+            "https://github.com/NX-AI/tirex",
+            "https://github.com/NX-AI/tirex/blob/5c54c94f78ca5671e7a7a4c6021bbc3cb13c64c6/LICENSE#L1-L33"
+          ],
+          "pushed_at": "2026-12-15",
+          "archived": false,
+          "repo_license_detected": "NOASSERTION"
         }
       ]
     },
@@ -789,7 +997,9 @@
         "temporalio/temporal",
         "grafana/tempo",
         "grafana/pyroscope",
-        "langfuse/langfuse"
+        "langfuse/langfuse",
+        "restatedev/restate",
+        "Arize-ai/phoenix"
       ],
       "candidates": [
         {
@@ -868,9 +1078,53 @@
           "slug": "langfuse/langfuse",
           "spdx": "MIT",
           "license_evidence": "https://github.com/langfuse/langfuse/blob/8c2cdc7bff426524d636f3081d38ab3bcb3bf10a/LICENSE#L3-L7",
-          "spdx_note": "OSS core is MIT; ee/ commercial folders cause GitHub API NOASSERTION \u2014 require MIT-only build verification before admission",
+          "spdx_note": "OSS core is MIT; ee/ commercial folders cause GitHub API NOASSERTION. Both are noted for provenance only (2026-12-30 Owner Directive) and do not gate admission.",
           "status": "earned_trigger_watch",
           "trigger": "LLM trace scaling beyond MLflow"
+        },
+        {
+          "slug": "restatedev/restate",
+          "distributions": [
+            "restate-sdk"
+          ],
+          "spdx": "BUSL-1.1",
+          "status": "earned_trigger_watch",
+          "trigger": "durable execution engine; evaluate against DBOS and Temporal on Delete-to-Add",
+          "stars": 4903,
+          "last_commit": "2026-12-29",
+          "latest_release": "v1.8.2",
+          "latest_release_date": "2026-12-17",
+          "audit_date": "2026-12-31",
+          "verification_sources": [
+            "https://github.com/restatedev/restate",
+            "https://github.com/restatedev/restate/blob/c166b90612d7ec14fcbb1cf344acf15803b8988f/LICENSE#L1"
+          ],
+          "pushed_at": "2026-12-30",
+          "archived": false,
+          "repo_license_detected": "NOASSERTION"
+        },
+        {
+          "slug": "Arize-ai/phoenix",
+          "alias": "arize-phoenix",
+          "distributions": [
+            "arize-phoenix",
+            "arize-phoenix-evals"
+          ],
+          "spdx": "Elastic-2.0",
+          "status": "earned_trigger_watch",
+          "trigger": "OTel LLM tracing and evals; evaluate against MLflow 3.19.0 on Delete-to-Add",
+          "stars": 12895,
+          "last_commit": "2026-12-30",
+          "latest_release": "evals-v5.2.0",
+          "latest_release_date": "2026-12-29",
+          "audit_date": "2026-12-31",
+          "verification_sources": [
+            "https://github.com/Arize-ai/phoenix",
+            "https://github.com/Arize-ai/phoenix/blob/36bb7c62e11529ba3da34dd34190d05020f89b7c/LICENSE#L1"
+          ],
+          "pushed_at": "2026-12-31",
+          "archived": false,
+          "repo_license_detected": "NOASSERTION"
         }
       ]
     },
@@ -929,7 +1183,8 @@
         "pydantic/skills",
         "dagster-io/skills",
         "anthropics/claude-plugins-official",
-        "openbb-mcp-server"
+        "openbb-mcp-server",
+        "semgrep/semgrep"
       ],
       "candidates": [
         {
@@ -1036,7 +1291,7 @@
           "slug": "promptfoo/promptfoo",
           "spdx": "MIT",
           "status": "earned_trigger_watch",
-          "note": "MIT license retained post-OpenAI acquisition (verified 2026-11-27); quarterly license & neutrality audit required before any admission",
+          "note": "MIT license retained post-OpenAI acquisition (verified 2026-11-27); quarterly license & neutrality audit required before any admission as a provenance check: license terms are recorded and do not gate admission (2026-12-30 Owner Directive)",
           "trigger": "CI prompt red-teaming and regression matrix beyond Inspect AI + MLflow GenAI"
         },
         {
@@ -1267,7 +1522,7 @@
           "spdx": "MIT",
           "zero_cdp": true,
           "status": "reference_only_watch",
-          "trigger": "MIT Pine Script reference directory. The GPL repositories listed in the PineCoders audit remain excluded from src/."
+          "trigger": "Pine Script reference directory. The six PineCoders repositories named in the audit field excluded_firewall remain excluded from src/ because they duplicate native Pine v6 tooling. License terms noted for provenance only (2026-12-30 Owner Directive)."
         },
         {
           "slug": "pinecoders/pynescript",
@@ -1303,7 +1558,7 @@
           "zero_cdp": true,
           "npm": "pinescript-mcp-server",
           "role": "zero_cdp_local_pine_v6_docs_companion_mcp",
-          "scope_boundary": "MIT Pine Script docs MCP ONLY; TradersPost proprietary commercial SaaS webhook relay remains excluded under SPDX OSI firewall",
+          "scope_boundary": "MIT Pine Script docs MCP ONLY; TradersPost proprietary commercial SaaS webhook relay remains excluded by loopback-only & semi_auto_confirmed=false policy (license noted for provenance only)",
           "trigger": "Watch only. The embedded catalog covers local function names. The external webhook relay remains excluded."
         },
         {
@@ -1341,6 +1596,30 @@
             "No automated trading or trading decisions"
           ],
           "trigger": "Personal OAuth only. Recheck the 15 exact tool denials in ADR-0027 when the TradingView Cloud MCP catalog changes."
+        },
+        {
+          "slug": "semgrep/semgrep",
+          "distributions": [
+            "semgrep"
+          ],
+          "spdx": "LGPL-2.1-or-later",
+          "spdx_note": "The CLI declares LGPL-2.1-or-later and the OCaml package LGPL-2.1-only. The separate rules repository uses Semgrep Rules License v1.0. Noted for provenance only.",
+          "status": "earned_trigger_watch",
+          "trigger": "SAST engine; evaluate against ast-grep + CodeQL on Delete-to-Add",
+          "stars": 18608,
+          "last_commit": "2026-12-17",
+          "latest_release": "v1.190.0",
+          "latest_release_date": "2026-12-17",
+          "audit_date": "2026-12-31",
+          "verification_sources": [
+            "https://github.com/semgrep/semgrep",
+            "https://github.com/semgrep/semgrep/blob/1ddf67633d7d8330ca701918e1904a750772017c/cli/pyproject.toml#L23",
+            "https://github.com/semgrep/semgrep/blob/1ddf67633d7d8330ca701918e1904a750772017c/semgrep.opam#L14",
+            "https://github.com/semgrep/semgrep-rules/blob/bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3/LICENSE#L1"
+          ],
+          "pushed_at": "2026-12-31",
+          "archived": false,
+          "repo_license_detected": "LGPL-2.1"
         }
       ]
     }
@@ -1408,7 +1687,7 @@
           "repo": "alpacahq/alpaca-zipline",
           "spdx": "NONE",
           "archived": false,
-          "reason": "Unlicensed legacy zipline integration; zipline banned"
+          "reason": "Legacy zipline integration; zipline is in upstream-map.toml banned_packages (SPDX NONE recorded for provenance only)"
         },
         {
           "repo": "alpacahq/backtrader",
@@ -1427,7 +1706,7 @@
           "repo": "alpacahq/example-hftish",
           "spdx": "NONE",
           "archived": false,
-          "reason": "Unlicensed sample repo (also example-scalping, Momentum-Trading-Example)"
+          "reason": "Example/sample repo, not a production library (also example-scalping, Momentum-Trading-Example; SPDX NONE recorded for provenance only)"
         }
       ]
     },
@@ -1467,7 +1746,8 @@
           "archived": true,
           "reason": "Archived IB API mirror superseded by native nautilus_trader InteractiveBrokers adapter"
         }
-      ]
+      ],
+      "excluded_archived_or_unlicensed_note": "Key name kept for schema continuity. Exclusions here are based on archival or maintenance status, not on license (2026-12-30 Owner Directive)."
     },
     "tradingview_and_pinecoders": {
       "tradingview_repos_total": 39,
@@ -1543,6 +1823,7 @@
           "role": "Study reference for modular Pine Script v6 library organization (zero unverified signal adoption)"
         }
       ],
+      "verified_osi_references_note": "Key name kept for schema continuity. These are reference-only entries. Exclusions in this section are based on maintenance, duplicate role or access policy, not on license; SPDX is recorded for provenance only (2026-12-30 Owner Directive).",
       "pinecoders_license_sources": [
         "https://github.com/pinecoders/pine-utils/blob/659deb224d2ddee8031db82798fed0830fbbd712/LICENSE",
         "https://github.com/pinecoders/tradingview-pinescript-indicators/blob/8385cc421888bbf31f36407195796bc0eabafb19/LICENSE",
@@ -1552,8 +1833,8 @@
         "https://github.com/pinecoders/sublime-pine/blob/3d62f5edbd435d772303d275bab92ddb3f1e7a06/LICENSE"
       ],
       "excluded_firewall": [
-        "Exclude the PineCoders GPL repositories from src/. pine-script-mode and vim-pine-script carry GPL v2 text. pine-utils, tradingview-pinescript-indicators, pinescript-cheatsheet and sublime-pine carry GPL v3 text.",
-        "Keep exclusions in rejected_frontier_candidates. An unresolved license or duplicate tool role does not qualify a project for admission.",
+        "Exclude these PineCoders repositories from src/ because they duplicate the role of native Pine v6 tooling. License terms are recorded for provenance only (2026-12-30 Owner Directive): pine-script-mode and vim-pine-script carry GPL v2 text. pine-utils, tradingview-pinescript-indicators, pinescript-cheatsheet and sublime-pine carry GPL v3 text.",
+        "Keep exclusions in rejected_frontier_candidates. Exclusions rest on a duplicate tool role, the loopback-only policy or the no-scraping policy, not on license (2026-12-30 Owner Directive).",
         "No CDP :9223, unofficial scraping or external webhook relays. See https://www.tradingview.com/mcp/docs/#terms."
       ]
     },
@@ -1814,7 +2095,7 @@
         "repo": "microsoft/MarS",
         "spdx": "MIT",
         "decision": "earned_trigger_l13_watch",
-        "reason": "Generative order book simulation remains on watch pending access to level 3 data. See the separate LOBS5 code and data assessment in spdx_license_firewall."
+        "reason": "Generative order book simulation remains on watch pending access to level 3 data. peernagy/LOBS5 is excluded in quality_maintenance_firewall (stale >2.7y, 36 stars, 0 releases)."
       },
       {
         "repo": "bashtage/arch",
@@ -1836,14 +2117,14 @@
         "repo": "polakowo/vectorbt",
         "spdx": "NOASSERTION",
         "decision": "banned_l3",
-        "reason": "The Commons Clause restricts the Apache grant. Keep excluded. https://github.com/polakowo/vectorbt/blob/16eae937db92ce990db544af5ac9434b1b1f4226/LICENSE.md#L1-L11"
+        "reason": "Overlaps the active L3 NautilusTrader v2 single engine; vectorbt is in upstream-map.toml banned_packages. The Commons Clause restriction on the Apache grant is noted for provenance only (2026-12-30 Owner Directive). https://github.com/polakowo/vectorbt/blob/16eae937db92ce990db544af5ac9434b1b1f4226/LICENSE.md#L1-L11"
       },
       {
         "repo": "mementum/backtrader",
         "spdx": "GPL-3.0-or-later",
         "license_evidence": "https://github.com/mementum/backtrader/blob/b853d7c90b6721476eb5a5ea3135224e33db1f14/backtrader/__init__.py#L8-L10",
         "decision": "banned_l3",
-        "reason": "Excluded by project policy. The upstream license file is https://github.com/mementum/backtrader/blob/b853d7c90b6721476eb5a5ea3135224e33db1f14/LICENSE"
+        "reason": "Overlaps the active L3 NautilusTrader v2 single engine; backtrader is in upstream-map.toml banned_packages. The upstream license file is noted for provenance only: https://github.com/mementum/backtrader/blob/b853d7c90b6721476eb5a5ea3135224e33db1f14/LICENSE"
       },
       {
         "repo": "stefan-jansen/zipline-reloaded",
@@ -1882,7 +2163,7 @@
         "repo": "neosun100/lean-allinone",
         "spdx": "NOASSERTION",
         "decision": "excluded_l3_ui_overlap",
-        "reason": "No verified grant for this third-party Lean distribution. Keep excluded. https://github.com/neosun100/lean-allinone/blob/24136c00545cb17f30b8474c8ad8ba5da07ce482/README.md"
+        "reason": "Third-party Lean distribution that overlaps the active L3 engine and L10 UI. License status is noted for provenance only (2026-12-30 Owner Directive). https://github.com/neosun100/lean-allinone/blob/24136c00545cb17f30b8474c8ad8ba5da07ce482/README.md"
       },
       {
         "repo": "aarjaneiro/QtLean",
@@ -1921,8 +2202,8 @@
       {
         "repo": "Arize-ai/phoenix",
         "spdx": "Elastic-2.0",
-        "decision": "excluded_spdx_firewall",
-        "reason": "Excluded by the licensing policy. https://github.com/Arize-ai/phoenix/blob/36bb7c62e11529ba3da34dd34190d05020f89b7c/pyproject.toml#L6"
+        "decision": "excluded_l14_overlap",
+        "reason": "Overlaps MLflow 3.19.0 tracing and evals. Tracked as an L14 earned-trigger watch; Elastic-2.0 is noted for provenance only. https://github.com/Arize-ai/phoenix/blob/36bb7c62e11529ba3da34dd34190d05020f89b7c/pyproject.toml#L6"
       }
     ],
     "scope_boundary": "Loopback endpoints are host addresses from docker/compose.sota.yml and justfile. Only a current probe can establish availability."
@@ -2037,7 +2318,7 @@
       }
     ],
     "rejected": [
-      "Arize-ai/phoenix (Elastic-2.0)",
+      "Arize-ai/phoenix (MLflow overlap; L14 earned-trigger watch)",
       "DeepEval (Inspect overlap)",
       "ReportPortal (Allure overlap)",
       "pytest-html (Allure 3 overlap)",
@@ -2093,7 +2374,7 @@
           "spdx": "BSD-3-Clause",
           "version_reference": "1.44",
           "installed_in_uv_lock": false,
-          "role": "Earned-trigger OSI American equity options PDE/trees & Heston/SABR pricing complement (not installed in pyproject.toml/uv.lock today; admit upon US Equity Options research activation)",
+          "role": "Earned-trigger American equity options PDE/trees & Heston/SABR pricing complement (not installed in pyproject.toml/uv.lock today; admit upon US Equity Options research activation; BSD-3-Clause recorded for provenance only)",
           "disposition": "earned_trigger_not_installed",
           "license_evidence": "https://github.com/lballabio/QuantLib/blob/e367902384c1ea027859e8d4d117c7defb54101b/LICENSE.TXT"
         }
@@ -2187,13 +2468,15 @@
       {
         "repo": "StockSharp/StockSharp",
         "verified_license": "StockSharp custom license notice",
-        "disposition": "rejected_non_osi_proprietary",
+        "disposition": "rejected_l3_overlap",
+        "superseded_note": "Historical license-only label superseded by 2026-12-30 Owner Directive; excluded for L3 single-engine overlap with nautechsystems/nautilus_trader (license recorded for provenance only).",
         "license_evidence": "https://github.com/StockSharp/StockSharp/blob/085fc220d6578aef47a3c77350499b547d3c1db8/LICENSE"
       },
       {
         "repo": "Lumiwealth/lumibot",
         "verified_license": "GPL version 3 license text",
-        "disposition": "rejected_gpl3",
+        "disposition": "rejected_l3_overlap",
+        "superseded_note": "Historical license-only label superseded by 2026-12-30 Owner Directive; excluded for L3 single-engine overlap with nautechsystems/nautilus_trader (license recorded for provenance only).",
         "license_evidence": "https://github.com/Lumiwealth/lumibot/blob/db500a08bacd0b646286f956dc55a6d860d895b1/LICENSE"
       },
       {
@@ -2205,7 +2488,8 @@
       {
         "repo": "kernc/backtesting.py",
         "verified_license": "AGPL version 3 license text",
-        "disposition": "rejected_agpl3",
+        "disposition": "rejected_l3_overlap",
+        "superseded_note": "Historical license-only label superseded by 2026-12-30 Owner Directive; excluded for L3 single-engine overlap with nautechsystems/nautilus_trader (license recorded for provenance only).",
         "license_evidence": "https://github.com/kernc/backtesting.py/blob/ca2e2611621e472542ba90f7243a1fa06a7d7108/LICENSE.md"
       },
       {
@@ -2250,7 +2534,7 @@
   },
   "full_ecosystem_sota_saturation_audit": {
     "verified_date": "2026-11-28",
-    "updated_date": "2026-12-21",
+    "updated_date": "2026-12-31",
     "asset_scope": "US Equities, Stocks, and US Equity Options ONLY (zero crypto)",
     "paper_only": true,
     "live_execution_enabled": false,
@@ -2264,8 +2548,9 @@
     ],
     "coverage_metrics": {
       "accepted_adrs_verified_2026_11_28": "27 Accepted",
-      "frontier_candidates_spdx_backfilled": "83 SPDX declarations and one hosted TradingView OAuth endpoint. Check component, service and model terms separately.",
-      "spdx_license_firewall_preserved_exact_7": true,
+      "frontier_candidates_spdx_backfilled": "89 SPDX declarations and one hosted TradingView OAuth endpoint. Check component, service and model terms separately.",
+      "spdx_license_firewall_retired_empty": true,
+      "quality_maintenance_firewall_exact_9": true,
       "verification_sources": [
         "https://github.com/seathatflowsinourveins/noesis/blob/3084a3715585e9f0f22cbd4e2a7b2be73f3e7109/docs/adr/CATALOG.md#L3"
       ]

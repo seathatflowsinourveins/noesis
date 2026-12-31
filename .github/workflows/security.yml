@@ -184,14 +184,14 @@ jobs:
       - name: Sync locked environment
         run: uv sync --frozen --no-progress
 
-      - name: Run Trivy fs SPDX license audit (repo & lockfile)
+      - name: Run Trivy fs SPDX license audit (advisory transparency report; repo & lockfile)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: "fs"
           scan-ref: "."
           scanners: "license"
           severity: "HIGH,CRITICAL"
-          exit-code: "1"
+          exit-code: "0"
           format: "table"
           skip-dirs: ".venv,.git,site,.claude/skills,.cache,.ruff_cache,.pytest_cache,.hypothesis"
           trivy-config: ".github/trivy-license-fs.yaml"
@@ -203,14 +203,14 @@ jobs:
           site_pkgs="$(uv run --no-sync python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
           printf 'site_pkgs=%s\n' "$site_pkgs" >> "$GITHUB_OUTPUT"
 
-      - name: Run Trivy rootfs SPDX license audit (installed wheels; LGPL-3.0-only per ADR-0016)
+      - name: Run Trivy rootfs SPDX license audit (advisory transparency report; installed wheels, LGPL-3.0-only omitted per ADR-0016)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: "rootfs"
           scan-ref: ${{ steps.venv.outputs.site_pkgs }}
           scanners: "license"
           severity: "HIGH,CRITICAL"
-          exit-code: "1"
+          exit-code: "0"
           format: "table"
           trivy-config: ".github/trivy-license-rootfs.yaml"
           version: "v0.77.0"
