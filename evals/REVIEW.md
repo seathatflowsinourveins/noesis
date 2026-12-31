@@ -29,7 +29,7 @@ Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, a
 - Reject naive datetimes and future-dated receipt clocks (`receipt clocks <= write time`; `DEFAULT_RECEIPT_MAX_AGE_SECONDS = 3600`).
 
 ### 4. Fail-Closed `schema_version` & Strict `bool` `deduplicated` Checks
-- Every serialized artifact, receipt, decision card, commitment, prompt registry, and cache record MUST check exact `schema_version` equality against its pinned constant (e.g., `tier0.genai-otel-meter-receipt.v1`, `tier0.advisory-decision-card.v2`, `tier0.salted-commitment.v1`, `tier0.frozen-champion-prompts.v1`, `tier0.dspy-gepa-compile.v1`) and fail closed on missing, `None`, wrong-type, or unknown versions.
+- Every serialized artifact, receipt, decision card, commitment, and cache record MUST check exact `schema_version` equality against its pinned constant (e.g., `tier0.genai-otel-meter-receipt.v1`, `tier0.advisory-decision-card.v2`, `tier0.salted-commitment.v1`, `tier0.dspy-gepa-compile.v1`) and fail closed on missing, `None`, wrong-type, or unknown versions.
 - Every boolean accounting/control field — especially **`deduplicated`** (e.g., `evals/edgar_catalyst_workflow.py` cache-hit deduplication vs fresh billable execution) as well as `is_batch` and `soft_alert_triggered` — MUST enforce **strict `type(value) is bool`** (`_validate_strict_bool`). Reject `0`/`1` ints, `"true"`/`"false"` strings, and `None` so truthy coercion can never skip reservation or misreport billable calls.
 - Receipt verification MUST validate canonical `content_sha256` (`allow_nan=False`), strict source/workload/operation allowlists, low-cardinality OTel attributes, and stable `observation_id` deduplication without secret-like prefixes.
 

@@ -1015,14 +1015,6 @@ secondary_upstreams = ["sqlite3"]
 feature = "Display-owned scanner emission history, feed windows and last usable snapshot"
 why = "SQLite transactions isolate replay-safe alert capture from all trading state"
 
-[files."src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py"]
-how = "integrate"
-upstream = "openbb-workspace"
-adr = "ADR-0021"
-secondary_upstreams = ["grafana", "prometheus"]
-feature = "Portable live-probed native dashboard manifest generator using environment-resolved manifest paths and configurable OpenBB loopback URL"
-why = "Eliminates hardcoded home or drive paths when auditing upstream dashboard surfaces"
-
 
 # Wave 63 Zero-Self-Invention Mandatory Provenance Map (83 evals/ + scripts/ files)
 
@@ -1161,13 +1153,6 @@ adr = "ADR-0018"
 secondary_upstreams = ["anthropic", "openai"]
 feature = "Thin Wave 13 Delete-to-Add off-hot-path SDK transport core (httpx2==2.18.2, anthropic==2.17.0, openai==3.76.1)"
 why = "Thin 404-LOC strict allowlist httpx2 client factory and prompt-prefix SHA-256 stability helper wrapping official anthropic==2.17.0 and openai==3.76.1 SDKs."
-
-[files."evals/prompt_registry.py"]
-how = "integrate"
-upstream = "mlflow"
-adr = "ADR-0048"
-feature = "MLflow 3.19.0 Prompt Registry registration CLI for SHA-256-pinned champion prompts"
-why = "Thin 457-LOC wrapper directly invoking upstream mlflow==3.19.0 MlflowClient.register_prompt with loopback URI enforcement."
 
 [files."evals/promptfoo_live/grade_live_harness.cjs"]
 how = "integrate"
