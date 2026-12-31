@@ -137,10 +137,11 @@ src = ["src", "tests", "scripts", "evals"]
 extend-exclude = [".claude/skills"]
 
 [tool.ruff.lint]
-select = ["E", "F", "UP", "B", "SIM", "I", "S"]
+# DTZ: ty 1.5.0 does not tell naive datetimes from aware ones.
+select = ["E", "F", "UP", "B", "SIM", "I", "S", "DTZ"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101", "S603"]
+"tests/*" = ["DTZ001", "DTZ007", "S101", "S603"]
 "evals/*" = ["S101", "S603"]
 
 [tool.ruff.format]
