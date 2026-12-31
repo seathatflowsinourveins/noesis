@@ -45,7 +45,11 @@ receivers:
     collection_interval: 30s
     scrapers:
       cpu: {}
-      memory: {}
+      memory:
+        metrics:
+          # Off by default. The alert Tier0WorkstationHighMemoryUsed reads it.
+          system.memory.utilization:
+            enabled: true
       load: {}
   filelog:
     include:

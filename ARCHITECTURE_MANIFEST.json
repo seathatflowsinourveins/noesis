@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "569ce4c55728c337fc6ef5f9e685d79bb2ecb545be97d92864d884b218ba7511"
+    "corpus_sha256": "4b34ae9717f61314d66930273c5a77f44e322e70291294693d2bd39cb83471a5"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -526,8 +526,8 @@
     "src_files_mapped_ratio": "63/63",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 58,
-      "imported_packages_count": 46,
+      "checked_default_packages": 59,
+      "imported_packages_count": 47,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
         "dagster-webserver",
@@ -844,6 +844,7 @@
         "pytest",
         "pytest-xdist",
         "pytest-split",
+        "time-machine",
         "reviewdog",
         "prek",
         "z3-solver",
@@ -1319,6 +1320,7 @@
     "docs/catalyst_schedule.md",
     "docs/evidence/dec26_l11_3topic_convergence_manifest.v1.json",
     "docs/evidence/grand_reset_12topic_convergence_manifest.v1.json",
+    "docs/evidence/live-ledger/sqlite-wal-plan-20261230.md",
     "docs/evidence/prewall-early-entry/data_wall_receipt.json",
     "docs/evidence/prewall-early-entry/evidence.json",
     "docs/evidence/prewall-early-entry/favorable_first_sensitivity.json",
@@ -1863,6 +1865,7 @@
     "tests/test_w13b_live_confirm_preset_sha256.py",
     "tests/test_w14a_runner_expected_preset_sha256.py",
     "tests/test_w14b_mise_provenance_lock.py",
+    "tests/test_w15_live_reentry_wait.py",
     "tests/test_w38_omniroute_13key_framework_wiring.py",
     "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py",
     "tests/test_w42_tiers_review_policy.py",
