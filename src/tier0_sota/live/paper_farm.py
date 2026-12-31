@@ -82,6 +82,7 @@ from tier0_sota.live.ibkr_submitter import (
     _normalize_transport_read,
     inspect_nautilus_ibkr_capabilities,
     is_ibkr_native_submitter_auto_wire_enabled,
+    ledger_target,
     resolve_ibkr_paper_account_id,
     resolve_ibkr_session_order_contract,
     resolve_ibkr_session_permissions_and_supervisor,
@@ -1382,21 +1383,23 @@ def open_bounded_duckdb(
     lock_retry_base_sec: float | None = None,
 ) -> duckdb.DuckDBPyConnection:
     """Open a DuckDB connection with bounded threads, memory limit, temp dir, and lock retry."""
-    cfg: dict[str, str | bool | int | float | list[str]] = dict(
-        duckdb_connect_config(
+    database, settings = ledger_target(path)
+    cfg: dict[str, str | bool | int | float | list[str]] = {
+        **settings,
+        **duckdb_connect_config(
             default_threads=default_threads,
             max_threads=max_threads,
             default_memory_limit=default_memory_limit,
-        )
-    )
+        ),
+    }
     attempts = _resolve_duckdb_lock_attempts(lock_attempts)
     base_delay = _resolve_duckdb_lock_retry_base_sec(lock_retry_base_sec)
     for attempt in range(attempts):
         try:
             try:
-                return duckdb.connect(str(path), read_only=read_only, config=cfg)
+                return duckdb.connect(database, read_only=read_only, config=cfg)
             except TypeError:
-                return duckdb.connect(str(path), read_only=read_only)
+                return duckdb.connect(database, read_only=read_only)
         except (duckdb.IOException, duckdb.ConnectionException) as exc:
             transient = (
                 isinstance(exc, duckdb.IOException) and _is_transient_duckdb_lock_error(exc)

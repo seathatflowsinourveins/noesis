@@ -43,6 +43,7 @@ from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconn
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
+from tier0_sota.live.paper_farm import open_bounded_duckdb
 from tier0_sota.openbb_backend import display_store, movers
 from tier0_sota.openbb_backend.observations import number
 from tier0_sota.tv.tickets import PACK_FUTURE_SKEW_SECONDS, PACK_MAX_AGE_SECONDS, read_ticket_pack
@@ -5222,7 +5223,7 @@ def sim_vs_paper_tca_reconciliation(
             continue
         con = None
         try:
-            con = duckdb.connect(str(db_path), read_only=True)
+            con = open_bounded_duckdb(db_path, read_only=True, lock_attempts=1)
             where_sql = " WHERE upper(symbol) = ?" if sym_f else ""
             q_params = [sym_f] if sym_f else []
             agg = con.execute(
@@ -6252,7 +6253,7 @@ def persymbol_tca_parity_strata(
                 continue
             con = None
             try:
-                con = duckdb.connect(str(db_path), read_only=True)
+                con = open_bounded_duckdb(db_path, read_only=True, lock_attempts=1)
                 clauses: list[str] = []
                 params: list[Any] = []
                 if sym_f:

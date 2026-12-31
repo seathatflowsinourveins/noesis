@@ -58,7 +58,7 @@ from tier0_sota.research import (  # noqa: E402
     CorruptDuckDBEvidence,
     duckdb_runtime_config,
     optional_duckdb_evidence,
-    paper_lane_duckdb_config,
+    read_lane_ledger,
 )
 
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -1229,7 +1229,6 @@ def load_postwall_paper_tca_by_symbol(data_root: Path) -> dict[str, dict[str, An
     agg: dict[str, dict[str, Any]] = {}
     stops_agg: dict[str, dict[str, Any]] = {}
 
-    cfg: dict[str, str] | None = None
     for lane_num, db_name in (
         ("PA1", "paper_lane_pa1.duckdb"),
         ("PA2", "paper_lane_pa2.duckdb"),
@@ -1238,13 +1237,8 @@ def load_postwall_paper_tca_by_symbol(data_root: Path) -> dict[str, dict[str, An
         db_path = manifests / db_name
         if not db_path.is_file():
             continue
-        if cfg is None:
-            cfg = paper_lane_duckdb_config()
         try:
-            with (
-                optional_duckdb_evidence(db_path),
-                duckdb.connect(str(db_path), read_only=True, config=dict(cfg)) as con,
-            ):
+            with optional_duckdb_evidence(db_path), read_lane_ledger(db_path) as con:
                 raw_fills = []
                 stop_rows = []
                 tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}

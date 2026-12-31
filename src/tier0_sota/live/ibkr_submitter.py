@@ -149,6 +149,23 @@ class IbkrAdapterCapabilities:
         }
 
 
+def ledger_target(path: str | Path) -> tuple[str, dict[str, Any]]:
+    """Name and settings that make DuckDB lock a ledger before it reads it.
+
+    Unless the file type is named, DuckDB 2.0.0 and 2.0.1 read the header first and lock later.
+    Rows that another process saves in between are then erased without an error (duckdb#30939).
+    The spill folder is set because DuckDB would derive it from the name including the type.
+    """
+    name = os.fspath(path)
+    if not name or name.startswith(":memory:"):
+        return name, {}
+    # One file must have one name in this process, so other ways to name it are refused.
+    if re.match(r"\w{2,}:", name):  # "duckdb:lane.duckdb", "file:///lane.duckdb"
+        raise ValueError(f"a ledger is given by its path, not as {name!r}")
+    file = os.path.realpath(os.path.expanduser(name))
+    return f"duckdb:{file}", {"temp_directory": f"{file}.tmp"}
+
+
 def inspect_nautilus_ibkr_capabilities() -> IbkrAdapterCapabilities:
     """Inspect the installed NautilusTrader IBKR adapter and return verified capabilities."""
     live_cfg = eng.build_venue_live_node_config("IBKR_PAPER_4002")
@@ -2898,7 +2915,8 @@ class IbkrNativePaperSubmitter:
 
     def _connect_db(self) -> duckdb.DuckDBPyConnection:
         self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
-        return duckdb.connect(str(self.duckdb_path))
+        database, settings = ledger_target(self.duckdb_path)
+        return duckdb.connect(database, config=settings)
 
     def _ensure_tables(self) -> None:
         with self._connect_db() as conn:

@@ -4318,9 +4318,9 @@ def read_ticket_pack(
                     docs[key] = _pack_json(path)
             audit = directory / "tv_half_auto_audit.duckdb"
             if audit.is_file():
-                import duckdb
+                from tier0_sota.live.paper_farm import open_bounded_duckdb
 
-                with duckdb.connect(str(audit), read_only=True, config={"threads": 1}) as db:
+                with open_bounded_duckdb(audit, read_only=True, lock_attempts=1) as db:
                     row = db.execute(
                         "SELECT count(DISTINCT alert_id) FROM tv_staged_presets"
                     ).fetchone()

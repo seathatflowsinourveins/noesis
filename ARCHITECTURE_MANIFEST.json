@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "f911b5b923a895173dd04c1c6814bcc244ac7585f40ef1559bb2f4c2dea180b8"
+    "corpus_sha256": "c490182acfc688f36302d8c50a76992c26afe6c0ddbed23622873d5f7ff65000"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1864,6 +1864,7 @@
     "tests/test_w13b_live_confirm_preset_sha256.py",
     "tests/test_w14a_runner_expected_preset_sha256.py",
     "tests/test_w14b_mise_provenance_lock.py",
+    "tests/test_w15_ledger_lost_rows.py",
     "tests/test_w38_omniroute_13key_framework_wiring.py",
     "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py",
     "tests/test_w42_tiers_review_policy.py",
