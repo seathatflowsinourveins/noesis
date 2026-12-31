@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "5b393017e4a138add2b22625f41a29697f6491f926aa8c56a9d57b19aab99313"
+    "corpus_sha256": "2c8527a62adb206fd4701de9fe03a06670f96e70f76d65210cc34e1d4e05767e"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1334,10 +1334,6 @@
     "evals/__init__.py",
     "evals/advisory_contract.py",
     "evals/banked_api_pool_ledger.py",
-    "evals/banked_api_sota/README.md",
-    "evals/banked_api_sota/__init__.py",
-    "evals/banked_api_sota/planner.py",
-    "evals/banked_api_sota/workloads.json",
     "evals/catalyst_research_eval.py",
     "evals/decimal_meter.py",
     "evals/dspy_self_reflect.py",
@@ -1892,7 +1888,6 @@
     "tests/test_wave24_lineage_clock_tv_parity.py",
     "tests/test_wave24_net_pf_mlflow_mapie_aci.py",
     "tests/test_wave25_cicd_velocity_and_native_cli.py",
-    "tests/test_wave27_banked_api_sota_workloads.py",
     "tests/test_wave27_lane_upstream_wiring.py",
     "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py",
     "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py",
