@@ -853,11 +853,13 @@ def evaluate_hftbacktest_queue_markout(
     _assert_prewall_request(entry_ts_ns, horizon_ns)
     q_ts, bp, bs, ap, as_ = (q_s[col].to_numpy() for col in ("t_ns", "bp", "bs", "ap", "as"))
     t_ts, tp, tq = (t_s[col].to_numpy() for col in ("t_ns", "p", "s"))
+    # One integer type for both. NumPy compares Int64 with UInt64 as floats, in steps of 256 ns.
+    q_ts, t_ts = q_ts.astype(np.int64), t_ts.astype(np.int64)
     nq, nt = q_s.height, t_s.height
     bchg, achg = np.flatnonzero(bp[1:] != bp[:-1]) + 1, np.flatnonzero(ap[1:] != ap[:-1]) + 1
     ev: Any = np.zeros(2 * nq + int(bchg.size) + int(achg.size) + nt, dtype=hft.event_dtype)
     evs, ets, lts, pxs, qts = ev["ev"], ev["exch_ts"], ev["local_ts"], ev["px"], ev["qty"]
-    base, pos, l_q = hft.EXCH_EVENT | hft.LOCAL_EVENT, 0, q_ts + FEED_LATENCY_NS
+    base, pos, l_q = hft.EXCH_EVENT | hft.LOCAL_EVENT, nt, q_ts + FEED_LATENCY_NS
     for eside, pxa, qta, chg in ((hft.BUY_EVENT, bp, bs, bchg), (hft.SELL_EVENT, ap, as_, achg)):
         kind = hft.DEPTH_EVENT | base | eside
         if nc := int(chg.size):
@@ -867,10 +869,13 @@ def evaluate_hftbacktest_queue_markout(
         sq = slice(pos, pos + nq)
         evs[sq], ets[sq], lts[sq], pxs[sq], qts[sq] = kind, q_ts, l_q, pxa, qta
         pos += nq
-    qi = np.clip(np.searchsorted(q_ts, t_ts, side="right") - 1, 0, nq - 1)
+    # At equal times a trade goes before the depth update it caused; the other way round hftbacktest
+    # counts the traded shares twice (its `data/utils/tardis.py`). So trades lead the stable sort,
+    # and the quote before a trade decides its side.
+    qi = np.clip(np.searchsorted(q_ts, t_ts, side="left") - 1, 0, nq - 1)
     t_side = np.where(tp >= 0.5 * (bp[qi] + ap[qi]), hft.BUY_EVENT, hft.SELL_EVENT)
-    evs[pos:], pxs[pos:], qts[pos:] = hft.TRADE_EVENT | base | t_side, tp, tq
-    ets[pos:], lts[pos:] = t_ts, t_ts + FEED_LATENCY_NS
+    evs[:nt], pxs[:nt], qts[:nt] = hft.TRADE_EVENT | base | t_side, tp, tq
+    ets[:nt], lts[:nt] = t_ts, t_ts + FEED_LATENCY_NS
     ev = np.ascontiguousarray(ev[np.argsort(ets, kind="mergesort")])
     t0, t_end = int(ev[0]["local_ts"]), int(ev[-1]["local_ts"])
     qm_label = (
@@ -3147,8 +3152,12 @@ def _l1_frame_sha256(df: pl.DataFrame) -> str:
 
 
 def _l1_replay_input_sha256(symbol: str, entry_ts_ns: int | None, quotes: str, trades: str) -> str:
-    """R11 P1-1: digest binding one replayed order to its symbol, decision and frame contents."""
-    body = json.dumps([symbol, entry_ts_ns, quotes, trades], separators=(",", ":"))
+    """R11 P1-1: digest binding one replayed order to its symbol, decision and frame contents.
+
+    ``trade-first`` is the order of events with equal times. A result that was stored before
+    2026-12-31 comes from the other order, so its digest must not match.
+    """
+    body = json.dumps(["trade-first", symbol, entry_ts_ns, quotes, trades], separators=(",", ":"))
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 

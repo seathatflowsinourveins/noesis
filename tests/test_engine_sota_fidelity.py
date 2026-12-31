@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import sys
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 import duckdb
@@ -221,6 +223,57 @@ def test_hftbacktest_signal_conditioned_4tuples_partial_fill_and_latency_sweep()
     assert rep_3["signal_conditioned_orders"] == 0
     # ADR-0016: default exchange model is NoPartialFillExchange (partial_fill=False).
     assert rep_3["exchange_model"] == "NoPartialFillExchange"
+
+
+@pytest.mark.parametrize(
+    ("traded", "bid_after", "size_after", "later_ns", "filled"),
+    [
+        pytest.param(600.0, 10.00, 400.0, 0, False, id="counted_once"),
+        pytest.param(1200.0, 9.97, 500.0, 0, True, id="through_the_bid"),
+        pytest.param(1200.0, 9.97, 500.0, 1, False, id="one_nanosecond_after_the_quote"),
+    ],
+)
+@pytest.mark.parametrize("queue_model", ["risk_adverse", "power_prob", "log_prob"])
+def test_hftbacktest_trade_precedes_its_quote_update_on_equal_timestamps(
+    queue_model: Literal["risk_adverse", "power_prob", "log_prob"],
+    traded: float,
+    bid_after: float,
+    size_after: float,
+    later_ns: int,
+    filled: bool,
+) -> None:
+    """1,000 shares wait ahead of the order; a trade and the quote it caused share one time.
+
+    The two frames store their times as different integer types.
+    """
+    _, _, t0 = _build_l1_quotes_and_trades()
+    sec = 1_000_000_000
+    quotes = pl.DataFrame(
+        {
+            "t_ns": [t0, t0 + 10 * sec, t0 + 40 * sec],
+            "bp": [10.00, bid_after, bid_after],
+            "bs": [1000.0, size_after, size_after],
+            "ap": [10.02] * 3,
+            "as": [1000.0] * 3,
+        }
+    )
+    trades = pl.DataFrame({"t_ns": [t0 + 10 * sec + later_ns], "p": [10.00], "s": [traded]})
+    trades = trades.with_columns(pl.col("t_ns").cast(pl.UInt64))
+    rep = res.evaluate_hftbacktest_queue_markout(
+        quotes,
+        trades,
+        symbol="NVDA",
+        entry_ts_ns=t0 + 5 * sec,
+        horizon_ns=20 * sec,
+        queue_model=queue_model,
+    )
+    assert rep["passive_order_submitted"] is True
+    assert rep["passive_filled"] is filled
+
+
+def test_a_replay_result_from_before_the_trade_first_order_is_not_reused() -> None:
+    old_digest = hashlib.sha256(b'["NVDA",1,"quotes","trades"]').hexdigest()
+    assert res._l1_replay_input_sha256("NVDA", 1, "quotes", "trades") != old_digest
 
 
 # ---------------------------------------------------------------------------
