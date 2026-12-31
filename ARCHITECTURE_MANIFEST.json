@@ -542,7 +542,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "2b30b660051e751a53dfa2e6b374c3359fdaee03d8cad26acc93bd65f90e0a87"
+    "corpus_sha256": "c636b84b76e2796476fe2d3c3969bca954be03a50da9c2afe8c3c29e98474c19"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1887,6 +1887,7 @@
     "tests/test_tv_publisher_step2.py",
     "tests/test_tv_publisher_tick.py",
     "tests/test_w12_live_client_timeout.py",
+    "tests/test_w13b_live_confirm_preset_sha256.py",
     "tests/test_w38_omniroute_13key_framework_wiring.py",
     "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py",
     "tests/test_w42_tiers_review_policy.py",

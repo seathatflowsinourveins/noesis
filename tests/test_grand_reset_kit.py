@@ -527,19 +527,18 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         assert phrase in watchdog["annotations"]["description"]
     assert "chat_id" not in am_raw
     assert am_doc["route"]["repeat_interval"] == "2h"
-    assert am_doc["inhibit_rules"]
-    watchdog_labels = {"alertname": "Watchdog", **watchdog["labels"]}
-    for matcher in (
-        *(m for rule in am_doc["inhibit_rules"] for m in rule["target_matchers"]),
-        *(m for route in am_doc["route"]["routes"] for m in route["matchers"]),
-    ):
-        parsed = re.fullmatch(r'(\w+)(=~|!~|!=|=)"(.*)"', matcher)
-        assert parsed is not None, matcher
-        name, op, value = parsed.groups()
-        actual = watchdog_labels.get(name, "")
-        equal = bool(re.fullmatch(value, actual)) if "~" in op else actual == value
-        matches = equal != op.startswith("!")
-        assert not matches, f"{matcher} must not match Watchdog"
+    # Exact equality, not a bespoke matcher parser: rejects empty lists and compound strings.
+    assert [rule.get("target_matchers") for rule in am_doc["inhibit_rules"]] == [
+        ['severity=~"warning|info"'],
+        ['category=~"momentum|lossless_trailing"', 'lane="paper"'],
+    ]
+    assert [route.get("matchers") for route in am_doc["route"]["routes"]] == [
+        ['lane="live"'],
+        ['category="momentum"'],
+        ['category="lossless_trailing"'],
+        ['category="risk_ops"'],
+    ]
+    assert {route.get("receiver") for route in am_doc["route"]["routes"]} == {"tier0-ntfy-local"}
 
 
 def test_grand_reset_scripts_ps1_ast_dryrun_and_wsl_safety() -> None:
