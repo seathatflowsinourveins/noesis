@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -336,6 +337,29 @@ def test_mode_b_base_anchor_under_ten_shard_ci(tmp_path: Path, anchor_shards: in
         verify()
 
 
+def _has_config_override(argv: Sequence[str]) -> bool:
+    return any(a == "--config" or a.startswith(("-c", "--config=")) for a in argv)
+
+
+@pytest.mark.parametrize(
+    "argv,expected",
+    [
+        (["-c", "k=v"], True),
+        (["-ck=v"], True),
+        (["-c=k=v"], True),
+        (["--config", "k=v"], True),
+        (["--config=k=v"], True),
+        (["-c", 'projects."/repo".trust_level="trusted"'], True),
+        (["-C", "/repo"], False),
+        (["--color", "never"], False),
+        (["--strict-config"], False),
+        (["--ignore-user-config"], False),
+    ],
+)
+def test_review_codex_diff_config_override_predicate(argv: Sequence[str], expected: bool) -> None:
+    assert _has_config_override(argv) is expected
+
+
 @POSIX
 @pytest.mark.parametrize(
     "recipe,model",
@@ -408,16 +432,12 @@ def test_native_review_argv_stdin_and_refusals(repo: Path, recipe: str, model: s
         assert argv[0] == "exec" and argv[-3:] == ["review", "--base", "origin/main"]
         assert argv[argv.index("-m") + 1] == "gpt-6.3-astra"
         assert argv[argv.index("--sandbox") + 1] == "read-only"
+        assert argv[argv.index("--effort") + 1] == "xhigh"
+        assert {"--no-read-memories", "--ephemeral"} <= set(argv)
         assert {"--strict-config", "--ignore-user-config"} <= set(argv)
         disabled = {argv[i + 1] for i, a in enumerate(argv) if a == "--disable"}
         assert {"apps", "plugins", "skill_mcp_dependency_install"} <= disabled
-        cfg_overrides = {argv[i + 1] for i, a in enumerate(argv) if a == "-c"}
-        assert {
-            "mcp_servers.edgartools.enabled=false",
-            "mcp_servers.xerj.enabled=false",
-            "mcp_servers.nautilus-engine.enabled=false",
-            "mcp_servers.codebase-memory.enabled=false",
-        } <= cfg_overrides
+        assert not _has_config_override(argv), argv
     capture.unlink()
     if not model:
         dirty = repo / "untracked.txt"
