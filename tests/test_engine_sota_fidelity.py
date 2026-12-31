@@ -162,6 +162,46 @@ def test_suite_runner_defaults_to_sota_backtest_node_profile() -> None:
     assert Decimal(args.cost_bps) == eng.TCA_CALIBRATED_COST_BPS_1X
 
 
+@pytest.mark.parametrize("use_backtest_node", [True, False])
+def test_suite_does_not_halt_a_stock_that_trades_on(
+    use_backtest_node: bool, tmp_path: Path
+) -> None:
+    """SQQQ is bought at 101 and falls to 95 in one minute. The stop sells, not a later order at 90.
+
+    Its band is 30%, so nothing pauses it here. And a paused stock has no trades, so it has no bars
+    (LULD plan, Appendix A and section VII(A)(3)).
+    """
+    t0 = int(datetime(2026, 9, 30, 9, 30, tzinfo=_NY_TZ).timestamp()) * 1_000_000_000
+    closes = [100.0] * 20 + [101.0] * 5 + [95.0, 94.0, 93.0, 92.0, 91.0, 90.0, 90.0, 90.0]
+    bars = pl.DataFrame(
+        {
+            "symbol": "SQQQ",
+            "t_ns": [t0 + i * disc.BAR_DURATION_NS for i in range(len(closes))],
+            "o": [100.0, *closes[:-1]],
+            "c": closes,
+            "v": [10_000.0] * 20 + [100_000.0] * 13,
+        }
+    ).with_columns(h=pl.max_horizontal("o", "c"), l=pl.min_horizontal("o", "c"))
+    day = tmp_path / "prewall-lake" / "alpaca-sip" / "raw" / "bars-1min" / "2026-09-30"
+    day.mkdir(parents=True)
+    bars.write_parquet(day / "bars.parquet")
+    result = suite.run_sim_backtest_tearsheet_suite(
+        data_root=tmp_path,
+        tearsheet_paths=(),
+        log_mlflow=False,
+        use_backtest_node=use_backtest_node,
+    )["empirical_backtest"]
+    sqqq = result["per_strategy"]["SQQQ"]
+    assert sqqq["closed_positions_count"] == 1
+    assert -500 < sqqq["pnl_total_usd"] < 0  # with a guessed halt: -2,251
+    if use_backtest_node:
+        assert result["venue_fidelity"]["modules"] == [
+            "PitCorporateActionsModule",
+            "RegShoRule201SsrModule",
+            "ShortBorrowCtbRecallModule",
+        ]
+
+
 # ---------------------------------------------------------------------------
 # 2. Signal-Conditioned hftbacktest Gate 1 (PartialFillExchange + IntpOrderLatency)
 # ---------------------------------------------------------------------------
