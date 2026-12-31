@@ -1253,6 +1253,7 @@ def test_a_second_rebuild_cannot_replace_the_prices_of_the_first(
     first, second = Path("~/first/prewall-lake"), Path("~/second/prewall-lake")
     holdout, end = tmp_path / "first/postwall-holdout", date(2026, 10, 16)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # the home folder on Windows
     monkeypatch.chdir(tmp_path)
     catalog = Path("first")  # the other two lie in it
 
