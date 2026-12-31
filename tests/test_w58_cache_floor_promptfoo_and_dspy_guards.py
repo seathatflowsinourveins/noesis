@@ -18,6 +18,7 @@ import evals.banked_api_sota.planner as planner
 import evals.dspy_self_reflect as dsr
 import pytest
 import tiktoken
+import time_machine
 from evals.pr_review_eval_v2 import (
     UNIFIED_DIFF_SYSTEM_PROMPT,
     UNIFIED_DIFF_SYSTEM_PROMPT_AST_CONTRACT_V3,
@@ -189,6 +190,7 @@ def test_w58_promptfoo_grader_strips_gemini4_thinking_prelude_and_fails_closed_o
         assert res_ctx["pass"] is False and res_ctx["score"] == 0
 
 
+@time_machine.travel("2026-12-11T20:00:00+00:00", tick=False)
 def test_w58_workloads_catalog_enforces_4096_reasoning_floors_and_zero_embedding_output() -> None:
     catalog = planner.load_workload_catalog()
     by_id = {w.workload_id: w for w in catalog.workloads}
