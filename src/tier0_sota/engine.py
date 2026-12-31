@@ -9,7 +9,7 @@ import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Context, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Context, Decimal, localcontext
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -934,7 +934,10 @@ def _hard_stop(
     entry: Decimal, side: Side, prof: SessionProtectionProfile
 ) -> tuple[Decimal, Decimal]:
     cap = min(prof.initial_max_loss_pct, _rk.MAX_STOP_LOSS_PCT)
-    return cap, _rk.compute_capped_stop_price(entry, side, max_loss_pct=cap)
+    # An average price can have 28 digits, as many as Decimal keeps by default. If the cap falls
+    # exactly on a cent, a rounding error in the last digit makes the risk kernel refuse the stop.
+    with localcontext(prec=60):
+        return cap, _rk.compute_capped_stop_price(entry, side, max_loss_pct=cap)
 
 
 DEFAULT_R_LOCK_TIERS: tuple[tuple[Decimal, Decimal, Decimal, Decimal], ...] = (
