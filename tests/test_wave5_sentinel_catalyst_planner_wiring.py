@@ -251,7 +251,7 @@ def test_p1_18_promptfoo_yaml_check_rejects_commented_pins() -> None:
     """Commented-out image digest or CLI version check in t4-promptfoo.yml fails closed."""
     real_wf = (REPO_ROOT / ".github/workflows/t4-promptfoo.yml").read_text(encoding="utf-8")
     assert (
-        _verify_promptfoo_workflow_yaml(real_wf, package="promptfoo", pinned_version="0.127.0")
+        _verify_promptfoo_workflow_yaml(real_wf, package="promptfoo", pinned_version="0.128.0")
         is True
     )
 
@@ -261,28 +261,28 @@ def test_p1_18_promptfoo_yaml_check_rejects_commented_pins() -> None:
     )
     assert (
         _verify_promptfoo_workflow_yaml(
-            commented_image, package="promptfoo", pinned_version="0.127.0"
+            commented_image, package="promptfoo", pinned_version="0.128.0"
         )
         is False
     )
 
     commented_cli = real_wf.replace(
-        'test "$(promptfoo --version)" = "0.127.0"',
-        '# test "$(promptfoo --version)" = "0.127.0"',
+        'test "$(promptfoo --version)" = "0.128.0"',
+        '# test "$(promptfoo --version)" = "0.128.0"',
     )
     assert (
         _verify_promptfoo_workflow_yaml(
-            commented_cli, package="promptfoo", pinned_version="0.127.0"
+            commented_cli, package="promptfoo", pinned_version="0.128.0"
         )
         is False
     )
 
     unpinned_tag = real_wf.replace(
-        "ghcr.io/promptfoo/promptfoo@sha256:814334a8184f5b8513660c0aa0f297484d73fe118a86e9d59bfe353cedab7018",
+        "ghcr.io/promptfoo/promptfoo@sha256:19b002614059f5bac94e987af2ee4b9ae6881b20aa3dd3de71808225a267abe8",
         "ghcr.io/promptfoo/promptfoo:latest",
     )
     assert (
-        _verify_promptfoo_workflow_yaml(unpinned_tag, package="promptfoo", pinned_version="0.127.0")
+        _verify_promptfoo_workflow_yaml(unpinned_tag, package="promptfoo", pinned_version="0.128.0")
         is False
     )
 

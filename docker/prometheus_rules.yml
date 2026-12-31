@@ -387,6 +387,19 @@ groups:
           summary: "Tier-0 catalyst pre-binary de-levering active on {{ $labels.symbol }} ({{ $value }}x)"
           description: "PrePlannedCatalystFactorV1 lowered auto-leverage cap below 1.00x on {{ $labels.symbol }} ahead of a binary catalyst window."
 
+  # Always firing by design. category and lane stay unset so that no Alertmanager
+  # inhibit_rules target matcher can suppress the heartbeat.
+  - name: tier0_sota_watchdog_alerts
+    interval: 30s
+    rules:
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "Always-firing dead-man's-switch heartbeat for the Prometheus to Alertmanager pipeline"
+          description: "This alert is expected to fire at all times; its absence means the alerting pipeline is broken. An out-of-band Alertmanager override (e.g. via fnox) can route alertname=\"Watchdog\" to Healthchecks.io. Without one, nothing external detects a missing heartbeat: the repo docker/alertmanager.yml is unchanged and delivers it only to the loopback tier0-ntfy-local receiver (default route, repeat_interval 2h)."
+
   # Historical cumulative batch snapshots over (now - 24h, now]. Collector
   # expiry does not shorten that range. Cost/token maxima and duration snapshot
   # quantiles read the latest cumulative snapshot per series (fresh cumulative

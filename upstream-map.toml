@@ -1192,7 +1192,7 @@ why = "Thin 55-LOC Promptfoo offline custom provider executed in sota-eval-build
 how = "integrate"
 upstream = "promptfoo"
 adr = "ADR-0018"
-feature = "T4 public synthetic replay contract grader for Promptfoo 0.127.0 CI (t4-promptfoo.yml)"
+feature = "T4 public synthetic replay contract grader for Promptfoo 0.128.0 CI (t4-promptfoo.yml)"
 why = "Thin 52-LOC Promptfoo grader executed in t4-promptfoo.yml and ci.yml."
 
 [files."evals/t4_promptfoo/grade.test.cjs"]
@@ -1206,14 +1206,14 @@ why = "Thin 76-LOC CI unit test run in t4-promptfoo.yml."
 how = "integrate"
 upstream = "promptfoo"
 adr = "ADR-0018"
-feature = "Native Promptfoo 0.127.0 echo-provider configuration for T4 public replay CI"
+feature = "Native Promptfoo 0.128.0 echo-provider configuration for T4 public replay CI"
 why = "Thin 40-LOC native Promptfoo config file executed in t4-promptfoo.yml and sota-eval-builder-and-lane-convergence.yml."
 
 [files."evals/t4_promptfoo/solver-inputs.cjs"]
 how = "integrate"
 upstream = "promptfoo"
 adr = "ADR-0018"
-feature = "Native Promptfoo 0.127.0 solver-input rendering config for T4 CI"
+feature = "Native Promptfoo 0.128.0 solver-input rendering config for T4 CI"
 why = "Thin 18-LOC Promptfoo config file executed in t4-promptfoo.yml."
 
 [files."evals/t4_promptfoo/verify-results.cjs"]
@@ -1730,7 +1730,7 @@ adr = "ADR-0048"
 status = "frozen_delete_to_add"
 max_loc = 1621
 replacement_targets = ["promptfoo", "inspect-ai", "mlflow"]
-retirement_plan = "Freeze in [self_invention_debt_register]; use native Promptfoo 0.127.0 offline CI (`evals/t4_promptfoo/`) and Inspect AI 0.3.298 + <=200-LOC decimal_meter pre-budget wrapper for live evals, then retire script."
+retirement_plan = "Freeze in [self_invention_debt_register]; use native Promptfoo 0.128.0 offline CI (`evals/t4_promptfoo/`) and Inspect AI 0.3.298 + <=200-LOC decimal_meter pre-budget wrapper for live evals, then retire script."
 
 [[self_invention_debt_register.retired_runners]]
 path = "evals/sota_frameworks_power_router.py"
