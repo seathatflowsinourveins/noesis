@@ -234,7 +234,7 @@
           "rules/zero_self_invention.yml"
         ],
         "verification": "pytest tests/test_w63_zero_self_invention_provenance_gate.py + ast-grep (30/30 error rules)",
-        "scope": "Enforces upstream-map.toml [files.*] provenance on tracked code files, restricts own-logic solely to src/tier0_sota/risk.py, enforces [self_invention_debt_register] ratchet_cap = 6, and blocks 9 firewalled PR review frameworks."
+        "scope": "Enforces upstream-map.toml [files.*] provenance on tracked code files, restricts own-logic solely to src/tier0_sota/risk.py, enforces [self_invention_debt_register] ratchet_cap, and blocks 9 firewalled PR review frameworks."
       },
       {
         "control_id": "lane_upstream_wiring_verifier",

@@ -1261,9 +1261,9 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     )
     _require(debt_errors == [], f"Debt register failures: {debt_errors}")
     _require(
-        f"ratchet-only cap (`<= {DEBT_REGISTER_HARD_CEILING}`"
+        "ratchet-only cap (`ratchet_cap` in `upstream-map.toml`"
         in (REPO_ROOT / "REVIEW.md").read_text(encoding="utf-8"),
-        "REVIEW.md must report the current debt cap",
+        "REVIEW.md must point to the debt cap",
     )
     _require(
         upstream_doc["self_invention_debt_register"]["ratchet_cap"] == DEBT_REGISTER_HARD_CEILING,
