@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterable
 
 import pytest
 
@@ -1135,8 +1137,6 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall() -> None:
 
 
 def test_clean_sota_harness_rejects_cross_layer_duplicate_winners() -> None:
-    import copy
-
     from scripts.sync_manifest import validate_clean_sota_harness
 
     upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
@@ -1221,6 +1221,14 @@ def test_workstation_lazy_imports_and_thread_bounds_fitness(
     assert "dagster-code-server" in ws_path.read_text(encoding="utf-8")
 
 
+def _quality_firewall_overlap(exclusions: set[str], entries: Iterable[str]) -> set[str]:
+    def identities(names: Iterable[str]) -> set[str]:
+        tokens = {name.split()[0].lower().replace("_", "-") for name in names}
+        return tokens | {token.rsplit("/", 1)[-1] for token in tokens}
+
+    return identities(exclusions) & identities(entries)
+
+
 def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     """Check package licenses separately from the hosted TradingView OAuth connector."""
     sota = json.loads(
@@ -1237,15 +1245,38 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         for entry in exclusions:
             assert entry["decision"] == "excluded"
             assert entry["category"] in {"archived", "stale", "low_adoption"}
+            assert (entry["category"] == "archived") == (entry["archived"] is True)
             assert entry["reason"].strip() and entry[provenance].strip()
         pins = source["stale_pin_retirement_watch"]
         assert len(pins) == 5 and {pin["repo"] for pin in pins} == STALE_PINS
         assert all(pin["admission_basis"] == "grandfathered_pre_directive_pin" for pin in pins)
         assert QUALITY_EXCLUSIONS.isdisjoint(pin["repo"].lower() for pin in pins)
+
+    by_repo = {entry["repo"]: entry for entry in sota["quality_maintenance_firewall"]}
+    for entry in rules["quality_maintenance_firewall"]:
+        assert "spdx" not in entry
+        expected = entry.copy()
+        expected["spdx"] = expected.pop("license")
+        actual = by_repo[entry["repo"]].copy()
+        actual.pop("verification_sources")
+        assert actual == expected
+
     for layers in (upstream["layers"], sota["active_winners_by_layer"]):
-        assert QUALITY_EXCLUSIONS.isdisjoint(
-            winner.split()[0].lower() for layer in layers.values() for winner in layer["winners"]
-        )
+        winners = (winner for layer in layers.values() for winner in layer["winners"])
+        assert not _quality_firewall_overlap(QUALITY_EXCLUSIONS, winners)
+
+    injected = copy.deepcopy(upstream["layers"])
+    injected["L1"]["winners"].extend(
+        ["lobs5", "tensorzero", "autogen", "minio/minio", "py-client", "SLSA_Verifier (CLI)"]
+    )
+    assert _quality_firewall_overlap(QUALITY_EXCLUSIONS, injected["L1"]["winners"]) == {
+        "lobs5",
+        "tensorzero",
+        "autogen",
+        "minio/minio",
+        "minio",
+        "slsa-verifier",
+    }
 
     frontier_cands = [
         cand
@@ -1258,8 +1289,8 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert len(frontier_cands) == len({cand["slug"] for cand in frontier_cands}) == 90
     assert QUALITY_EXCLUSIONS.isdisjoint(cand["slug"].lower() for cand in frontier_cands)
     for layer in sota["earned_trigger_frontier_l11_to_l15"].values():
-        assert QUALITY_EXCLUSIONS.isdisjoint(
-            slug.lower() for slug in layer["graduated_or_admitted_entries"]
+        assert not _quality_firewall_overlap(
+            QUALITY_EXCLUSIONS, layer["graduated_or_admitted_entries"]
         )
     endpoint = "https://mcp.tradingview.com/mcp"
     [hosted] = [c for c in frontier_cands if c["status"] == "admitted_user_oauth_connector"]

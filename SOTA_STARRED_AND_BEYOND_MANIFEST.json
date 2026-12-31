@@ -169,7 +169,7 @@
       "latest_release": "rust-v0.9.4",
       "latest_release_date": "2025-12-10",
       "audit_date": "2026-12-30",
-      "action": "Last commit >372d old. Retire or consolidate into nautilus_trader."
+      "action": "Last commit 372d old as of 2026-12-30. Retire or consolidate into nautilus_trader."
     },
     {
       "repo": "mortada/fredapi",

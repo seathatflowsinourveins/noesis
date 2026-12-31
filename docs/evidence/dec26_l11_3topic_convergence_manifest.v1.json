@@ -154,7 +154,7 @@
   ],
   "excluded_or_banned_in_repo_policy": [
     { "name": "IBKR TWS API SDK", "status": "rejected", "reason": "LicenseRef-IBKR-NonCommercial fails OSI admission." },
-    { "name": "PriorLabs/TabPFN", "status": "rejected", "reason": "Non-OSI weights; barred by upstream-map.toml and ADR-0060." },
+    { "name": "PriorLabs/TabPFN", "status": "rejected", "reason": "At the time of this snapshot, upstream-map.toml and ADR-0060 rejected the non-OSI weights. The 2026-12-30 Owner Directive supersedes that decision. PriorLabs/TabPFN is now an L12 earned_trigger_watch. The Apache-2.0 code license and separate non-commercial weight terms are recorded for provenance only." },
     { "name": "amazon/chronos-3-base (real-data weights overlapping FIT)", "status": "rejected", "reason": "Training cutoff 2025-01-15 overlaps FIT <= 2026-10-01." },
     { "name": "hypothesis 6.182.2", "status": "rejected_as_pin", "reason": "Git tag only; absent from PyPI and GitHub Releases." },
     { "name": "unprovisioned Apalache quint verify", "status": "rejected", "reason": "Violates offline no-download contract and ADR-0047." },

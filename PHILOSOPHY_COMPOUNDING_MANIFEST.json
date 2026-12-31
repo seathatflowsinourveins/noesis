@@ -610,7 +610,7 @@
     {
       "anti_pattern": "ungrouped_shelfware_and_banned_transitive_packages",
       "purged": true,
-      "mechanical_upstream_gate": "PEP 735 [dependency-groups] + uv.lock (0 yfinance, 0 quantstats, 0 mypy) + SPDX OSI firewall"
+      "mechanical_upstream_gate": "PEP 735 [dependency-groups] + uv.lock (0 yfinance, 0 quantstats, 0 mypy) + Quality & Active-Maintenance Repo Firewall (SPDX transparency only) + native dependency-review deny-packages"
     },
     {
       "anti_pattern": "speculative_frontier_bloat_and_mypy_transitive_leakage",
