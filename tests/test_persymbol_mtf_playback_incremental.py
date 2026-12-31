@@ -27,6 +27,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts import build_persymbol_mtf_playback_manifest as pb_builder  # noqa: E402
 
+from tier0_sota.live import scanner  # noqa: E402
+
 # Two chunks per day with disjoint sorted symbol ranges, as the lake writer cuts them.
 CHUNK_SYMBOLS: tuple[tuple[str, ...], ...] = (("AAPL", "AMD", "BMMX"), ("NVDA", "SOXL", "TSLA"))
 ALL_SYMBOLS: tuple[str, ...] = tuple(sym for chunk in CHUNK_SYMBOLS for sym in chunk)
@@ -124,11 +126,15 @@ def _profiles_without_build_meta(doc: dict[str, Any]) -> dict[str, Any]:
 # Each published rate and R multiple of a stock, and the playback's own name for it.
 RESULT_SOURCES = {
     "early_extreme_volume_win_1r": "ignition_1r_hit_rate",
+    "early_extreme_volume_decided_win_1r": "ignition_1r_decided_hit_rate",
+    "early_extreme_volume_decided_base_1r": "ignition_1r_decided_base_rate",
     "early_extreme_volume_mfe_r": "median_ignition_mfe_r",
     "ignition_2r_hit_rate": "ignition_2r_hit_rate",
     "ignition_3r_hit_rate": "ignition_3r_hit_rate",
     "ignition_stop_survival_rate": "ignition_stop_survival_rate",
     "climax_reverse_win_1r": "reconcile_reversal_hit_rate",
+    "climax_reverse_decided_win_1r": "reconcile_reversal_decided_hit_rate",
+    "climax_reverse_decided_base_1r": "reconcile_reversal_decided_base_rate",
     "climax_reverse_median_mfe_r": "median_reconcile_mfe_r",
 }
 
@@ -357,6 +363,18 @@ def test_changed_lake_restarts_the_build_but_never_publishes_less_than_before(
     assert sorted(calls.profiled) == sorted(ALL_SYMBOLS)
 
 
+def test_a_replay_does_not_show_the_decided_rates_of_a_later_file(tmp_path: Path) -> None:
+    rates = {name for name in RESULT_SOURCES if "_decided_" in name}
+    profile = dict.fromkeys(rates, 0.9) | {"max_bar_close_utc": "2026-10-15T15:05:00+00:00"}
+    entry = {"symbol": "NVDA", "session": "RTH", "historical_context": profile}
+    shown = {}
+    for now in ("14:35", "15:10"):
+        scan = {"generated_at_utc": f"2026-10-15T{now}:00+00:00", "entries": [entry]}
+        bundle = scanner.build_live_lane_preset_bundle(scan, playback_manifest_dir=tmp_path)
+        shown[now] = rates & bundle["top_potential_symbols"][0]["historical_context"].keys()
+    assert shown == {"14:35": set(), "15:10": rates}
+
+
 def test_every_published_result_is_the_one_the_playback_measured(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -370,7 +388,8 @@ def test_every_published_result_is_the_one_the_playback_measured(
         playback = real_playback(*args, **kwargs)
         # No two results are equal, so one from another field, stock or period shows.
         results = {
-            name: round(playback[name] + 0.0001 * next(step), 4) for name in RESULT_SOURCES.values()
+            name: round((playback[name] or 0.0) + 0.0001 * next(step), 4)
+            for name in RESULT_SOURCES.values()
         }
         measured[kwargs["symbol"], kwargs["prewall_cutoff_date"]] = results
         return playback | results

@@ -4657,6 +4657,41 @@ def _simulate_causal_forward_mfe(
     return max(0.0, max_fav_r), survived
 
 
+def _decided_hit_rate(feat: pl.DataFrame, side: np.ndarray) -> float | None:
+    """Share of +1R among the entries that reach +1R or their stop by the end of their day.
+
+    `side` has one value per minute: 1 buys at its close, -1 sells short, 0 does nothing.
+    Entries that reach neither are left out. Volume spikes cluster on volatile days, where fewer
+    entries stay open. If open entries counted as misses, the spikes would beat an entry at any
+    minute even on prices without a pattern. Bars after `FIT_END_CLOSE_UTC_NS` are closed to new
+    measurements, so they stay out as well.
+    """
+    from ml4t.engineer.config import LabelingConfig
+    from ml4t.engineer.labeling import triple_barrier_labels
+
+    days = feat.with_columns(side=pl.Series(side)).filter(
+        pl.col("t_close_ns") <= FIT_END_CLOSE_UTC_NS,
+        # The library refuses the whole stock if one bar closes outside its own range.
+        pl.col("c").is_between("l", "h").all().over("ny_day"),
+    )
+    bars_left = pl.int_range(pl.len() - 1, -1, -1).over("ny_day", "ny_close_day")
+    risk = pl.when(pl.col("sess") == "PRE_MARKET").then(0.0150).otherwise(0.0200)
+    entries = days.select(
+        "c",
+        "h",
+        "l",
+        "t_close_ns",
+        "side",
+        risk=risk - 1e-12,  # so that a price exactly at the stop or at +1R counts
+        bars_left=bars_left,
+        event_time=pl.when((pl.col("side") != 0) & (bars_left > 0)).then("t_close_ns"),
+    )
+    config = LabelingConfig.triple_barrier("risk", "risk", "bars_left", "side")
+    label = triple_barrier_labels(entries, config, "c", "h", "l", "t_close_ns")["label"]
+    wins, decided = len(label.filter(label == 1)), len(label.filter(label != 0))
+    return round(wins / decided, 4) if decided else None
+
+
 _INTERVAL_BAR_SPEC_NS: dict[str, tuple[int, str]] = {
     "1s": (1_000_000_000, "1-SECOND-LAST-EXTERNAL"),
     "5s": (5_000_000_000, "5-SECOND-LAST-EXTERNAL"),
@@ -5978,12 +6013,14 @@ def evaluate_symbol_mtf_volume_playback(
 
     ign_mfes: list[float] = []
     ign_survivals: list[bool] = []
+    ign_sides = np.zeros(n, dtype=np.int64)
     pm_ign_count = 0
     early_rth_ign_count = 0
     last_ign_idx = -100
 
     rec_mfes: list[float] = []
     rec_hits: list[bool] = []
+    rec_sides = np.zeros(n, dtype=np.int64)
     last_rec_idx = -100
 
     for i in range(n):
@@ -6041,6 +6078,7 @@ def evaluate_symbol_mtf_volume_playback(
             )
             ign_mfes.append(mfe_r)
             ign_survivals.append(survived)
+            ign_sides[i] = side_sign
             if return_events and t_close_arr is not None:
                 ign_dir: Literal["LONG", "SHORT"] = "LONG" if side_sign > 0 else "SHORT"
                 ign_day = close_day_list[i]
@@ -6148,6 +6186,7 @@ def evaluate_symbol_mtf_volume_playback(
                         rec_hit = rec_mfe >= 1.0
                         rec_mfes.append(rec_mfe)
                         rec_hits.append(rec_hit)
+                        rec_sides[brk_idx] = rev_sign
                         if return_events and t_close_arr is not None:
                             rec_dir: Literal["LONG", "SHORT"] = "LONG" if rev_sign > 0 else "SHORT"
                             rec_day = close_day_list[brk_idx]
@@ -6175,6 +6214,12 @@ def evaluate_symbol_mtf_volume_playback(
                                 }
                             )
                         last_rec_idx = brk_idx
+
+    # An entry at any minute: as the ignition, but without its volume, 1.5% move and 5-minute gap;
+    # for the reversal, back towards VWAP (a few reversals start after the price has crossed it).
+    early = feat["sess"].is_in(["PRE_MARKET", "RTH"]).to_numpy() & (close_ms <= 630)
+    ign_any = np.where(early & (mtf_votes >= 3), np.where(mfos >= 0.0, 1, -1), 0)
+    rec_any = np.where(closes >= vwaps, -1, 1)
 
     n_ign = len(ign_mfes)
     n_rec = len(rec_mfes)
@@ -6231,6 +6276,8 @@ def evaluate_symbol_mtf_volume_playback(
         "playback_events_n": playback_events_n,
         "scarcity_tier": scarcity_tier,
         "ignition_1r_hit_rate": round(raw_hit_1r, 4),
+        "ignition_1r_decided_hit_rate": _decided_hit_rate(feat, ign_sides),
+        "ignition_1r_decided_base_rate": _decided_hit_rate(feat, ign_any),
         "ignition_2r_hit_rate": (
             round(sum(1 for m in ign_mfes if m >= 2.0) / n_ign, 4) if n_ign else 0.0
         ),
@@ -6239,6 +6286,8 @@ def evaluate_symbol_mtf_volume_playback(
         ),
         "ignition_stop_survival_rate": round(raw_surv, 4),
         "reconcile_reversal_hit_rate": round(raw_rec_hit, 4),
+        "reconcile_reversal_decided_hit_rate": _decided_hit_rate(feat, rec_sides),
+        "reconcile_reversal_decided_base_rate": _decided_hit_rate(feat, rec_any),
         "shrunk_hit_1r_rate": round(shrunk_hit_1r, 4),
         "shrunk_rule612_survival_rate": round(shrunk_surv, 4),
         "shrunk_reconcile_hit_rate": round(shrunk_rec, 4),

@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import pathlib
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
 import polars as pl
 import pytest
 from alpaca.data.enums import DataFeed
@@ -1611,6 +1613,8 @@ def test_causal_mtf_volume_playback_prewall_pit_and_scarcity() -> None:
     assert scarce_res["symbol"] == "KRSA"
     assert scarce_res["intervals_available_count"] == 1
     assert scarce_res["scarcity_flag"] is True
+    # No entry reaches +1R or its stop: the four rates are empty, not 0%.
+    assert [v for k, v in scarce_res.items() if "_decided_" in k] == [None] * 4
 
     # Post-wall bar close (> 2026-10-15T23:59:59.999999999Z) must fail closed.
     postwall_bar = pl.DataFrame(
@@ -1628,6 +1632,101 @@ def test_causal_mtf_volume_playback_prewall_pit_and_scarcity() -> None:
     )
     with pytest.raises(disc.PreWallViolationError):
         disc.evaluate_symbol_mtf_volume_playback(pl.concat([df, postwall_bar]), symbol="NVDA")
+
+
+def _bars_without_a_pattern(days: int) -> pl.DataFrame:
+    """03:00 to 11:00 New York, quiet and volatile days in turn, volume spikes at random."""
+    rng = np.random.default_rng(1)
+    vol = np.where(np.arange(days) % 2, 0.004, 0.0005)[:, None]
+    c = 100.0 * np.exp(rng.normal(0.0, vol, (days, 480)).cumsum(axis=1))
+    o = np.hstack([np.full((days, 1), 100.0), c[:, :-1]])
+    wick = np.abs(rng.normal(0.0, vol, (2, days, 480)))
+    h, low = np.maximum(o, c) * (1 + wick[0]), np.minimum(o, c) * (1 - wick[1])
+    h[0, -1] *= 1.03  # the last minute of a quiet day decides what is still open
+    h[1, 5], low[1, 5] = c[1, 5] * 0.999, c[1, 5] * 0.998  # one bar closes above its own high
+    h[1, 6], low[1, 6] = c[1, 6] * 1.002, c[1, 6] * 1.001  # and one below its own low
+    v = np.where(rng.random((days, 480)) < 0.1, 8000.0, 1000.0)
+    start = int(datetime.fromisoformat("2026-04-01T03:00:00-04:00").timestamp()) * 10**9
+    t_ns = start + (np.arange(days)[:, None] * 1440 + np.arange(480)) * disc.BAR_DURATION_NS
+    cols = {"t_ns": t_ns, "o": o, "h": h, "l": low, "c": c, "v": v}
+    return pl.DataFrame({name: values.ravel() for name, values in cols.items()})
+
+
+def test_decided_hit_rates_match_the_playback_entry_by_entry() -> None:
+    bars = _bars_without_a_pattern(12)  # no rate is exactly 50%, so a reversed side shows
+    res = disc.evaluate_symbol_mtf_volume_playback(bars, symbol="NVDA", return_events=True)
+    signals = {(e["event_kind"], e["signal_bar_close_ns"]): e["direction"] for e in res["events"]}
+    feat = disc.build_causal_mtf_playback_features(bars, symbol="NVDA")
+    close, high, low = (feat[name].to_numpy() for name in "chl")
+    won: defaultdict[str, list[bool]] = defaultdict(list)
+
+    def enter(rate: str, i: int, side: int) -> None:
+        mfe, survived = disc._simulate_causal_forward_mfe(
+            start_idx=i,
+            end_idx_excl=(i // 480 + 1) * 480,
+            entry_px=close[i],
+            side_sign=side,
+            stop_pct=0.015 if 60 <= i % 480 < 390 else 0.02,  # 04:00 to 09:30
+            highs=high,
+            lows=low,
+        )
+        if mfe >= 1.0 or not survived:
+            won[rate].append(mfe >= 1.0)
+
+    for i, row in enumerate(feat.iter_rows(named=True)):
+        if i // 480 == 1:  # the day with the two bars that close outside their range
+            continue
+        for kind, name in (("IGNITION", "ignition_1r"), ("REVERSAL", "reconcile_reversal")):
+            if direction := signals.get((kind, row["t_close_ns"])):
+                enter(f"{name}_decided_hit_rate", i, 1 if direction == "LONG" else -1)
+        if 60 <= i % 480 < 450 and row["mtf_1m_1h"] >= 3:  # 04:00 to 10:30
+            enter("ignition_1r_decided_base_rate", i, 1 if row["move_from_open_pct"] >= 0 else -1)
+        enter("reconcile_reversal_decided_base_rate", i, -1 if row["c"] >= row["vwap"] else 1)
+    assert len(won) == 4
+    assert {k: res[k] for k in won} == {k: round(sum(v) / len(v), 4) for k, v in won.items()}
+
+
+@pytest.mark.parametrize(
+    ("start", "second_bar", "rate"),
+    [
+        # Sold short at 105.00 at the end of the first bar: +1R is 102.90, the stop 107.10.
+        ("2026-10-01T10:00", (105.0, 102.9, 104.0), 1.0),
+        ("2026-10-01T10:00", (107.1, 105.0, 106.0), 0.0),
+        ("2026-10-01T10:00", (107.09, 102.91, 104.0), None),
+        ("2026-10-01T10:00", (107.1, 102.9, 104.0), 0.0),  # both: the stop counts
+        ("2026-10-01T10:00", (104.0, 102.9, 104.01), None),  # closes above its own high
+        ("2026-09-30T23:58", (105.0, 102.9, 104.0), None),  # closes on the next day
+        ("2026-09-30T23:59", (105.0, 102.9, 104.0), None),  # the day is over at the entry
+        ("2026-10-01T19:58", (105.0, 102.9, 104.0), 1.0),
+        ("2026-10-01T19:59", (105.0, 102.9, 104.0), None),  # closed to new measurements
+        ("2026-10-02T10:00", (105.0, 102.9, 104.0), None),
+    ],
+)
+def test_which_prices_decide_an_entry(
+    start: str, second_bar: tuple[float, float, float], rate: float | None
+) -> None:
+    t_ns = int(datetime.fromisoformat(f"{start}:00-04:00").timestamp()) * 10**9
+    high, low, close = second_bar
+    bars = pl.DataFrame(
+        {
+            "t_ns": [t_ns, t_ns + disc.BAR_DURATION_NS],
+            "o": [105.0, low],
+            "h": [105.0, high],
+            "l": [105.0, low],
+            "c": [105.0, close],
+            "v": [1000.0, 1000.0],
+        }
+    )
+    res = disc.evaluate_symbol_mtf_volume_playback(bars, symbol="NVDA")
+    assert res["reconcile_reversal_decided_base_rate"] == rate
+
+
+def test_prices_without_a_pattern_do_not_beat_an_entry_at_any_minute() -> None:
+    res = disc.evaluate_symbol_mtf_volume_playback(_bars_without_a_pattern(150), symbol="NVDA")
+    assert res["n_ignition_events"] > 1000 and res["n_reconcile_events"] > 500
+    # Over 60 seeds chance stays below 0.05. Open entries as misses lift ignitions by over 0.12.
+    for kind in ("ignition_1r", "reconcile_reversal"):
+        assert abs(res[f"{kind}_decided_hit_rate"] - res[f"{kind}_decided_base_rate"]) < 0.1
 
 
 def test_scarcity_empirical_bayes_penalizes_thin_history_and_unlocks_nvda_max_auto_leverage(
