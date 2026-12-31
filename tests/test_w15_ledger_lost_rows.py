@@ -6,13 +6,17 @@ process saves in between are then erased without an error (duckdb/duckdb#30939).
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
 import duckdb
 import pytest
+from tests.tv_pack_fixtures import complete_pack
 
 from tier0_sota.live import ibkr_submitter, paper_farm
+from tier0_sota.tv import tickets
 
 
 def _with_the_farm(path: Path) -> duckdb.DuckDBPyConnection:
@@ -26,6 +30,11 @@ def _with_the_ibkr_submitter(path: Path) -> duckdb.DuckDBPyConnection:
 
 
 both_writers = pytest.mark.parametrize("open_ledger", [_with_the_farm, _with_the_ibkr_submitter])
+
+
+def another_program_can_write(ledger: Path) -> bool:
+    code = "import duckdb, sys; duckdb.connect(sys.argv[1])"
+    return not subprocess.run([sys.executable, "-c", code, ledger], capture_output=True).returncode
 
 
 @both_writers
@@ -57,14 +66,34 @@ def test_a_ledger_in_the_home_folder_stays_there_and_spills_next_to_itself(
     assert spill == (str(tmp_path / "home" / "lane.duckdb.tmp"),)
 
 
-@pytest.mark.parametrize("name", ["", ":memory:", "duckdb:lane.duckdb", "DuckDB:lane.duckdb"])
-def test_names_that_duckdb_defines_stay_as_they_are(
+@pytest.mark.parametrize("name", ["", ":memory:"])
+def test_a_database_in_memory_stays_in_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     monkeypatch.chdir(tmp_path)
     with paper_farm.open_bounded_duckdb(name) as conn:
         conn.execute("CREATE TABLE t (x INTEGER)")
-    assert [p.name for p in tmp_path.iterdir()] == (["lane.duckdb"] if "lane" in name else [])
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("prefix", ["duckdb:", "DuckDB:", "file://"])
+def test_a_second_name_for_a_ledger_is_refused(tmp_path: Path, prefix: str) -> None:
+    with pytest.raises(ValueError, match="given by its path"):
+        paper_farm.open_bounded_duckdb(f"{prefix}{tmp_path / 'lane.duckdb'}")
+
+
+def test_the_ticket_pack_is_read_under_the_same_name(tmp_path: Path) -> None:
+    """Under a second name DuckDB opens the file twice, and closing one of them frees the lock."""
+    pack = tmp_path / "tv_sota_pack"
+    complete_pack(pack)
+    audit = pack / "tv_half_auto_audit.duckdb"
+    with paper_farm.open_bounded_duckdb(audit) as db:
+        db.execute("CREATE TABLE tv_staged_presets AS SELECT 'NVDA-1' AS alert_id")
+    with paper_farm.open_bounded_duckdb(audit, read_only=True):
+        _, docs = tickets.read_ticket_pack(pack)
+        assert docs["tv_compounding_manifest"]["duckdb_audit_rows"] == 1
+        assert not another_program_can_write(audit)
+    assert another_program_can_write(audit)
 
 
 @pytest.mark.parametrize("spelling", ["manifests/../lane.duckdb", "link/lane.duckdb"])

@@ -703,7 +703,9 @@ def test_shared_duckdb_evidence_readers(tmp_path: Path, monkeypatch: pytest.Monk
     with duckdb.connect(lane, config=dict(cfg)) as db:
         db.execute("CREATE TABLE evidence(i INT)")
     with (
-        duckdb.connect(f"duckdb:{lane.resolve()}", config=dict(res.duckdb_runtime_config())),
+        duckdb.connect(
+            f"duckdb:{lane.resolve()}", read_only=True, config=dict(res.duckdb_runtime_config())
+        ),
         pytest.raises(duckdb.ConnectionException, match="different configuration"),
     ):
         e2e.load_postwall_paper_tca_by_symbol(tmp_path)
@@ -723,19 +725,21 @@ def paper_lane(tmp_path: Path) -> Path:
     return lane
 
 
-def _another_program_can_write(ledger: Path) -> bool:
-    code = "import duckdb, sys; duckdb.connect(sys.argv[1])"
-    return not subprocess.run([sys.executable, "-c", code, ledger], capture_output=True).returncode
-
-
 @pytest.mark.parametrize("explicit_spill", [False, True])
 def test_paper_lane_readers_share_canonical_connection(
     paper_lane: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_spill: bool
 ) -> None:
+    from tests.test_w15_ledger_lost_rows import another_program_can_write
+
     from tier0_sota.live.paper_farm import open_bounded_duckdb
     from tier0_sota.openbb_backend import main as cockpit
 
     monkeypatch.setattr(cockpit, "MANIFEST_DIR", tmp_path / "manifests")
+    with duckdb.connect(paper_lane) as db:
+        db.execute("""CREATE TABLE paper_tca_fills AS SELECT 'NVDA' AS symbol, 'BUY' AS side,
+            'RTH' AS session, 'native' AS protective_stop_mode, 1 AS filled_qty, 9 AS fill_price,
+            3 AS implementation_shortfall_bps, 4 AS total_net_cost_bps, 5 AS markout_60s_bps,
+            0 AS commission_usd, 0 AS borrow_fee_usd, '2026-12-09T15:00:00Z' AS ts_utc""")
     if explicit_spill:
         monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
     else:
@@ -749,11 +753,11 @@ def test_paper_lane_readers_share_canonical_connection(
             0,
             [],
         )
-        cockpit.sim_vs_paper_tca_reconciliation()
-        cockpit.persymbol_tca_parity_strata()
+        assert cockpit.sim_vs_paper_tca_reconciliation()[0]["fills_count"] == 1
+        assert [r["source"] for r in cockpit.persymbol_tca_parity_strata()] == ["DUCKDB_PA1"]
         # If one of them had opened the file a second time, closing it would have released the lock.
-        assert not _another_program_can_write(paper_lane)
-    assert _another_program_can_write(paper_lane)
+        assert not another_program_can_write(paper_lane)
+    assert another_program_can_write(paper_lane)
 
 
 @contextmanager
@@ -917,9 +921,8 @@ def test_local_snapshot_errors_escape_reconciliation(
             elif fault in ("mode000", "writer_lock"):
                 stack.enter_context(_deny_duckdb_open(fault, paper_lane))
             else:
-                stack.enter_context(
-                    duckdb.connect(f"duckdb:{paper_lane.resolve()}", config={"threads": 1})
-                )
+                name = f"duckdb:{paper_lane.resolve()}"
+                stack.enter_context(duckdb.connect(name, read_only=True, config={"threads": 1}))
 
         def positions():
             assert read_number == 2

@@ -157,9 +157,12 @@ def ledger_target(path: str | Path) -> tuple[str, dict[str, Any]]:
     The spill folder is set because DuckDB would derive it from the name including the type.
     """
     name = os.fspath(path)
-    if not name or name.lower().startswith((":memory:", "duckdb:", "file:")):
-        return name, {}  # DuckDB's own names stay as they are.
-    file = os.path.realpath(os.path.expanduser(name))  # one file has one name in this process
+    if not name or name.startswith(":memory:"):
+        return name, {}
+    # One file must have one name in this process, so other ways to name it are refused.
+    if re.match(r"\w{2,}:", name):  # "duckdb:lane.duckdb", "file:///lane.duckdb"
+        raise ValueError(f"a ledger is given by its path, not as {name!r}")
+    file = os.path.realpath(os.path.expanduser(name))
     return f"duckdb:{file}", {"temp_directory": f"{file}.tmp"}
 
 
