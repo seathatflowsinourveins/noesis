@@ -18,7 +18,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import dspy
 from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
@@ -1419,139 +1419,6 @@ def compile_gepa_reflection_program(
     }
 
 
-def _opt_float(val: Any) -> float | None:
-    if isinstance(val, bool) or val is None:
-        return None
-    if isinstance(val, (int, float)) and math.isfinite(val):
-        return float(val)
-    return None
-
-
-def assess_performance_health(manifest_snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Derive fail-closed health status & required upstream remediations from telemetry."""
-    perf_src: dict[str, Any] = {}
-    if isinstance(manifest_snapshot.get("performance_metrics"), dict):
-        perf_src = manifest_snapshot["performance_metrics"]
-    elif isinstance(manifest_snapshot.get("paper_farm"), dict):
-        pf_block = manifest_snapshot["paper_farm"]
-        summary_block = pf_block.get("summary")
-        perf_src = summary_block if isinstance(summary_block, dict) else pf_block
-
-    if perf_src.get("roundtrips") == 0:
-        perf_src = {}
-    perf_metrics: dict[str, float | None] = {
-        "realized_pnl_usd": _opt_float(perf_src.get("realized_pnl_usd")),
-        "profit_factor": _opt_float(perf_src.get("profit_factor")),
-        "expectancy_usd": _opt_float(perf_src.get("expectancy_usd")),
-        "win_rate": _opt_float(perf_src.get("win_rate")),
-        "avg_win_usd": _opt_float(perf_src.get("avg_win_usd")),
-        "avg_loss_usd": _opt_float(perf_src.get("avg_loss_usd")),
-    }
-
-    live_src: dict[str, Any] = {}
-    if isinstance(manifest_snapshot.get("live_performance_metrics"), dict):
-        live_src = manifest_snapshot["live_performance_metrics"]
-    elif isinstance(manifest_snapshot.get("paper_farm"), dict) and isinstance(
-        manifest_snapshot["paper_farm"].get("live_1share_performance"), dict
-    ):
-        live_src = manifest_snapshot["paper_farm"]["live_1share_performance"]
-    if live_src.get("roundtrips") == 0:
-        live_src = {}
-    live_pf = _opt_float(live_src.get("profit_factor"))
-    live_exp = _opt_float(live_src.get("expectancy_usd"))
-
-    raw_sim_ab = manifest_snapshot.get("sim_ab_benchmark")
-    sim_ab: dict[str, Any] = raw_sim_ab if isinstance(raw_sim_ab, dict) else {}
-    raw_sota = sim_ab.get("sota_closed_loop_v2")
-    sota_arm: dict[str, Any] = raw_sota if isinstance(raw_sota, dict) else {}
-    sim_oos_bps = _opt_float(sota_arm.get("oos_mean_bps"))
-    if sim_oos_bps is None:
-        sim_oos_bps = _opt_float(manifest_snapshot.get("sim_oos_bps"))
-
-    if sota_arm.get("n_trades") == 0:
-        sim_oos_bps = None
-
-    quarantined = [
-        str(s).strip().upper()
-        for s in (manifest_snapshot.get("quarantined_symbols") or ())
-        if str(s).strip()
-    ]
-
-    reasons: list[str] = []
-    remediations: list[str] = []
-    pf = perf_metrics["profit_factor"]
-    exp = perf_metrics["expectancy_usd"]
-    pnl = perf_metrics["realized_pnl_usd"]
-
-    if pf is not None and pf < 1.0:
-        reasons.append(f"profit_factor={pf:.4f} < 1.0")
-        remediations.append(
-            "Enforce COMPOUNDING_BLEED_QUARANTINE and 0.35x step-down on negative-PF symbols/lanes."
-        )
-    if exp is not None and exp < 0.0:
-        reasons.append(f"expectancy_usd={exp:.2f} < 0")
-        remediations.append(
-            "Sync session-calibrated BE+fee floors (tca_calibration_manifest.json) and "
-            "require T1 breathing R-activation."
-        )
-    if pnl is not None and pnl < 0.0:
-        reasons.append(f"realized_pnl_usd={pnl:.2f} < 0")
-    if live_pf is not None and live_pf < 1.0:
-        reasons.append(f"live_profit_factor={live_pf:.4f} < 1.0")
-        remediations.append(
-            "Block live 1-share entries for quarantined negative-expectancy symbols."
-        )
-    if live_exp is not None and live_exp < 0.0:
-        reasons.append(f"live_expectancy_usd={live_exp:.2f} < 0")
-    if sim_oos_bps is not None and sim_oos_bps < 0.0:
-        reasons.append(f"sim_oos_bps={sim_oos_bps:.4f} < 0")
-        remediations.append(
-            "Require causal MTF (5m/15m) + volume-ignition (>=1.6x) confirmation and "
-            "wide_natr_adaptive breathing trailing in pre-wall sim."
-        )
-    if quarantined:
-        remediations.append(
-            f"Maintain active quarantine on bleeding symbols: {', '.join(quarantined)}."
-        )
-
-    remediation_required = bool(
-        (pf is not None and pf < 1.0)
-        or (exp is not None and exp < 0.0)
-        or (live_pf is not None and live_pf < 1.0)
-        or (live_exp is not None and live_exp < 0.0)
-        or (sim_oos_bps is not None and sim_oos_bps < 0.0)
-    )
-    severe_paper = (pf is not None and pf < 0.65) and (exp is not None and exp < 0.0)
-    severe_sim_and_paper = (sim_oos_bps is not None and sim_oos_bps < 0.0) and (
-        (pf is not None and pf < 1.0) or (exp is not None and exp < 0.0)
-    )
-    severe_sim_delta = (
-        isinstance(sim_ab.get("delta_oos_bps"), (int, float))
-        and float(sim_ab["delta_oos_bps"]) < -1.0
-        and (sim_oos_bps is not None and sim_oos_bps < 0.0)
-    )
-
-    status: Literal["HEALTHY", "REMEDIATION_REQUIRED", "REGRESSING", "UNKNOWN"]
-    if severe_sim_and_paper or severe_paper or severe_sim_delta:
-        status = "REGRESSING"
-    elif remediation_required:
-        status = "REMEDIATION_REQUIRED"
-    elif all(value is None for value in (pf, exp, live_pf, live_exp, sim_oos_bps)):
-        status = "UNKNOWN"
-    else:
-        status = "HEALTHY"
-
-    return {
-        "performance_health_status": status,
-        "remediation_required": None if status == "UNKNOWN" else remediation_required,
-        "remediation_reasons": reasons,
-        "required_upstream_remediations": list(dict.fromkeys(remediations)),
-        "performance_metrics": perf_metrics,
-        "sim_oos_bps": sim_oos_bps,
-        "quarantined_symbols": quarantined,
-    }
-
-
 def run_live_dspy_reflection(
     manifest_snapshot: dict[str, Any],
     *,
@@ -1566,7 +1433,7 @@ def run_live_dspy_reflection(
     tier_s_review: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Report offline health and refuse paid DSPy execution before constructing an LM."""
+    """Check the snapshot and refuse paid DSPy execution before constructing an LM."""
     configure_safe_dspy_cache()
     _assert_credits_only_fail_closed(credits_only_fail_closed)
     _validate_required_daily_budget_usd(daily_budget_usd)
@@ -1595,21 +1462,13 @@ def run_live_dspy_reflection(
     effective_api_base = plan["api_base"]
     effective_per_call_budget = per_call_budget_usd
 
-    health = assess_performance_health(manifest_snapshot)
-    health_fields: dict[str, Any] = {
-        "performance_health_status": health["performance_health_status"],
-        "remediation_required": health["remediation_required"],
-        "remediation_reasons": health["remediation_reasons"],
-        "required_upstream_remediations": health["required_upstream_remediations"],
-        "performance_metrics": health["performance_metrics"],
-        "sim_oos_bps": health["sim_oos_bps"],
-        "quarantined_symbols": health["quarantined_symbols"],
+    transport_fields: dict[str, Any] = {
         "transport_mode": resolved_transport_mode,
         "credits_only_fail_closed": True,
         "fable_permitted": False,
     }
     if effective_per_call_budget is not None:
-        health_fields["per_call_budget_usd"] = str(effective_per_call_budget)
+        transport_fields["per_call_budget_usd"] = str(effective_per_call_budget)
 
     return {
         "executed_live": False,
@@ -1622,7 +1481,7 @@ def run_live_dspy_reflection(
         "philosophy_aligned": None,
         "metric_score": None,
         "feedback": "Live LLM reflection skipped in offline mode.",
-        **health_fields,
+        **transport_fields,
     }
 
 

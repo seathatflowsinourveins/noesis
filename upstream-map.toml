@@ -1491,11 +1491,11 @@ why = "Paper-only E2E verification proof harness invoked via justfile and tested
 
 [files."scripts/run_compounding_reflection.py"]
 how = "integrate"
-upstream = "dspy"
+upstream = "optuna"
 adr = "ADR-0018"
-secondary_upstreams = ["inspect-ai", "optuna", "mlflow", "polars"]
+secondary_upstreams = ["inspect-ai", "mlflow", "polars"]
 feature = "Dual-Flywheel compounding self-reflection & empirical PBO optimization CLI"
-why = "Active CLI integrating pinned dspy==3.5.1, inspect-ai==0.3.298, optuna==5.1.0, and mlflow==3.19.0 (invoked by justfile and 10 test suites)."
+why = "Active CLI integrating pinned inspect-ai==0.3.298, optuna==5.1.0, and mlflow==3.19.0 (invoked by justfile and 10 test suites)."
 
 [files."scripts/run_grand_reversal_playback_study.py"]
 how = "integrate"
