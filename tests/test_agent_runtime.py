@@ -1585,6 +1585,9 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         assert just_text.count(recipe_sig) == 2, f"Expected [unix]+[windows] for {recipe_sig}"
     assert "alias review-codex := codex-review" in just_text
     assert 'review-codex-diff base="origin/main":' in just_text
+    codex_diff_start = just_text.index('review-codex-diff base="origin/main":')
+    codex_diff_end = just_text.index("\n\n", codex_diff_start)
+    assert "--effort xhigh --no-read-memories" in just_text[codex_diff_start:codex_diff_end]
     assert '[script("uv", "run", "--no-sync", "python")]' in just_text
     assert '[script("bash", "-euo", "pipefail")]' in just_text
     # Ensure zero shell string interpolation of user parameters in the 12 cross-runtime recipes.
