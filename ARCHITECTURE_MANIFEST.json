@@ -1862,6 +1862,7 @@
     "tests/test_w12_real_risk_proofs.py",
     "tests/test_w13b_live_confirm_preset_sha256.py",
     "tests/test_w14a_runner_expected_preset_sha256.py",
+    "tests/test_w14b_mise_provenance_lock.py",
     "tests/test_w15_live_reentry_wait.py",
     "tests/test_w38_omniroute_13key_framework_wiring.py",
     "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py",
