@@ -413,20 +413,7 @@ def test_native_review_argv_stdin_and_refusals(repo: Path, recipe: str, model: s
         assert {"--strict-config", "--ignore-user-config"} <= set(argv)
         disabled = {argv[i + 1] for i, a in enumerate(argv) if a == "--disable"}
         assert {"apps", "plugins", "skill_mcp_dependency_install"} <= disabled
-        for i, arg in enumerate(argv):
-            if arg in {"-c", "--config"}:
-                override = argv[i + 1]
-            elif arg.startswith(("-c=", "--config=")):
-                override = arg.partition("=")[2]
-            elif arg.startswith("-c"):
-                override = arg[2:]
-            else:
-                continue
-            key = override.partition("=")[0]
-            normalized_key = ".".join(part.strip(" \t\r\n'\"") for part in key.split("."))
-            assert normalized_key != "mcp_servers" and not normalized_key.startswith(
-                "mcp_servers."
-            ), override
+        assert not any(a == "--config" or a.startswith(("-c", "--config=")) for a in argv), argv
     capture.unlink()
     if not model:
         dirty = repo / "untracked.txt"
