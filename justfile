@@ -252,11 +252,11 @@ mutate-risk *args:
     only_mutate = ["src/tier0_sota/risk.py"]
     also_copy = ["scripts/"]
     pytest_add_cli_args_test_selection = ["tests/test_core_engine.py"]
-    pytest_add_cli_args = ["-q", "-p", "no:cacheprovider", "-k", "test_rule_612_stop_cap_property or test_24x5_session_protection_and_4tier_progressive_trailing or test_compute_non_noise_min_trail_spec_24x5_and_invariants"]
+    pytest_add_cli_args = ["-q", "-p", "no:cacheprovider", "--hypothesis-profile=ci", "-k", "test_rule_612_stop_cap_property or test_24x5_session_protection_and_4tier_progressive_trailing or test_compute_non_noise_min_trail_spec_24x5_and_invariants"]
     EOF
     cd "$tmp_work"
-    uv run --no-sync --with mutmut==3.9.0 mutmut run --max-children 4 {{args}}
-    uv run --no-sync --with mutmut==3.9.0 mutmut results
+    uv run --no-sync --with mutmut==3.10.0 mutmut run --max-children 4 {{args}}
+    uv run --no-sync --with mutmut==3.10.0 mutmut results
 
 # Refresh Half-Auto extreme-mover TV tickets, watchlists & DuckDB audit table (qty=1, semi_auto_confirmed=false, ALPACA_PAPER_1000 default)
 [unix]
