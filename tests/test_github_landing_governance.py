@@ -616,6 +616,10 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     pytest_job = shard_wf["jobs"]["pytest-shard"]
     assert pytest_job["timeout-minutes"] == 15
     pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
+    # No shard may leave tests out: the whole tests/ folder is collected and nothing is excluded.
+    pytest_config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pytest_config["tool"]["pytest"]["ini_options"]["testpaths"] == ["tests"]
+    assert "--ignore" not in pytest_runs and "--deselect" not in pytest_runs
     for cmd in (
         "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
         "pytest ",

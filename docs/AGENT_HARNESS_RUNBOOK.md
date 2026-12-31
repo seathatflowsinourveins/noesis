@@ -162,7 +162,7 @@ Under the restart gate, Release Ops reviews the engine release and shared enviro
 
 - **When you add, rename or remove tests, leave the file alone.** `pytest-split` gives a test without an entry the average time and ignores entries without a test ([README of 0.11.0](https://github.com/jerry-git/pytest-split/blob/0.11.0/README.md)).
 - **Refresh it when the slowest shard of a green `main` run takes more than 12 of its 15 minutes.** `gh run view <RUN_ID> --json jobs` lists the times.
-- **To refresh it,** run `uv run --no-sync pytest -n auto --dist worksteal --store-durations --clean-durations` on Linux and commit the file in its own pull request. If that does not bring the shard below 12 minutes, add shards.
+- **To refresh it,** run `just test --store-durations --clean-durations` on Linux and commit the file in its own pull request. The recipe keeps the limits for workers and threads. If that does not bring the shard below 12 minutes, add shards.
 
 [ADR-0032](adr/ADR-0032.md) has the measurement behind this rule (amendment of 2026-12-31).
 
