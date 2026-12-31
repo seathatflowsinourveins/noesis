@@ -128,6 +128,7 @@ def test_active_conviction_ranking_and_tv_watchlist_sync() -> None:
     assert rank_doc.entries[0].potential_category == "CONVICTION_LEVERAGED_ENTRY"
     assert rank_doc.entries[1].symbol == "MSFT"
     assert rank_doc.entries[1].potential_category == "LONG_TERM_CONVICTION_LEADER"
+    assert [e.blended_score for e in rank_doc.entries] == [Decimal("77.9"), Decimal("60.6")]
 
     # Feed into build_tv_watchlist_sync_payload
     doc = {
@@ -450,8 +451,8 @@ def test_rank_conviction_universe_rate_budget_order_invariant() -> None:
     sig_ibm = _make_signal(
         symbol="IBM",
         exchange="NYSE",
-        research_conviction_score=Decimal("55.00"),
-        daily_scanner_score=Decimal("40.00"),
+        research_conviction_score=Decimal("95.00"),
+        daily_scanner_score=Decimal("85.00"),
     )
     sig_aapl = _make_signal(
         symbol="AAPL",
@@ -483,3 +484,17 @@ def test_rank_conviction_universe_rate_budget_order_invariant() -> None:
     assert rank_aapl_first.entries[0].symbol == "AAPL"
     assert rank_ibm_first.entries[0].leverage_resolution.entry_allowed is True
     assert rank_aapl_first.entries[0].leverage_resolution.entry_allowed is True
+
+
+def test_the_blended_score_decides_the_rank() -> None:
+    """AMD has the best scanner score and NVDA the best research score, TSLA the best blend."""
+    signals = [
+        _make_signal(
+            symbol=symbol,
+            research_conviction_score=Decimal(research),
+            daily_scanner_score=Decimal(scanner),
+        )
+        for symbol, research, scanner in (("AMD", 70, 100), ("NVDA", 100, 60), ("TSLA", 95, 92))
+    ]
+    (best,) = conv.rank_conviction_universe(signals, top_k=1).entries
+    assert (best.symbol, best.blended_score) == ("TSLA", Decimal("93.2"))

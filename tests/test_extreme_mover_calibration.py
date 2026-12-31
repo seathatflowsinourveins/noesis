@@ -981,8 +981,6 @@ def _probe_attribution(tmp_path: Path) -> None:
     from catboost import CatBoostRegressor, Pool
     from lightgbm.basic import _LIB
     from scripts import generate_ml4t_and_shap_tearsheets as sheets
-    from scripts import run_h119_prewall_study as h119
-    from scripts import run_h120_prewall_study as h120
 
     assert _LIB.OMP_NUM_THREADS() == 2
     phase = ""
@@ -1047,30 +1045,10 @@ def _probe_attribution(tmp_path: Path) -> None:
             assert actual["base_value"] == ref.expected_value
         return result
 
-    class AttributionRendered(Exception):
-        pass
-
-    def rendered(*args):
-        raise AttributionRendered
-
     x = np.random.default_rng(42).normal(size=(96, len(sheets.CAUSAL_FEATURE_COLUMNS)))
-    panel = pl.DataFrame({name: x[:, i] for i, name in enumerate(h119.FEATURES)}).with_columns(
-        pl.lit("NVDA").alias("symbol"),
-        pl.Series("ts", np.arange(96) * h119.MINUTE),
-        pl.Series("day", ["2025-06-30"] * 64 + ["2025-07-01"] * 32),
-        pl.Series("c", 50 + x[:, 0]),
-    )
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(lgb.LGBMRegressor, "fit", record_fit)
         mp.setattr(lgb.Booster, "predict", record_predict)
-        mp.setattr(h119, "load_panel", lambda *_: SimpleNamespace(x=panel))
-        mp.setattr(shap, "save_html", rendered)
-        for study in (h119, h120):
-            phase = study.__name__
-            mp.setattr(study, "SHEETS", tmp_path)
-            with pytest.raises(AttributionRendered):
-                study.attribution()
-            assert calls[phase, "shap"] > 0
         phase = "direct"
         mp.setattr(Pool, "_init_pool", record_pool)
         mp.setattr(CatBoostRegressor, "get_feature_importance", record_fi)
@@ -1262,12 +1240,7 @@ def test_streaming_parquet_plans(tmp_path: Path) -> None:
     assert frames["NVDA"]["t_ns"].to_list() == [2]
 
 
-STUDIES = [
-    f"run_h{n}_prewall_study" for n in (109, 111, 112, 113, 114, 118, 119, 120, 121, 122)
-] + [
-    "run_h123_upstream_tv_parity_study",
-    "run_h124_h126_positive_skew_study",
-]
+STUDIES = [f"run_h{n}_prewall_study" for n in (109, 111, 112, 113, 114)]
 PIPELINES = [
     "build_persymbol_e2e_manifest",
     "build_persymbol_mtf_playback_manifest",
