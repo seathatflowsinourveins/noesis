@@ -2243,6 +2243,11 @@ def test_dependency_review_runs_on_every_pull_request() -> None:
     assert not {"if", "continue-on-error"} & set(review)
     inputs = review.get("with", {})
     assert inputs.get("fail-on-severity") in {"low", "moderate", "high", "critical"}
+    upstream = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    denied = [item.strip() for item in str(inputs["deny-packages"]).split(",")]
+    assert denied == [f"pkg:pypi/{pkg}" for pkg in upstream["rules"]["banned_packages"]]
+    assert all(denied) and len(denied) == len(set(denied)) == 58
+    assert not {"allow-licenses", "deny-licenses"} & set(inputs)
     # warn-only overrides fail-on-severity; vulnerability-check: false skips the check itself;
     # a config-file can set either unseen; fail-on-scopes and allow-ghsas narrow what fails.
     assert not {
@@ -2323,13 +2328,21 @@ def test_trivy_scanners_match_between_ci_and_just() -> None:
     # The required scan names its scanners: an empty input would silently follow Trivy's defaults.
     (required,) = trivy_inputs("trivy")
     assert required["scanners"] == "vuln,secret"
+    assert required["exit-code"] == "1"
     ci_scanners = set(str(required["scanners"]).split(","))
     license_job = jobs["trivy-license-audit"]
     assert license_job["if"] == "github.event_name != 'pull_request'"
     assert license_job["name"] not in REQUIRED_CHECKS
-    assert len(trivy_inputs("trivy-license-audit")) == 2
-    for license_scan in trivy_inputs("trivy-license-audit"):
+    license_scans = trivy_inputs("trivy-license-audit")
+    assert [scan["trivy-config"] for scan in license_scans] == [
+        ".github/trivy-license-fs.yaml",
+        ".github/trivy-license-rootfs.yaml",
+    ]
+    for license_scan in license_scans:
         assert license_scan["scanners"] == "license"
+        assert license_scan["exit-code"] == "0"
+        config = (REPO_ROOT / license_scan["trivy-config"]).read_text(encoding="utf-8")
+        assert yaml.safe_load(config)["exit-code"] == 0
     justfile = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     match = re.search(
         r"(?m)^trivy:\n\s+trivy fs --scanners (\S+) --severity (\S+)"
@@ -2341,6 +2354,9 @@ def test_trivy_scanners_match_between_ci_and_just() -> None:
     assert set(match[1].split(",")) == ci_scanners | {"misconfig"}
     assert match[2] == required["severity"]
     assert match[3] == required["skip-dirs"]
+    for platform in ("unix", "windows"):
+        recipe = _extract_just_os_recipe(justfile, "license-audit", platform)
+        assert re.findall(r"--exit-code (\d+)", recipe) == ["0", "0"]
 
 
 def test_pyproject_caps_agree_with_dependabot_holds() -> None:

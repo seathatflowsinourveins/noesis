@@ -521,7 +521,7 @@
     ]
   },
   "researched_candidates_not_adopted": {
-    "governance_note": "Every item in primary_researched_candidates and additional_researched_candidates has the status researched_candidate_not_adopted. Items in excluded_or_banned_in_repo_policy have their own statuses. None overrides ADR-0058, ADR-0059, upstream-map.toml, pyproject.toml, or uv.lock. Adoption requires a dedicated future amending or Delete-to-Add PR satisfying >= 7-day cooldown, SPDX OSI firewall review, and the 5-question Zero-Self-Invention gate.",
+    "governance_note": "Every item in primary_researched_candidates and additional_researched_candidates has the status researched_candidate_not_adopted. Items in excluded_or_banned_in_repo_policy have their own statuses. None overrides ADR-0058, ADR-0059, upstream-map.toml, pyproject.toml, or uv.lock. Adoption requires a dedicated future amending or Delete-to-Add PR satisfying >= 7-day cooldown, quality and maintenance review with SPDX provenance, and the 5-question Zero-Self-Invention gate.",
     "primary_researched_candidates": [
       {
         "repo": "google/adk-python",
@@ -569,7 +569,7 @@
         "spdx": "MIT",
         "osi_approved": true,
         "source_topics": ["T02", "T08", "T10", "T12"],
-        "repo_alignment_note": "Researched OSI MIT durable-saga candidate preferred over non-OSI BUSL-1.1 restatedev/restate (excluded in upstream-map.toml spdx_license_firewall). In noesis today, dbos==3.7.0 remains the locked durable library and temporal-py was rejected in ADR-0058 §4; adopting Temporal requires an explicit amending PR."
+        "repo_alignment_note": "Compare this durable-saga candidate with L14 watch restatedev/restate (BUSL-1.1). In noesis today, dbos==3.7.0 remains the locked durable library and temporal-py was rejected in ADR-0058 §4; adopting Temporal requires an explicit amending PR."
       },
       {
         "repo": "maximhq/bifrost",
@@ -593,7 +593,7 @@
         "spdx": "Elastic-2.0 (ELv2 source-available; non-OSI)",
         "osi_approved": false,
         "source_topics": ["T04"],
-        "repo_alignment_note": "Researched subprocess output-virtualization MCP server. Non-OSI ELv2 license requires explicit SPDX firewall adjudication before any repo adoption."
+        "repo_alignment_note": "Researched subprocess output-virtualization MCP server. Record Elastic-2.0 for provenance only."
       },
       {
         "repo": "gastownhall/beads",
@@ -846,7 +846,7 @@
         "spdx": "BUSL-1.1 (non-OSI source-available)",
         "osi_approved": false,
         "source_topics": ["T08"],
-        "repo_alignment_note": "Non-OSI BUSL-1.1 requires SPDX firewall adjudication; DuckDB + Parquet/DuckLake remain active in noesis L1."
+        "repo_alignment_note": "BUSL-1.1 is recorded for provenance. DuckDB + Parquet/DuckLake remain active in noesis L1."
       },
       {
         "repo": "typesafe-ai (official GitHub org ID 171090879)",
@@ -929,10 +929,10 @@
       },
       {
         "target": "restatedev/restate",
-        "status": "excluded_spdx_firewall",
+        "status": "earned_trigger_watch",
         "observed_tag": "v1.8.2",
         "spdx": "BUSL-1.1",
-        "rationale": "Non-OSI Business Source License 1.1; excluded in upstream-map.toml [rules].spdx_license_firewall."
+        "rationale": "L14 watch pending a durable execution comparison with DBOS and Temporal. BUSL-1.1 is recorded for provenance."
       },
       {
         "target": "google/osv-scanner",
@@ -948,8 +948,8 @@
       },
       {
         "target": "PriorLabs/TabPFN",
-        "status": "excluded_spdx_firewall",
-        "rationale": "Non-commercial pretrained weights; excluded in upstream-map.toml [rules].spdx_license_firewall."
+        "status": "earned_trigger_watch",
+        "rationale": "L12 watch pending a tabular benchmark against TabICLv2. Apache-2.0 code and separate non-commercial weight terms are recorded for provenance."
       },
       {
         "target": "microsoft/autogen, microsoft/semantic-kernel, crewAIInc/crewAI, langchain-ai/langchain, langchain-ai/langgraph",

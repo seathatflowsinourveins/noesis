@@ -32,36 +32,7 @@
       "live_execution_enabled_false_until_stage5"
     ]
   },
-  "spdx_license_firewall": [
-    {
-      "repo": "treeverse/lakeFS",
-      "license": "BSL-1.1"
-    },
-    {
-      "repo": "restatedev/restate",
-      "license": "BSL-1.1"
-    },
-    {
-      "repo": "Arize-ai/phoenix",
-      "license": "ELv2"
-    },
-    {
-      "repo": "NX-AI/tirex",
-      "license": "custom"
-    },
-    {
-      "repo": "semgrep/semgrep",
-      "license": "Semgrep-Rules-v1.0-Non-OSI"
-    },
-    {
-      "repo": "peernagy/LOBS5",
-      "license": "NOASSERTION"
-    },
-    {
-      "repo": "PriorLabs/TabPFN",
-      "license": "Non-Commercial-Weights"
-    }
-  ],
+  "spdx_license_firewall": [],
   "safety_invariants": {
     "live_execution_enabled": false,
     "paper_only": true,
@@ -542,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "c636b84b76e2796476fe2d3c3969bca954be03a50da9c2afe8c3c29e98474c19"
+    "corpus_sha256": "118a28dfa5aa9ebb3bf98029b4e9c6cd1c2d3c737ba1da2132ed6444bc6401ed"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -551,7 +522,7 @@
     "intra_layer_duplicate_winners": [],
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
-    "spdx_firewall_count": 7,
+    "spdx_firewall_count": 0,
     "src_files_mapped_ratio": "63/63",
     "zero_paper_winners_audit": {
       "ok": true,

@@ -1,5 +1,5 @@
-# Declarative Trivy v0.76.2 config for repo/lockfile SPDX license audit (matches `just license-audit`).
-exit-code: 1
+# Trivy v0.77.0 advisory transparency report only (repository and lockfile).
+exit-code: 0
 format: table
 severity:
   - HIGH

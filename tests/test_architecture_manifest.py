@@ -21,15 +21,23 @@ LEGACY_PATTERN = re.compile(
     r"tier0-quant(?!-falsification)|CLEAN LIVE|sota-live-tv-harness|"
     r"sota_compounding_1000rpm_harness|RTX 4090"
 )
-# The exclusions include separate data, rule and model terms even when code is OSI.
-EXCLUDED_REPOS = {
-    "treeverse/lakeFS": "BUSL-1.1",
-    "restatedev/restate": "BUSL-1.1",
-    "Arize-ai/phoenix": "Elastic-2.0",
-    "NX-AI/tirex": "NOASSERTION",
-    "semgrep/semgrep": "NOASSERTION",
-    "peernagy/LOBS5": "MIT",
-    "PriorLabs/TabPFN": "Apache-2.0",
+QUALITY_EXCLUSIONS = {
+    "peernagy/lobs5",
+    "pineforge-4pass/pineforge-codegen-oss",
+    "minio/minio",
+    "tensorzero/tensorzero",
+    "microsoft/autogen",
+    "daytonaio/daytona",
+    "slsa-framework/slsa-github-generator",
+    "slsa-framework/slsa-verifier",
+    "analyzerrest/python-tradingview-ta",
+}
+STALE_PINS = {
+    "nkaz001/hftbacktest",
+    "mortada/fredapi",
+    "jerry-git/pytest-split",
+    "WecoAI/aideml",
+    "skillevaluator",
 }
 
 
@@ -118,15 +126,7 @@ def test_layers_l0_to_l10_and_spdx_firewall() -> None:
         )
         assert len(manifest_layers[key]["repo_artifacts"]) >= 1
 
-    up_fw_raw = upstream["rules"]["spdx_license_firewall"]
-    assert isinstance(up_fw_raw, list) and len(up_fw_raw) == 7
-    up_fw = {entry["repo"] for entry in up_fw_raw}
-    man_fw_raw = manifest["spdx_license_firewall"]
-    assert isinstance(man_fw_raw, list) and len(man_fw_raw) == 7
-    man_fw = {entry["repo"] for entry in man_fw_raw}
-    assert len(EXCLUDED_REPOS) == 7
-    assert up_fw == EXCLUDED_REPOS.keys()
-    assert man_fw == EXCLUDED_REPOS.keys()
+    assert upstream["rules"]["spdx_license_firewall"] == manifest["spdx_license_firewall"] == []
 
     for banned_loc_key in (
         "loc_enforcement",
@@ -354,8 +354,7 @@ def test_standalone_skills_zero_yfinance_and_zero_legacy_refs() -> None:
     assert starred["schema_version"] == "tier0.sota-starred-beyond-manifest.v1"
     assert starred["zero_self_invented_hooks"] is True
     assert list(starred["active_winners_by_layer"].keys()) == [f"L{idx}" for idx in range(11)]
-    assert len(starred["spdx_license_firewall"]) == 7
-    assert {e["repo"] for e in starred["spdx_license_firewall"]} == EXCLUDED_REPOS.keys()
+    assert starred["spdx_license_firewall"] == []
     assert list(starred["earned_trigger_frontier_l11_to_l15"].keys()) == [
         f"L{idx}" for idx in range(11, 16)
     ]
@@ -1122,7 +1121,7 @@ def test_clean_sota_harness_zero_overlap_and_spdx_firewall() -> None:
     assert rep["intra_layer_duplicate_winners"] == []
     assert rep["cross_layer_duplicate_winners"] == []
     assert rep["zero_pre_commit_overlap"] is True
-    assert rep["spdx_firewall_count"] == len(EXCLUDED_REPOS)
+    assert rep["spdx_firewall_count"] == 0
     mapped_num, mapped_den = (int(x) for x in str(rep["src_files_mapped_ratio"]).split("/"))
     assert mapped_den >= 13 and mapped_num == mapped_den
     pw_audit = rep["zero_paper_winners_audit"]
@@ -1228,41 +1227,40 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
 
-    permissive_osi_tokens = {
-        "MIT",
-        "Apache-2.0",
-        "BSD-2-Clause",
-        "BSD-3-Clause",
-        "ISC",
-        "MPL-2.0",
-        "NCSA",
-    }
-    weak_copyleft_tokens = {
-        "LGPL-2.1-only",
-        "LGPL-3.0-only",
-        "LGPL-3.0-or-later",
-    }
-    # Standalone loopback-only unmodified Docker observability services (ADR-0027)
-    loopback_docker_agpl_slugs = {"grafana/loki", "grafana/tempo", "grafana/pyroscope"}
-    # Reference-only GPL watch never admitted into pyproject.toml / uv.lock
-    reference_only_gpl_slugs = {"cvxgrp/cvxportfolio"}
+    upstream = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    rules = upstream["rules"]
+    assert rules["stale_pin_retirement_watch"] == sota["stale_pin_retirement_watch"]
+    for source, provenance in ((rules, "license"), (sota, "spdx")):
+        exclusions = source["quality_maintenance_firewall"]
+        assert len(exclusions) == 9
+        assert {entry["repo"] for entry in exclusions} == QUALITY_EXCLUSIONS
+        for entry in exclusions:
+            assert entry["decision"] == "excluded"
+            assert entry["category"] in {"archived", "stale", "low_adoption"}
+            assert entry["reason"].strip() and entry[provenance].strip()
+        pins = source["stale_pin_retirement_watch"]
+        assert len(pins) == 5 and {pin["repo"] for pin in pins} == STALE_PINS
+        assert all(pin["admission_basis"] == "grandfathered_pre_directive_pin" for pin in pins)
+        assert QUALITY_EXCLUSIONS.isdisjoint(pin["repo"].lower() for pin in pins)
+    for layers in (upstream["layers"], sota["active_winners_by_layer"]):
+        assert QUALITY_EXCLUSIONS.isdisjoint(
+            winner.split()[0].lower() for layer in layers.values() for winner in layer["winners"]
+        )
 
     frontier_cands = [
         cand
         for layer_doc in sota["earned_trigger_frontier_l11_to_l15"].values()
         for cand in layer_doc.get("candidates", [])
     ]
-    exclusions = sota["spdx_license_firewall"]
-    assert len(exclusions) == 7
-    assert {e["repo"]: e["spdx"] for e in exclusions} == EXCLUDED_REPOS
-    assert all(e["decision"] == "excluded" for e in exclusions)
-    assert (
-        sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
-            "spdx_license_firewall_preserved_exact_7"
-        ]
-        is True
-    )
-    assert len(frontier_cands) == len({cand["slug"] for cand in frontier_cands}) == 84
+    metrics = sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"]
+    assert metrics["spdx_license_firewall_retired_empty"] is True
+    assert metrics["quality_maintenance_firewall_exact_9"] is True
+    assert len(frontier_cands) == len({cand["slug"] for cand in frontier_cands}) == 90
+    assert QUALITY_EXCLUSIONS.isdisjoint(cand["slug"].lower() for cand in frontier_cands)
+    for layer in sota["earned_trigger_frontier_l11_to_l15"].values():
+        assert QUALITY_EXCLUSIONS.isdisjoint(
+            slug.lower() for slug in layer["graduated_or_admitted_entries"]
+        )
     endpoint = "https://mcp.tradingview.com/mcp"
     [hosted] = [c for c in frontier_cands if c["status"] == "admitted_user_oauth_connector"]
     assert hosted["slug"] == hosted["endpoint"] == endpoint
@@ -1295,8 +1293,7 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert catalog["status"] == "reference_only_watch" and catalog["spdx"] == "MIT"
     assert "pypi" not in catalog and "pinned" not in catalog
     assert all(cand.get("slug") != "stablyai/orca-workflow-skills" for cand in frontier_cands), (
-        "stablyai/orca-workflow-skills lacks a first-party OSI license and must not be counted "
-        "in OSI-verified frontier candidates"
+        "stablyai/orca-workflow-skills is pending quality review"
     )
     rejected_by_slug = {
         str(entry["slug"]): entry for entry in sota.get("rejected_frontier_candidates", [])
@@ -1304,42 +1301,13 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     assert "stablyai/orca-workflow-skills" in rejected_by_slug
     orca_skills_entry = rejected_by_slug["stablyai/orca-workflow-skills"]
     assert orca_skills_entry["spdx"] == "NOASSERTION"
-    assert orca_skills_entry["decision"] == "deferred_missing_first_party_license"
+    assert orca_skills_entry["decision"] == "deferred_pending_quality_review"
     assert "change-handoff" in str(orca_skills_entry["reason"])
     assert "repository-review" in str(orca_skills_entry["reason"])
-    assert "83 SPDX" in str(
-        sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
-            "frontier_candidates_spdx_backfilled"
-        ]
-    )
-    policy_violations: list[tuple[str, str, str]] = []
+    assert "89 SPDX" in metrics["frontier_candidates_spdx_backfilled"]
     for cand in frontier_cands:
-        if cand is hosted:
-            continue
-        slug = str(cand.get("slug", ""))
-        status = str(cand.get("status", ""))
-        spdx = str(cand.get("spdx", "")).strip()
-        tokens = [t.strip() for t in re.split(r"\s+(?:OR|AND)\s+", spdx)] if spdx else []
-        if not tokens:
-            policy_violations.append((slug, status, spdx))
-            continue
-        if status == "admitted_loopback_docker_carveout" and slug in loopback_docker_agpl_slugs:
-            allowed = permissive_osi_tokens | {"AGPL-3.0-only"}
-        elif status.startswith(("admitted", "graduated")):
-            allowed = permissive_osi_tokens
-        elif status == "earned_trigger_watch":
-            allowed = permissive_osi_tokens | weak_copyleft_tokens
-            if slug in loopback_docker_agpl_slugs:
-                allowed = allowed | {"AGPL-3.0-only"}
-        elif status.startswith("reference_only"):
-            allowed = permissive_osi_tokens | weak_copyleft_tokens
-            if slug in reference_only_gpl_slugs:
-                allowed = allowed | {"GPL-3.0-or-later"}
-        else:
-            allowed = permissive_osi_tokens
-        if any(tok not in allowed for tok in tokens):
-            policy_violations.append((slug, status, spdx))
-    assert policy_violations == [], f"Frontier SPDX/copyleft policy violations: {policy_violations}"
+        if cand is not hosted:
+            assert isinstance(cand["spdx"], str) and cand["spdx"].strip(), cand["slug"]
 
     excluded_wrappers = sota["backtest_platform_and_dashboard_form_audit"][
         "excluded_backtest_dashboard_wrappers"
@@ -1395,9 +1363,7 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         "ORATS belongs in paid_additive_stratum1_data_rails (L4 Phase-1 data rail), not Stratum 2"
     )
     for entry in (*complements, db_rail, *stratum2_sidecars):
-        assert str(entry.get("spdx", "")).strip() in permissive_osi_tokens, (
-            f"Unexpected sidecar SPDX token: {entry}"
-        )
+        assert isinstance(entry["spdx"], str) and entry["spdx"].strip(), entry
 
     pyproject_lower = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8").lower()
     for unadmitted_pkg in ("quantlib", "databento", "cvxportfolio"):

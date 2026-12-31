@@ -137,7 +137,7 @@ def test_h123_parity_script_and_manifest_lessons_compliant() -> None:
 
 
 def test_spdx_license_firewall_excludes_pineforge_codegen() -> None:
-    """pineforge-codegen (PineForge Source License 1.2) stays firewalled & uninstalled."""
+    """Low adoption keeps pineforge-codegen outside the toolchain."""
     upstream = _load_upstream_map()
     rules = upstream["rules"]
     assert isinstance(rules, dict)
@@ -175,11 +175,14 @@ def test_spdx_license_firewall_excludes_pineforge_codegen() -> None:
         for e in sota_manifest.get("rejected_frontier_candidates", [])
         if isinstance(e, dict) and "slug" in e
     }
-    assert mf_rej.get("pineforge-4pass/pineforge-codegen-oss") == "excluded_spdx_firewall"
+    pineforge = "pineforge-4pass/pineforge-codegen-oss"
+    assert mf_rej.get(pineforge) == "excluded_quality_firewall"
+    for source in (rules, sota_manifest):
+        assert pineforge in {entry["repo"] for entry in source["quality_maintenance_firewall"]}
 
     for dep_file in ("pyproject.toml", "uv.lock"):
         text = (REPO_ROOT / dep_file).read_text(encoding="utf-8").lower()
-        assert "pineforge-codegen" not in text, f"Non-OSI pineforge-codegen leaked into {dep_file}"
+        assert "pineforge-codegen" not in text, f"Excluded pineforge-codegen leaked into {dep_file}"
         assert "pinescript-mcp" not in text, f"Retired Pine runtime leaked into {dep_file}"
 
 
