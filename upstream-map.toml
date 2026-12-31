@@ -844,15 +844,15 @@ why = "Uses native OS systemd timers instead of custom background polling script
 how = "integrate"
 upstream = "orca"
 adr = "ADR-0012"
-secondary_upstreams = ["omniroute", "systemd", "mcp", "pi", "oh-my-pi"]
-feature = "Tracked multi-runtime parity, egress, generated-agent drift and loopback OmniRoute liveness audit CLI"
-why = "Uses official CLIs and sync_manifest for runtime checks and the OmniRoute v3.8.55 liveness contract (https://github.com/cheaper-inference/OmniRoute/blob/07315b10ac3293c54187b125a8041b097937bd19/src/app/api/health/route.ts) for informational router status"
+secondary_upstreams = ["systemd", "mcp", "pi", "oh-my-pi"]
+feature = "Tracked multi-runtime parity, egress and generated-agent drift audit CLI"
+why = "Uses official CLIs and sync_manifest for runtime checks"
 
 [files."docker/systemd/tier0-multi-runtime-convergence.service"]
 how = "integrate"
 upstream = "systemd"
 adr = "ADR-0012"
-secondary_upstreams = ["orca", "omniroute", "uv"]
+secondary_upstreams = ["orca", "uv"]
 feature = "WSL2 native oneshot systemd unit executing tracked scripts/run_multi_runtime_convergence.py under CPU/Memory bounds with passive live-port and immutable risk.py SHA-256 pre-checks"
 why = "Replaces off-repo ad-hoc convergence loops with tracked native OS systemd supervision"
 
