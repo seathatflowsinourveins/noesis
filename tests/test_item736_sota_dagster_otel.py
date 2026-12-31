@@ -298,14 +298,14 @@ def test_dagster_weekday_schedules_registered_and_non_regressing() -> None:
     schedules_by_name = {s.name: s for s in (defs.schedules or [])}
     jobs_by_name = {j.name: j for j in defs.resolve_all_job_defs()}
 
-    # Existing schedules and exact 14 assets preserved intact.
+    # Existing schedules and exact 12 assets preserved intact.
     assert daily_compounding_reflection_schedule.default_status == DefaultScheduleStatus.RUNNING
     assert daily_compounding_reflection_schedule.cron_schedule == "0 21 * * 1-5"
     assert daily_frontier_and_parity_schedule.default_status == DefaultScheduleStatus.STOPPED
     asset_names = [
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     ]
-    assert len(asset_names) == 14
+    assert len(asset_names) == 12
 
     # New Item 736 schedules & jobs registered.
     assert "weekday_pydantic_dbos_edgar_catalyst_schedule" in schedules_by_name

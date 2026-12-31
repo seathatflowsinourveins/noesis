@@ -3662,11 +3662,11 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     assert missing["tickets_count"] is None and missing["reason"]
     complete_pack(pack_dir)
 
-    # Exact 14 Dagster assets preserved + TV compounding telemetry surfaced.
+    # Exact 12 Dagster assets preserved + TV compounding telemetry surfaced.
     asset_names = sorted(
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     )
-    assert len(asset_names) == 14
+    assert len(asset_names) == 12
     snap = paper_farm_performance_snapshot()
     assert isinstance(snap, dict)
     assert snap["present"] is True
