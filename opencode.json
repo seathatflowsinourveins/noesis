@@ -600,13 +600,6 @@
             "output": 64000
           }
         },
-        "anthropic/claude-opus-5-5": {
-          "name": "OmniRoute Direct Claude Opus 5.5 (API Key)",
-          "limit": {
-            "context": 200000,
-            "output": 64000
-          }
-        },
         "gemini/gemini-4-neon": {
           "name": "OmniRoute Direct Gemini 4 Neon (API Key)",
           "limit": {

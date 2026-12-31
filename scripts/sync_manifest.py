@@ -1885,10 +1885,6 @@ _OPENCODE_DEFAULT_PROVIDERS: dict[str, Any] = {
                 "name": "OmniRoute Direct Claude Sonnet 5.6 (API Key)",
                 "limit": {"context": 200000, "output": 64000},
             },
-            "anthropic/claude-opus-5-5": {
-                "name": "OmniRoute Direct Claude Opus 5.5 (API Key)",
-                "limit": {"context": 200000, "output": 64000},
-            },
             "gemini/gemini-4-neon": {
                 "name": "OmniRoute Direct Gemini 4 Neon (API Key)",
                 "limit": {"context": 200000, "output": 64000},
@@ -3396,7 +3392,6 @@ def build_llm_harness_manifest(
                 "supported_models": [
                     "claude-opus-5-6",
                     "claude-sonnet-5-6",
-                    "claude-opus-5-5",
                     "opus",
                     "sonnet",
                     "haiku",
@@ -3571,6 +3566,7 @@ def build_llm_harness_manifest(
                     "family": "anthropic",
                     "model": "claude-opus-5-6",
                     "fallback_model": "claude-sonnet-5-6",
+                    # AGY 1.6.1 hosts Claude 5.5 only (`agy models`, 2026-12-31).
                     "agy_hosted_compat_model": "claude-opus-5-5",
                     "auth_mode": "native-oauth-only",
                     "native_plugins": ["code-review", "pr-review-toolkit"],
