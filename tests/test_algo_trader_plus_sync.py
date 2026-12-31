@@ -16,6 +16,7 @@ from alpaca.data.enums import CorporateActionsType, DataFeed
 from alpaca.data.requests import CorporateActionsRequest, StockBarsRequest, StockTradesRequest
 from alpaca.data.timeframe import TimeFrame
 from nautilus_trader.persistence import ParquetDataCatalog
+from pydantic import ValidationError
 from scripts.backfill_extreme_mover_lake import (
     apply_pit_corporate_action_adjustments,
     run_backfill,
@@ -324,6 +325,56 @@ def test_paginated_bars_trades_and_corp_actions_never_truncate_trailing_symbols(
     assert prep.url is not None
     assert "symbols=SLGL%2CNVDA" in prep.url
     assert "types=reverse_split%2Cforward_split" in prep.url
+
+
+_SPLIT: dict[str, Any] = {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "symbol": "MULN",
+    "old_cusip": "000000001",
+    "new_cusip": "000000002",
+    "old_rate": 10,
+    "new_rate": 1,
+    "process_date": "2026-12-07",
+    "ex_date": "2026-12-07",
+}
+
+
+def _scanner_that_gets(tmp_path: Path, split: dict[str, Any]) -> scanner.ExtremeMoverScanner:
+    whole = _SPLIT | {"id": "00000000-0000-4000-8000-000000000002", "symbol": "SLGL"}
+    answer = {"corporate_actions": {"reverse_splits": [split, whole]}, "next_page_token": None}
+    observer: Any = object()  # with an observer, as in production, an error ends the scan
+    return scanner.ExtremeMoverScanner(
+        corp_actions_client=SimpleNamespace(
+            get=lambda path, data: answer, get_corporate_actions=None
+        ),
+        universe_cache_path=tmp_path / "universe.json",
+        observer=observer,
+    )
+
+
+@pytest.mark.parametrize("sent", ["left out", "null", "empty"])
+def test_a_split_without_its_cusip_does_not_stop_the_scan(tmp_path: Path, sent: str) -> None:
+    """Alpaca always sends processed events, even without required fields such as the CUSIP."""
+    split = {k: v for k, v in _SPLIT.items() if k != "new_cusip"}
+    split |= {"left out": {}, "null": {"new_cusip": None}, "empty": {"new_cusip": ""}}[sent]
+    scan = _scanner_that_gets(tmp_path, split)
+    known = scan._load_recent_split_factors(datetime(2026, 12, 7, 15, 0, tzinfo=UTC))
+    assert {symbol: record["factor"] for symbol, record in known.items()} == {
+        "MULN": 10.0,
+        "SLGL": 10.0,
+    }
+
+
+@pytest.mark.parametrize("missing", ["symbol", "old_rate", "new_rate", "ex_date"])
+@pytest.mark.parametrize("sent", ["left out", None, "", 0, True])
+def test_a_split_without_what_a_price_needs_still_stops_the_scan(
+    tmp_path: Path, missing: str, sent: Any
+) -> None:
+    """The CUSIP is missing too: it is not filled in, and alpaca-py refuses the answer."""
+    split = {k: v for k, v in _SPLIT.items() if k not in {missing, "new_cusip"}}
+    scan = _scanner_that_gets(tmp_path, split if sent == "left out" else split | {missing: sent})
+    with pytest.raises(ValidationError):
+        scan._load_recent_split_factors(datetime(2026, 12, 7, 15, 0, tzinfo=UTC))
 
 
 def test_pit_reverse_split_and_rule612_continuity_across_mtf_intervals() -> None:

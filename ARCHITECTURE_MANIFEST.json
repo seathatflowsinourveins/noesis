@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "12c09371a22ddb6e8c54259211377ebd3251f590ff2526d3603795cd6213dd9b"
+    "corpus_sha256": "ac2d32f3ff5a677fb519ac1e7f336c3ae5710165c82dba8346e1538f6dc85d93"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -526,8 +526,8 @@
     "src_files_mapped_ratio": "63/63",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 58,
-      "imported_packages_count": 46,
+      "checked_default_packages": 59,
+      "imported_packages_count": 47,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
         "dagster-webserver",
@@ -844,6 +844,7 @@
         "pytest",
         "pytest-xdist",
         "pytest-split",
+        "time-machine",
         "reviewdog",
         "prek",
         "z3-solver",
@@ -1863,6 +1864,7 @@
     "tests/test_w13b_live_confirm_preset_sha256.py",
     "tests/test_w14a_runner_expected_preset_sha256.py",
     "tests/test_w14b_mise_provenance_lock.py",
+    "tests/test_w15_live_reentry_wait.py",
     "tests/test_w38_omniroute_13key_framework_wiring.py",
     "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py",
     "tests/test_w42_tiers_review_policy.py",
