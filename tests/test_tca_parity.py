@@ -1,8 +1,9 @@
-"""Tests for Shadow-Replay Live/Paper-vs-Backtest TCA Parity reconciliation & Dagster asset."""
+"""Tests for the TCA parity report (measured paper cost vs assumed cost) & its Dagster asset."""
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -29,6 +30,7 @@ from tier0_sota.live.tca_parity import (
     normalize_session_bucket,
     run_tca_parity_reconciliation,
 )
+from tier0_sota.openbb_backend import main as openbb_main
 
 
 def _seed_lane_duckdb(db_path: Path, rows: Sequence[tuple[object, ...]]) -> None:
@@ -66,7 +68,65 @@ def test_tca_parity_normalizers() -> None:
     assert normalize_leg_side("SELL_SHORT") == "SHORT"
 
 
-def test_tca_parity_stratified_reconciliation_and_nautilus_replay(tmp_path: Path) -> None:
+def test_tca_parity_holds_measured_cost_and_no_simulated_fills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ten complete buys at 5 bps. A replay of them filled one and reported a drift of 0.9."""
+    rows = [
+        (
+            f"2026-10-14T14:{i:02d}:00+00:00",
+            "ALPACA_PA1",
+            f"ord-{i}",
+            "NVDA",
+            "BUY",
+            "RTH",
+            "ALPACA_SIP",
+            "NATIVE_OTO_STOP",
+            10.0,
+            10.0,
+            120.00,
+            120.06,
+            120.18,
+            5.0,
+            10.0,
+        )
+        for i in range(10)
+    ]
+    _seed_lane_duckdb(tmp_path / "paper_lane_pa1.duckdb", rows)
+
+    rep = run_tca_parity_reconciliation(manifests_dir=tmp_path)
+
+    measured = {
+        "paper_fills_count": 10,
+        "paper_mean_slippage_bps": 5.0,
+        "parity_within_2x_envelope": True,
+    }
+    assert rep["strata"] == [
+        measured
+        | {
+            "symbol": "NVDA",
+            "session_bucket": "RTH",
+            "order_type": "COLLARED_LIMIT",
+            "leg": "LONG",
+            "paper_orders_count": 10,
+            "paper_fill_rate": 1.0,
+            "notional_usd": 12006.0,
+        }
+    ]
+    assert rep["by_leg"] == {"LONG": measured | {"strata_count": 1}}
+    assert not re.search(r"drift|replay|sim_fill|_prob_", json.dumps(rep | {"manifest_path": None}))
+    assert rep["realized_notional_weighted_is_bps"] == 5.0
+    assert rep["realized_mean_markout_60s_bps"] == 10.0
+
+    # The widget shows the 60-second move of the ledger under its own name.
+    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", tmp_path)
+    report, ledger = openbb_main.persymbol_tca_parity_strata("NVDA")
+    assert report.keys() == ledger.keys()
+    assert (report["source"], report["paper_markout_60s_bps"]) == ("TCA_PARITY", None)
+    assert (ledger["source"], ledger["paper_markout_60s_bps"]) == ("DUCKDB_PA1", 10.0)
+
+
+def test_tca_parity_stratified_reconciliation(tmp_path: Path) -> None:
     manifests_dir = tmp_path / "manifests"
     manifests_dir.mkdir(parents=True)
 
@@ -177,10 +237,8 @@ def test_tca_parity_stratified_reconciliation_and_nautilus_replay(tmp_path: Path
     assert validated.schema_version == TCA_PARITY_MANIFEST_SCHEMA
     assert validated.paper_only is True and validated.live_execution_enabled is False
     assert validated.observational_postwall_only is True
-    assert validated.replay_engine in {"nautilus_backtest_engine", "nautilus_backtest_node"}
     assert validated.lanes_queried == ["paper_lane_pa1", "paper_lane_pa2"]
     assert validated.total_paper_fills == 5
-    assert validated.symbols_replayed == ["NVDA", "SMCI"]
     assert validated.parity_within_2x_envelope is True
 
     # Stratified across all 4 session buckets and both legs.
@@ -190,10 +248,6 @@ def test_tca_parity_stratified_reconciliation_and_nautilus_replay(tmp_path: Path
     for s in validated.strata:
         assert s.session_bucket in {"PRE", "RTH", "AFTER", "OVN"}
         assert s.leg in {"LONG", "SHORT"}
-        assert abs(s.fill_rate_drift - (s.paper_fill_rate - s.sim_fill_rate)) < 1e-5
-        assert (
-            abs(s.slippage_bps_drift - (s.paper_mean_slippage_bps - s.sim_mean_slippage_bps)) < 1e-3
-        )
 
     rec = validated.recommendations
     assert rec.recommended_cost_bps_1x >= 6.87
@@ -259,7 +313,6 @@ def test_tca_parity_empty_manifests_graceful(tmp_path: Path) -> None:
     manifests_dir = tmp_path / "manifests"
     manifests_dir.mkdir(parents=True)
     rep = run_tca_parity_reconciliation(manifests_dir=manifests_dir, write_manifest=True)
-    assert rep["replay_engine"] == "no_fills_observed"
     assert rep["observational_postwall_only"] is True
     assert rep["total_paper_fills"] == 0
     assert rep["parity_within_2x_envelope"] is True
@@ -436,10 +489,7 @@ def test_tca_parity_reconciliation_postwall_nov_2026_fills(tmp_path: Path) -> No
     assert validated.observational_postwall_only is True
     assert validated.paper_only is True
     assert validated.live_execution_enabled is False
-    assert validated.replay_engine == "nautilus_backtest_engine"
     assert validated.total_paper_fills == 4
-    assert validated.total_sim_fills >= 1
-    assert validated.symbols_replayed == ["NVDA", "SMCI"]
     assert set(validated.by_session_bucket.keys()) == {"PRE", "RTH", "AFTER", "OVN"}
     assert set(validated.by_leg.keys()) == {"LONG", "SHORT"}
     assert validated.parity_within_2x_envelope is True

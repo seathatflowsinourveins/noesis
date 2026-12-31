@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 import time
 from datetime import UTC, date, datetime
@@ -9200,8 +9201,6 @@ def test_persymbol_bounded_prometheus_and_otel_cardinality_cap(tmp_path: Path) -
                         "leg": "LONG",
                         "session_bucket": "RTH",
                         "notional_usd": 10000.0,
-                        "slippage_bps_drift": -1.2,
-                        "fill_rate_drift": 0.02,
                         "parity_within_2x_envelope": True,
                     }
                 ]
@@ -9224,10 +9223,17 @@ def test_persymbol_bounded_prometheus_and_otel_cardinality_cap(tmp_path: Path) -
     assert 'symbol="SYM100"' not in prom
     assert {
         "tier0.persymbol.paper.fills_count",
-        "tier0.persymbol.tca.slippage_drift_bps",
+        "tier0.persymbol.tca.within_2x_envelope",
         "tier0.persymbol.sim.net_pnl_usd",
         "tier0.persymbol.calibrated_min_trailing_pct",
     }.issubset(set(tel["otel_metric_names"]))
+
+    # The per-symbol dashboard asks only for metrics that this export holds.
+    dashboards = Path(__file__).resolve().parents[1] / "docker" / "grafana" / "dashboards"
+    dash_path = dashboards / "tier0-persymbol-performance-manifest.json"
+    dash = json.loads(dash_path.read_text(encoding="utf-8"))
+    exprs = " ".join(t["expr"] for p in dash["panels"] for t in p["targets"])
+    assert set(re.findall(r"\btier0_\w+", exprs)) <= set(re.findall(r"# HELP (\S+)", prom))
 
 
 def test_paper_farm_active_ready_rpm_excludes_unready_ibkr(tmp_path: Path) -> None:

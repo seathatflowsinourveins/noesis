@@ -239,8 +239,6 @@ UNIFIED_SUMMARY_SCHEMA: dict[str, pl.DataType] = {
     "paper_active_max_lock_tier": pl.Int32(),
     "paper_fast_sell_armed": pl.Boolean(),
     "tca_parity_strata_count": pl.Int32(),
-    "tca_parity_slippage_drift_bps": pl.Float64(),
-    "tca_parity_fill_rate_drift": pl.Float64(),
     "tca_parity_within_2x_envelope": pl.Boolean(),
     "tv_staged_tickets_count": pl.Int32(),
     "tv_staged_presets_count": pl.Int32(),
@@ -1501,48 +1499,6 @@ def load_per_symbol_tca_parity(
     for sym in sorted(set(postwall_tca) | set(strata_by_sym)):
         tca = dict(postwall_tca.get(sym) or {})
         strata = strata_by_sym.get(sym, [])
-        notional_sum = sum(
-            max(0.0, float(s.get("notional_usd") or 0.0))
-            for s in strata
-            if isinstance(s.get("notional_usd"), (int, float))
-        )
-        drift_vals = [
-            float(s["slippage_bps_drift"])
-            for s in strata
-            if isinstance(s.get("slippage_bps_drift"), (int, float))
-            and math.isfinite(float(s["slippage_bps_drift"]))
-        ]
-        if strata and notional_sum > 0.0:
-            weighted_drift = sum(
-                float(s["slippage_bps_drift"]) * max(0.0, float(s.get("notional_usd") or 0.0))
-                for s in strata
-                if isinstance(s.get("slippage_bps_drift"), (int, float))
-                and math.isfinite(float(s["slippage_bps_drift"]))
-            )
-            slippage_drift = round(weighted_drift / notional_sum, 4)
-        elif drift_vals:
-            slippage_drift = round(sum(drift_vals) / len(drift_vals), 4)
-        else:
-            slippage_drift = None
-
-        fill_drifts = [
-            float(s["fill_rate_drift"])
-            for s in strata
-            if isinstance(s.get("fill_rate_drift"), (int, float))
-            and math.isfinite(float(s["fill_rate_drift"]))
-        ]
-        stop_drifts = [
-            float(s["stop_trigger_drift"])
-            for s in strata
-            if isinstance(s.get("stop_trigger_drift"), (int, float))
-            and math.isfinite(float(s["stop_trigger_drift"]))
-        ]
-        pnl_drifts = [
-            float(s["pnl_attribution_drift"])
-            for s in strata
-            if isinstance(s.get("pnl_attribution_drift"), (int, float))
-            and math.isfinite(float(s["pnl_attribution_drift"]))
-        ]
         env_flags = [
             bool(s["parity_within_2x_envelope"])
             for s in strata
@@ -1565,16 +1521,6 @@ def load_per_symbol_tca_parity(
             "mean_markout_60s_bps": tca.get("mean_markout_60s_bps"),
             "supervised_stops": tca.get("supervised_stops") or {},
             "strata_count": len(strata),
-            "slippage_bps_drift": slippage_drift,
-            "fill_rate_drift": round(sum(fill_drifts) / len(fill_drifts), 4)
-            if fill_drifts
-            else None,
-            "stop_trigger_drift": round(sum(stop_drifts) / len(stop_drifts), 4)
-            if stop_drifts
-            else None,
-            "pnl_attribution_drift": round(sum(pnl_drifts) / len(pnl_drifts), 4)
-            if pnl_drifts
-            else None,
             "parity_within_2x_envelope": all(env_flags) if env_flags else None,
             "strata": strata,
         }
@@ -2714,8 +2660,6 @@ def _build_unified_summary_rows(
                     bool(act_p["fast_sell_armed"]) if "fast_sell_armed" in act_p else None
                 ),
                 "tca_parity_strata_count": _clean_int(tca_p.get("strata_count")),
-                "tca_parity_slippage_drift_bps": _clean_float(tca_p.get("slippage_bps_drift"), 4),
-                "tca_parity_fill_rate_drift": _clean_float(tca_p.get("fill_rate_drift"), 4),
                 "tca_parity_within_2x_envelope": (
                     bool(tca_p["parity_within_2x_envelope"])
                     if isinstance(tca_p.get("parity_within_2x_envelope"), bool)

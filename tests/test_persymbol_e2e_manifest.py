@@ -1232,7 +1232,7 @@ def test_persymbol_4lane_unified_summary_provenance_and_tca_parity(
         encoding="utf-8",
     )
 
-    # 2. Post-wall Paper TCA fills + supervised stops + shadow-replay parity strata.
+    # 2. Post-wall Paper TCA fills + supervised stops + TCA parity strata.
     with duckdb.connect(str(manifests / "paper_lane_pa1.duckdb")) as con:
         con.execute(
             """
@@ -1280,10 +1280,6 @@ def test_persymbol_4lane_unified_summary_provenance_and_tca_parity(
                         "leg": "LONG",
                         "session_bucket": "RTH",
                         "notional_usd": 13000.0,
-                        "slippage_bps_drift": -1.5,
-                        "fill_rate_drift": 0.05,
-                        "stop_trigger_drift": 0.0,
-                        "pnl_attribution_drift": 2.0,
                         "parity_within_2x_envelope": True,
                     }
                 ]
@@ -1386,6 +1382,7 @@ def test_persymbol_4lane_unified_summary_provenance_and_tca_parity(
     assert summary_path.is_file()
     sdf = pl.read_parquet(summary_path)
     assert dict(sdf.schema) == mod.UNIFIED_SUMMARY_SCHEMA
+    assert "drift" not in json.dumps([nvda_tca, sdf.columns])
     assert sdf.height == 3  # ANT, NVDA, SNDK (1 row per symbol across all 4 lanes)
     assert sdf.filter(~pl.col("sim_prewall_only")).height == 0
     assert sdf.filter(~pl.col("paper_postwall_observational")).height == 0
@@ -1666,8 +1663,8 @@ def test_persymbol_e2e_manifest_top_level_integer_counts(tmp_path: Path, capsys)
         json.dumps(
             {
                 "strata": [
-                    {"symbol": "SOXL", "slippage_bps_drift": 1.2, "notional_usd": 1000.0},
-                    {"symbol": "TQQQ", "slippage_bps_drift": -0.5, "notional_usd": 500.0},
+                    {"symbol": "SOXL", "notional_usd": 1000.0},
+                    {"symbol": "TQQQ", "notional_usd": 500.0},
                 ]
             }
         ),
@@ -1796,8 +1793,8 @@ def test_persymbol_e2e_manifest_nonzero_distinct_counts_with_s5_and_duckdb_repla
         json.dumps(
             {
                 "strata": [
-                    {"symbol": "SOXL", "slippage_bps_drift": 1.1, "notional_usd": 1000.0},
-                    {"symbol": "TQQQ", "slippage_bps_drift": -0.4, "notional_usd": 500.0},
+                    {"symbol": "SOXL", "notional_usd": 1000.0},
+                    {"symbol": "TQQQ", "notional_usd": 500.0},
                 ]
             }
         ),

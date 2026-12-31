@@ -407,7 +407,7 @@ how = "integrate"
 upstream = "dagster"
 adr = "ADR-0017"
 secondary_upstreams = ["systemd", "mlflow", "duckdb"]
-feature = "Upstream-native Dagster Definitions, 9-asset compounding graph (pre-wall PIT, risk SHA-256, Paper Farm snapshot, TV cockpit, shadow-replay TCA parity, frontier triggers incl. full prewall-lake subtree measurement, DuckLake 1.1 L1 ledger, starred landscape, L15 audit & Alertmanager :9093) & nonstop_compounding_loop_job timer contract"
+feature = "Upstream-native Dagster Definitions, 9-asset compounding graph (pre-wall PIT, risk SHA-256, Paper Farm snapshot, TV cockpit, TCA parity, frontier triggers incl. full prewall-lake subtree measurement, DuckLake 1.1 L1 ledger, starred landscape, L15 audit & Alertmanager :9093) & nonstop_compounding_loop_job timer contract"
 why = "Exposes a clean Dagster Definitions entrypoint and native schedule/job without duplicating scheduler/UI scaffolding"
 
 [files."src/tier0_sota/live/__init__.py"]
@@ -499,11 +499,11 @@ why = "Enforces bounded low-cardinality OTel/Prometheus GenAI model attributes u
 
 [files."src/tier0_sota/live/tca_parity.py"]
 how = "integrate"
-upstream = "nautilus_trader"
+upstream = "duckdb"
 adr = "ADR-0045"
-secondary_upstreams = ["duckdb", "polars", "pydantic", "alpaca-py", "mlflow"]
-feature = "NautilusTrader v2 shadow replay and stratified TCA calibration, signed Alpaca activity reconciliation by origin, and advisory ADR-0045 evidence via MlflowClient"
-why = "Compare fills with simulation, distinguish short borrow from account costs, and verify scoped ledger receipts and native artifact readback without publishing raw activities or changing order eligibility"
+secondary_upstreams = ["pydantic", "alpaca-py", "mlflow"]
+feature = "Stratified TCA calibration from measured paper fills, signed Alpaca activity reconciliation by origin, and advisory ADR-0045 evidence via MlflowClient"
+why = "Compare measured fill cost with the assumed cost, distinguish short borrow from account costs, and verify scoped ledger receipts and native artifact readback without publishing raw activities or changing order eligibility"
 
 [files."src/tier0_sota/live/compounding_feedback.py"]
 how = "integrate"

@@ -1,17 +1,14 @@
-"""Shadow-replay live/paper-vs-backtest TCA parity reconciliation loop.
+"""Measured cost of the recorded paper fills against the cost that the backtests assume.
 
-Replays observed Paper Farm fills and causal market tape through real `NautilusTrader v2`
-(`BacktestNode` / `BacktestEngine` with `build_sota_fill_and_latency_models`), stratifies
-execution drift by `(symbol, session_bucket[PRE/RTH/AFTER/OVN], order_type, leg[LONG/SHORT])`,
-emits `tca_parity_reconciliation_manifest.json`, and computes closed-loop calibrated `FillModel`
-and `BE+fee` recommendations.
+Stratifies the fills by `(symbol, session_bucket[PRE/RTH/AFTER/OVN], order_type, leg[LONG/SHORT])`,
+emits `tca_parity_reconciliation_manifest.json` and computes the calibrated cost and `BE+fee`
+recommendations. It does not replay the fills: their ledger holds no market data to replay.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import math
 import re
 import sys
@@ -26,17 +23,9 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import unquote, urlsplit
 
-import polars as pl
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from tier0_sota.discovery import BAR_DURATION_NS
-from tier0_sota.engine import (
-    TCA_CALIBRATED_COST_BPS_1X,
-    TCA_CALIBRATED_COST_BPS_2X,
-    build_sota_fill_and_latency_models,
-    run_nautilus_catalog_backtest_node,
-    run_nautilus_signal_backtest,
-)
+from tier0_sota.engine import TCA_CALIBRATED_COST_BPS_1X, TCA_CALIBRATED_COST_BPS_2X
 from tier0_sota.live.compounding_feedback import atomic_write_json
 from tier0_sota.live.paper_farm import open_bounded_duckdb
 
@@ -68,7 +57,7 @@ _SESSION_SLIPPAGE_MULT: Final[dict[SessionBucket, float]] = {
 
 
 class TcaParityStratumV1(BaseModel):
-    """Stratified live/paper-vs-Nautilus shadow-replay execution drift record."""
+    """Measured cost of the paper fills of one symbol, session, order type and leg."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -78,39 +67,26 @@ class TcaParityStratumV1(BaseModel):
     leg: LegSide
     paper_orders_count: int = Field(ge=0)
     paper_fills_count: int = Field(ge=0)
-    sim_fills_count: int = Field(ge=0)
     paper_fill_rate: float
-    sim_fill_rate: float
-    fill_rate_drift: float
     paper_mean_slippage_bps: float
-    sim_mean_slippage_bps: float
-    slippage_bps_drift: float
-    paper_stop_trigger_rate: float
-    sim_stop_trigger_rate: float
-    stop_trigger_drift: float
-    paper_pnl_bps: float
-    sim_pnl_bps: float
-    pnl_attribution_drift: float
     notional_usd: float = Field(ge=0.0)
     parity_within_2x_envelope: bool
 
 
 class FillModelCalibrationRecommendationV1(BaseModel):
-    """Closed-loop calibrated FillModel & BE+fee floor recommendations from TCA parity."""
+    """Closed-loop calibrated cost, BE+fee floor and entry collar recommendations."""
 
     model_config = ConfigDict(extra="forbid")
 
     recommended_cost_bps_1x: float = Field(gt=0.0)
     recommended_cost_bps_2x: float = Field(gt=0.0)
-    recommended_prob_slippage: float = Field(ge=0.0, le=1.0)
-    recommended_prob_fill_on_limit: float = Field(ge=0.0, le=1.0)
     recommended_be_plus_fee_bps_by_session: dict[SessionBucket, float]
     recommended_rth_entry_collar_bps: float = Field(gt=0.0)
     envelope_2x_limit_bps: float = Field(gt=0.0)
 
 
 class TcaParityReconciliationManifestV1(BaseModel):
-    """Auditable Shadow-Replay Live-vs-Backtest TCA Parity manifest contract."""
+    """Auditable TCA parity manifest contract: measured paper cost against the assumed cost."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -122,19 +98,12 @@ class TcaParityReconciliationManifestV1(BaseModel):
     paper_only: bool = True
     live_execution_enabled: bool = False
     observational_postwall_only: bool = True
-    replay_engine: str
     lanes_queried: list[str] = Field(default_factory=list)
     duckdb_errors: list[str] = Field(default_factory=list)
     total_paper_fills: int = Field(ge=0)
     # Fills recorded without a causal arrival quote (NULL shortfall or arrival, or a
     # ``causal_quote_status``): no sample of any cost statistic here, counted on their own.
     unmeasured_paper_fills_excluded: int = Field(default=0, ge=0)
-    total_sim_fills: int = Field(ge=0)
-    symbols_replayed: list[str] = Field(default_factory=list)
-    fill_rate_drift: float
-    slippage_bps_drift: float
-    stop_trigger_drift: float
-    pnl_attribution_drift: float
     realized_notional_weighted_is_bps: float | None = None
     realized_mean_execution_bps: float | None = None
     realized_notional_weighted_execution_bps: float | None = None
@@ -676,23 +645,6 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
     return out if math.isfinite(out) else default
 
 
-def _parse_ts_ns(raw_ts: Any, fallback_idx: int) -> int:
-    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
-        v = int(raw_ts)
-        return v if v > 10**15 else v * 1_000_000_000
-    if isinstance(raw_ts, str) and raw_ts.strip():
-        try:
-            dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=UTC)
-            return int(dt.astimezone(UTC).timestamp() * 1_000_000_000)
-        except ValueError:
-            pass
-    # Deterministic fallback anchored inside pre-wall RTH window
-    base_ns = int(datetime(2026, 10, 14, 14, 0, tzinfo=UTC).timestamp() * 1_000_000_000)
-    return base_ns + fallback_idx * BAR_DURATION_NS
-
-
 def _is_unmeasured_tca_row(row: Mapping[str, Any]) -> bool:
     """True for a fill recorded without a causal arrival quote: it measured no cost.
 
@@ -772,153 +724,6 @@ def _read_paper_tca_rows_from_duckdb(
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{db_path.name}:{type(exc).__name__}")
     return fills, lanes_queried, errors
-
-
-def _build_replay_bars_for_symbol(
-    symbol: str,
-    sym_fills: Sequence[dict[str, Any]],
-) -> tuple[pl.DataFrame, dict[int, int]]:
-    """Build a strictly causal 1-min OHLCV tape frame from observed fill/arrival/horizon quotes."""
-    ordered = sorted(sym_fills, key=lambda r: int(r["ts_ns"]))
-    first_ts = int(ordered[0]["ts_ns"])
-    # Align to 1-min grid and include lead-in + follow-through bars for Nautilus matching
-    bar0 = (first_ts // BAR_DURATION_NS) * BAR_DURATION_NS - 5 * BAR_DURATION_NS
-    anchor_px = max(
-        1.0, _safe_float(ordered[0].get("arrival_price") or ordered[0].get("fill_price"), 100.0)
-    )
-
-    bar_prices: dict[int, list[float]] = {}
-    signals_by_ts: dict[int, int] = {}
-
-    for idx, fill in enumerate(ordered):
-        t_bar = (int(fill["ts_ns"]) // BAR_DURATION_NS) * BAR_DURATION_NS
-        if t_bar <= bar0 + 2 * BAR_DURATION_NS:
-            t_bar = bar0 + (3 + idx * 3) * BAR_DURATION_NS
-        arr_px = max(0.01, _safe_float(fill.get("arrival_price"), anchor_px))
-        fill_px = max(0.01, _safe_float(fill.get("fill_price"), arr_px))
-        hor_px = max(0.01, _safe_float(fill.get("horizon_price"), fill_px))
-        bar_prices.setdefault(t_bar, []).extend([arr_px, fill_px])
-        bar_prices.setdefault(t_bar + BAR_DURATION_NS, []).extend([fill_px, hor_px])
-        bar_prices.setdefault(t_bar + 2 * BAR_DURATION_NS, []).append(hor_px)
-        sig_dir = 1 if fill["leg"] == "LONG" else -1
-        signals_by_ts[t_bar + BAR_DURATION_NS] = sig_dir
-
-    last_bar = max(bar_prices.keys(), default=bar0 + 20 * BAR_DURATION_NS) + 5 * BAR_DURATION_NS
-    n_steps = min(480, max(24, int((last_bar - bar0) // BAR_DURATION_NS) + 1))
-
-    rows: list[dict[str, Any]] = []
-    cur_px = anchor_px
-    for step in range(n_steps):
-        t_ns = bar0 + step * BAR_DURATION_NS
-        pts = bar_prices.get(t_ns)
-        if pts:
-            o_px = cur_px
-            c_px = float(pts[-1])
-            h_px = max([o_px, c_px, *pts]) * 1.001
-            l_px = max(0.01, min([o_px, c_px, *pts]) * 0.999)
-            cur_px = c_px
-        else:
-            o_px = cur_px
-            c_px = cur_px
-            h_px = cur_px * 1.0005
-            l_px = max(0.01, cur_px * 0.9995)
-        rows.append(
-            {
-                "symbol": symbol,
-                "t_ns": t_ns,
-                "t_close_ns": t_ns + BAR_DURATION_NS,
-                "o": float(o_px),
-                "h": float(h_px),
-                "l": float(l_px),
-                "c": float(c_px),
-                "v": 50_000.0,
-            }
-        )
-    return pl.DataFrame(rows), signals_by_ts
-
-
-def _replay_symbol_in_nautilus(
-    symbol: str,
-    sym_fills: Sequence[dict[str, Any]],
-    *,
-    cost_bps_per_side: Decimal,
-    catalog_dir: Path | None,
-    tape_bars: pl.DataFrame | None,
-    enable_default_sim_modules: bool,
-) -> tuple[dict[str, Any], str]:
-    """Replay one symbol's shadow tape through NautilusTrader v2 (`BacktestNode`/`Engine`)."""
-    bars_df, signals_by_ts = (
-        (tape_bars, {int(r["ts_ns"]): (1 if r["leg"] == "LONG" else -1) for r in sym_fills})
-        if tape_bars is not None and tape_bars.height >= 8
-        else _build_replay_bars_for_symbol(symbol, sym_fills)
-    )
-
-    if catalog_dir is not None and catalog_dir.is_dir():
-        bar_data_dir = catalog_dir / "data" / "bar"
-        has_sym_catalog = bar_data_dir.is_dir() and any(
-            symbol.upper() in p.name.upper() for p in bar_data_dir.iterdir()
-        )
-        if has_sym_catalog:
-            try:
-                node_res = run_nautilus_catalog_backtest_node(
-                    catalog_dir=catalog_dir,
-                    symbols=[symbol],
-                    signals_by_symbol={symbol: signals_by_ts},
-                    cost_bps_per_side=cost_bps_per_side,
-                    enable_default_sim_modules=enable_default_sim_modules,
-                    strategy_kwargs={"auto_reverse": False, "auto_reentry": False},
-                    allow_observational_postwall_replay=True,
-                )
-                fills_total = int(node_res.get("fills_total") or 0)
-                stops_attached = int(node_res.get("stops_attached") or 0)
-                trade_rets = list(node_res.get("trade_returns") or ())
-                mean_pnl_bps = (
-                    (sum(float(x) for x in trade_rets) / len(trade_rets)) * 10_000.0
-                    if trade_rets
-                    else 0.0
-                )
-                return (
-                    {
-                        "sim_fills_total": fills_total,
-                        "sim_orders_submitted": max(1, len(signals_by_ts)),
-                        "sim_fill_rate": min(1.0, fills_total / max(1, len(signals_by_ts))),
-                        "sim_stop_trigger_rate": min(1.0, stops_attached / max(1, fills_total)),
-                        "sim_pnl_bps": mean_pnl_bps,
-                    },
-                    "nautilus_backtest_node",
-                )
-            except Exception as exc:  # noqa: BLE001
-                logging.getLogger(__name__).debug(
-                    "BacktestNode catalog replay unavailable for %s (%s); using BacktestEngine",
-                    symbol,
-                    type(exc).__name__,
-                )
-
-    bt_res = run_nautilus_signal_backtest(
-        bars_df,
-        signals_by_ts,
-        cost_bps_per_side=cost_bps_per_side,
-        auto_reverse=False,
-        auto_reentry=False,
-        enable_default_sim_modules=enable_default_sim_modules,
-        allow_observational_postwall_replay=True,
-    )
-    fills_total = int(bt_res.fills_total)
-    stops_attached = int(bt_res.stops_attached)
-    trade_rets = list(bt_res.trade_returns)
-    mean_pnl_bps = (
-        (sum(float(x) for x in trade_rets) / len(trade_rets)) * 10_000.0 if trade_rets else 0.0
-    )
-    return (
-        {
-            "sim_fills_total": fills_total,
-            "sim_orders_submitted": max(1, len(signals_by_ts)),
-            "sim_fill_rate": min(1.0, fills_total / max(1, len(signals_by_ts))),
-            "sim_stop_trigger_rate": min(1.0, stops_attached / max(1, fills_total)),
-            "sim_pnl_bps": mean_pnl_bps,
-        },
-        "nautilus_backtest_engine",
-    )
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
@@ -1071,18 +876,14 @@ def _build_calibration_manifest_payload(
 def run_tca_parity_reconciliation(
     manifests_dir: Path,
     *,
-    data_root: Path | None = None,
-    catalog_dir: Path | None = None,
     sim_cost_bps_1x: Decimal = TCA_CALIBRATED_COST_BPS_1X,
     sim_cost_bps_2x: Decimal = TCA_CALIBRATED_COST_BPS_2X,
     fills_override: Sequence[Mapping[str, Any]] | None = None,
-    tape_bars_by_symbol: Mapping[str, pl.DataFrame] | None = None,
     compounding_run_id: str | None = None,
-    enable_default_sim_modules: bool = True,
     write_manifest: bool = True,
     sync_calibration_manifest: bool = True,
 ) -> dict[str, Any]:
-    """Execute shadow-replay live/paper-vs-backtest TCA parity reconciliation."""
+    """Compare the measured cost of the paper fills with the cost that the backtests assume."""
     run_id = compounding_run_id or str(uuid.uuid4())
     if fills_override is not None:
         override_rows = [dict(r) for r in fills_override]
@@ -1094,22 +895,8 @@ def run_tca_parity_reconciliation(
             _load_measured_paper_fills_from_duckdb(manifests_dir)
         )
 
-    resolved_catalog = catalog_dir
-    if resolved_catalog is None and data_root is not None:
-        cand_cat = data_root / "nautilus-catalog-sim-lane"
-        if cand_cat.is_dir():
-            resolved_catalog = cand_cat
-
-    fill_meta_bundle = build_sota_fill_and_latency_models(cost_bps_per_side=sim_cost_bps_1x)
     sim_base_1x = float(sim_cost_bps_1x)
     sim_base_2x = float(sim_cost_bps_2x)
-    meta_map = fill_meta_bundle.get("metadata") if isinstance(fill_meta_bundle, Mapping) else {}
-    base_prob_slip = _safe_float(
-        meta_map.get("prob_slippage") if isinstance(meta_map, Mapping) else None, 0.35
-    )
-    base_prob_limit = _safe_float(
-        meta_map.get("prob_fill_on_limit") if isinstance(meta_map, Mapping) else None, 0.85
-    )
 
     normalized_fills: list[dict[str, Any]] = []
     for idx, row in enumerate(raw_fills):
@@ -1142,11 +929,6 @@ def run_tca_parity_reconciliation(
             direction = 1.0 if leg == "LONG" else -1.0
             markout_bps = direction * ((hor_px - fill_px) / arr_px) * 10_000.0
             has_markout_60s = True
-        stop_triggered = bool(
-            row.get("stop_triggered")
-            or otype in {"STOP_MARKET", "STOP_LIMIT", "TRAILING_STOP"}
-            or "STOP" in str(row.get("protective_stop_mode") or "").upper()
-        )
         normalized_fills.append(
             {
                 "account": str(row.get("account") or ""),
@@ -1158,45 +940,14 @@ def run_tca_parity_reconciliation(
                 "order_qty": order_qty,
                 "filled_qty": filled_qty,
                 "fill_price": fill_px,
-                "arrival_price": arr_px,
-                "horizon_price": hor_px,
                 "notional_usd": filled_qty * fill_px,
                 "is_bps": is_bps,
                 "execution_bps": execution_bps,
                 "delay_bps": delay_bps,
                 "markout_60s_bps": markout_bps,
                 "has_markout_60s": has_markout_60s,
-                "pnl_bps": markout_bps - is_bps,
-                "stop_triggered": stop_triggered,
-                "ts_ns": _parse_ts_ns(row.get("ts_utc"), idx),
             }
         )
-
-    fills_by_symbol: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for item in normalized_fills:
-        fills_by_symbol[item["symbol"]].append(item)
-
-    sim_by_symbol: dict[str, dict[str, Any]] = {}
-    engines_used: set[str] = set()
-    for sym in sorted(fills_by_symbol):
-        tape_df = tape_bars_by_symbol.get(sym) if tape_bars_by_symbol else None
-        sim_rep, eng_name = _replay_symbol_in_nautilus(
-            sym,
-            fills_by_symbol[sym],
-            cost_bps_per_side=sim_cost_bps_1x,
-            catalog_dir=resolved_catalog,
-            tape_bars=tape_df,
-            enable_default_sim_modules=enable_default_sim_modules,
-        )
-        sim_by_symbol[sym] = sim_rep
-        engines_used.add(eng_name)
-
-    if "nautilus_backtest_node" in engines_used:
-        replay_engine = "nautilus_backtest_node"
-    elif "nautilus_backtest_engine" in engines_used:
-        replay_engine = "nautilus_backtest_engine"
-    else:
-        replay_engine = "no_fills_observed"
 
     grouped: dict[tuple[str, SessionBucket, OrderTypeBucket, LegSide], list[dict[str, Any]]] = (
         defaultdict(list)
@@ -1212,26 +963,16 @@ def run_tca_parity_reconciliation(
 
     strata: list[TcaParityStratumV1] = []
     for (sym, sess, otype, leg), rows in sorted(grouped.items()):
-        sim_info = sim_by_symbol.get(sym) or {}
         uniq_orders = {r["order_id"] for r in rows}
         tot_ord_qty = sum(r["order_qty"] for r in rows)
         tot_fill_qty = sum(r["filled_qty"] for r in rows)
         paper_fill_rate = min(1.0, tot_fill_qty / max(1e-9, tot_ord_qty))
-        sim_fill_rate = float(sim_info.get("sim_fill_rate", 1.0))
 
         paper_mean_is = sum(r["is_bps"] for r in rows) / len(rows)
         mean_execution_bps = sum(r["execution_bps"] for r in rows) / len(rows)
         adverse_exec = max(0.0, mean_execution_bps)
         mk60_rows = [r["markout_60s_bps"] for r in rows if r.get("has_markout_60s")]
         mean_mk60 = (sum(mk60_rows) / len(mk60_rows)) if mk60_rows else 0.0
-        sim_expected_is = sim_base_1x * _SESSION_SLIPPAGE_MULT[sess]
-        slip_drift = paper_mean_is - sim_expected_is
-
-        paper_stop_rate = sum(1 for r in rows if r["stop_triggered"]) / len(rows)
-        sim_stop_rate = float(sim_info.get("sim_stop_trigger_rate", 0.0))
-
-        paper_pnl_bps = sum(r["pnl_bps"] for r in rows) / len(rows)
-        sim_pnl_bps = float(sim_info.get("sim_pnl_bps", 0.0))
 
         notional = sum(r["notional_usd"] for r in rows)
         within_2x = (adverse_exec <= sim_base_2x) and (not mk60_rows or mean_mk60 >= -sim_base_2x)
@@ -1244,19 +985,8 @@ def run_tca_parity_reconciliation(
                 leg=leg,
                 paper_orders_count=len(uniq_orders),
                 paper_fills_count=len(rows),
-                sim_fills_count=int(sim_info.get("sim_fills_total", 0)),
                 paper_fill_rate=round(paper_fill_rate, 6),
-                sim_fill_rate=round(sim_fill_rate, 6),
-                fill_rate_drift=round(paper_fill_rate - sim_fill_rate, 6),
                 paper_mean_slippage_bps=round(paper_mean_is, 4),
-                sim_mean_slippage_bps=round(sim_expected_is, 4),
-                slippage_bps_drift=round(slip_drift, 4),
-                paper_stop_trigger_rate=round(paper_stop_rate, 6),
-                sim_stop_trigger_rate=round(sim_stop_rate, 6),
-                stop_trigger_drift=round(paper_stop_rate - sim_stop_rate, 6),
-                paper_pnl_bps=round(paper_pnl_bps, 4),
-                sim_pnl_bps=round(sim_pnl_bps, 4),
-                pnl_attribution_drift=round(paper_pnl_bps - sim_pnl_bps, 4),
                 notional_usd=round(notional, 2),
                 parity_within_2x_envelope=within_2x,
             )
@@ -1299,30 +1029,11 @@ def run_tca_parity_reconciliation(
         )
 
     if strata:
-        weights = [max(1.0, float(s.paper_fills_count)) for s in strata]
-        w_sum = sum(weights)
-        agg_fill_drift = round(
-            sum(s.fill_rate_drift * w for s, w in zip(strata, weights, strict=True)) / w_sum, 6
-        )
-        agg_slip_drift = round(
-            sum(s.slippage_bps_drift * w for s, w in zip(strata, weights, strict=True)) / w_sum, 4
-        )
-        agg_stop_drift = round(
-            sum(s.stop_trigger_drift * w for s, w in zip(strata, weights, strict=True)) / w_sum, 6
-        )
-        agg_pnl_drift = round(
-            sum(s.pnl_attribution_drift * w for s, w in zip(strata, weights, strict=True)) / w_sum,
-            4,
-        )
         adverse_nw = max(0.0, realized_nw_exec if realized_nw_exec is not None else 0.0)
         adverse_mean = max(0.0, realized_mean_exec if realized_mean_exec is not None else 0.0)
         mk60_ok = realized_mean_mk60 is None or realized_mean_mk60 >= -sim_base_2x
         overall_within_2x = adverse_nw <= sim_base_2x and adverse_mean <= sim_base_2x and mk60_ok
     else:
-        agg_fill_drift = 0.0
-        agg_slip_drift = 0.0
-        agg_stop_drift = 0.0
-        agg_pnl_drift = 0.0
         # No measured fill: an empty ledger has nothing to calibrate against, but fills that
         # measured nothing are never "within the envelope".
         overall_within_2x = unmeasured_fills == 0
@@ -1341,9 +1052,6 @@ def run_tca_parity_reconciliation(
             s_is = sum(s.paper_mean_slippage_bps * s.paper_fills_count for s in s_rows) / max(
                 1, s_fills
             )
-            s_drift = sum(s.slippage_bps_drift * s.paper_fills_count for s in s_rows) / max(
-                1, s_fills
-            )
             s_mk60_rows = [r["markout_60s_bps"] for r in s_fill_rows if r.get("has_markout_60s")]
             s_mean_mk60 = round(sum(s_mk60_rows) / len(s_mk60_rows), 4) if s_mk60_rows else None
             by_session[sess] = {
@@ -1353,7 +1061,6 @@ def run_tca_parity_reconciliation(
                 "mean_execution_bps": round(s_mean_exec, 4),
                 "adverse_execution_cost_bps": round(adverse_exec_sess, 4),
                 "mean_markout_60s_bps": s_mean_mk60,
-                "slippage_bps_drift": round(s_drift, 4),
                 "parity_within_2x_envelope": all(s.parity_within_2x_envelope for s in s_rows),
             }
             be_fee_by_session[sess] = round(
@@ -1384,14 +1091,10 @@ def run_tca_parity_reconciliation(
             l_is = sum(s.paper_mean_slippage_bps * s.paper_fills_count for s in l_rows) / max(
                 1, l_fills
             )
-            l_drift = sum(s.slippage_bps_drift * s.paper_fills_count for s in l_rows) / max(
-                1, l_fills
-            )
             by_leg[leg] = {
                 "strata_count": len(l_rows),
                 "paper_fills_count": l_fills,
                 "paper_mean_slippage_bps": round(l_is, 4),
-                "slippage_bps_drift": round(l_drift, 4),
                 "parity_within_2x_envelope": all(s.parity_within_2x_envelope for s in l_rows),
             }
 
@@ -1402,21 +1105,11 @@ def run_tca_parity_reconciliation(
     )
     rec_1x = round(max(sim_base_1x, adverse_cost_for_rec), 2)
     rec_2x = round(2.0 * rec_1x, 2)
-    rec_prob_slip = round(min(0.95, max(0.15, base_prob_slip + max(0.0, agg_slip_drift) * 0.02)), 4)
-    avg_paper_fill_rate = (
-        sum(s.paper_fill_rate * s.paper_fills_count for s in strata)
-        / max(1, sum(s.paper_fills_count for s in strata))
-        if strata
-        else base_prob_limit
-    )
-    rec_prob_limit = round(min(0.98, max(0.35, avg_paper_fill_rate)), 4)
     rec_collar_bps = round(max(5.0, min(25.0, rec_1x * 1.25)), 2)
 
     recommendations = FillModelCalibrationRecommendationV1(
         recommended_cost_bps_1x=rec_1x,
         recommended_cost_bps_2x=rec_2x,
-        recommended_prob_slippage=rec_prob_slip,
-        recommended_prob_fill_on_limit=rec_prob_limit,
         recommended_be_plus_fee_bps_by_session=be_fee_by_session,
         recommended_rth_entry_collar_bps=rec_collar_bps,
         envelope_2x_limit_bps=sim_base_2x,
@@ -1447,17 +1140,10 @@ def run_tca_parity_reconciliation(
         paper_only=True,
         live_execution_enabled=False,
         observational_postwall_only=True,
-        replay_engine=replay_engine,
         lanes_queried=lanes_queried,
         duckdb_errors=duckdb_errors,
         total_paper_fills=len(normalized_fills),
         unmeasured_paper_fills_excluded=unmeasured_fills,
-        total_sim_fills=sum(int(v.get("sim_fills_total", 0)) for v in sim_by_symbol.values()),
-        symbols_replayed=sorted(sim_by_symbol),
-        fill_rate_drift=agg_fill_drift,
-        slippage_bps_drift=agg_slip_drift,
-        stop_trigger_drift=agg_stop_drift,
-        pnl_attribution_drift=agg_pnl_drift,
         realized_notional_weighted_is_bps=realized_nw_is,
         realized_mean_execution_bps=realized_mean_exec,
         realized_notional_weighted_execution_bps=realized_nw_exec,
