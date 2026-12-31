@@ -128,6 +128,7 @@ def _eligible_l1_receipt(
                 "horizon_best_bid": 116.0,
                 "horizon_best_ask": 116.02,
                 "exchange_model": exchange_model,
+                "event_order": "trade-first",
                 "failing_stage": None,
                 "end_of_data": False,
                 "engine_error": False,
@@ -5204,6 +5205,17 @@ def test_r11_p1_1_cache_reuse_binds_direction_horizon_frames_and_preflight() -> 
             # Omitted selection with no side/horizon request keeps the valid cache path.
             out = es(**kw, **supplied)
             assert out["promoted"] is True and fills(out) == (16, 16)
+            # A stored result from the old event order states none, or another one.
+            for stated in ({}, {"event_order": "quote-first"}):
+                old = copy.deepcopy(cache)
+                for order in old["LONG"]["order_receipts"] + old["SHORT"]["order_receipts"]:
+                    del order["event_order"]
+                    order |= stated
+                out = es(**kw, **{key: old})
+                assert out["promoted"] is False
+                assert set(out["gate1_promotion_ineligible_reason_by_leg"].values()) == {
+                    "missing_replay_evidence"
+                }
         # Every cached order is bound to the exact replayed frame content.
         assert all(len(o["replay_input_sha256"]) == 64 for o in cache["LONG"]["order_receipts"])
         horizon_mm = es(**(kw | {"l1_markout_horizon_ns": 1}), precomputed_l1_markout_by_leg=cache)

@@ -370,7 +370,11 @@ GATE1_ORDER_EVIDENCE_KEYS: tuple[str, ...] = (
     "horizon_best_bid",
     "horizon_best_ask",
     "exchange_model",
+    "event_order",
 )
+# How a replay feeds events with equal times to hftbacktest. Results stored before 2026-12-31 come
+# from the other order. They state none, so they are never eligible.
+L1_EVENT_ORDER = "trade-first"
 Gate1IneligibleReason = Literal[
     "missing_replay_evidence",
     "entry_outside_tape",
@@ -480,6 +484,8 @@ def _order_gate1_ineligibility(evidence: Any) -> Gate1IneligibleReason | None:
             return "missing_replay_evidence"
     # R6 F1: every order must carry its own direction.
     if evidence.get("side") not in ("BUY", "SELL"):
+        return "missing_replay_evidence"
+    if evidence["event_order"] != L1_EVENT_ORDER:
         return "missing_replay_evidence"
     if evidence["exchange_model"] not in HFTBACKTEST_EXCHANGE_MODELS:
         return "unknown_exchange_model"
@@ -611,7 +617,8 @@ def verify_gate1_fixed_horizon_eligibility(
        clock (R7 P1-1) or an endpoint past the pre-wall cutoff (R7 P1-5) is
        `requested_endpoint_mismatch`;
     4. a valid two-sided book at that point (finite `0 < best_bid <= best_ask`); and
-    5. a recorded exchange model in `HFTBACKTEST_EXCHANGE_MODELS` (either model is eligible);
+    5. a recorded exchange model in `HFTBACKTEST_EXCHANGE_MODELS` (either model is eligible) and
+       the current event order (`L1_EVENT_ORDER`, else `missing_replay_evidence`);
     6. (R6) its own `side` (`BUY`/`SELL`) equal to the aggregate's/set's side, the caller's
        `entry_ts_ns` equal to `horizon_start_ts_ns`, a recorded `clock_after_order_submit_ns`
        not past the requested endpoint (else `requested_endpoint_mismatch`: the book could only
@@ -731,6 +738,7 @@ def _single_order_replay_audit(
         "horizon_best_bid": horizon_best_bid,
         "horizon_best_ask": horizon_best_ask,
         "exchange_model": exchange_model,
+        "event_order": L1_EVENT_ORDER,
         "entry_outside_tape": bool(entry_outside_tape),
         "passive_order_submitted": bool(passive_order_submitted),
         "passive_filled": bool(passive_filled),
@@ -3154,10 +3162,9 @@ def _l1_frame_sha256(df: pl.DataFrame) -> str:
 def _l1_replay_input_sha256(symbol: str, entry_ts_ns: int | None, quotes: str, trades: str) -> str:
     """R11 P1-1: digest binding one replayed order to its symbol, decision and frame contents.
 
-    ``trade-first`` is the order of events with equal times. A result that was stored before
-    2026-12-31 comes from the other order, so its digest must not match.
+    With the event order in it, a result from another order never matches and is replayed.
     """
-    body = json.dumps(["trade-first", symbol, entry_ts_ns, quotes, trades], separators=(",", ":"))
+    body = json.dumps([L1_EVENT_ORDER, symbol, entry_ts_ns, quotes, trades], separators=(",", ":"))
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 

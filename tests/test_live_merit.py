@@ -421,6 +421,7 @@ def _v2_manifest_pair() -> tuple[dict[str, Any], dict[str, Any]]:
                 "horizon_best_bid": 116.0,
                 "horizon_best_ask": 116.02,
                 "exchange_model": "NoPartialFillExchange",
+                "event_order": "trade-first",
                 "failing_stage": None,
                 "end_of_data": False,
                 "engine_error": False,

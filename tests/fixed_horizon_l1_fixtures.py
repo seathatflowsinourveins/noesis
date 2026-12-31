@@ -42,6 +42,7 @@ def fixed_horizon_l1_receipt(
             "horizon_best_bid": 100.0,
             "horizon_best_ask": 100.02,
             "exchange_model": exchange_model,
+            "event_order": "trade-first",
         }
         for i in range(fills)
     ]
