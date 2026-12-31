@@ -376,7 +376,7 @@
         {
           "name": "prek",
           "package": "prek",
-          "pinned_version": "0.6.0",
+          "pinned_version": "0.6.2",
           "peer_wave26_version": "0.6.1",
           "upstream_repo_url": "https://github.com/j178/prek",
           "upstream_map_layer": "L7",
