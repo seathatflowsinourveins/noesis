@@ -789,6 +789,15 @@ jobs:
           docker buildx build --check -f docker/Dockerfile.xerj .
           docker buildx build --check -f docker/Dockerfile.ibkr-paper .
 
+      # `config -q` reads only the Compose file. Here each program loads its own file, in the image that
+      # compose.sota.yml pins, so an image update is checked against our files too.
+      - name: Validate the collector, Loki, Prometheus and Alertmanager configuration
+        run: |
+          docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull telemetry-exporter validate --config=/etc/otelcol-contrib/config.yaml
+          docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull loki -config.file=/etc/loki/local-config.yaml -verify-config
+          docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull --entrypoint promtool prometheus check config /etc/prometheus/prometheus.yml
+          docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull --entrypoint amtool alertmanager check-config /etc/alertmanager/alertmanager.yml
+
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
