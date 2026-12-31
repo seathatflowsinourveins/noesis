@@ -327,9 +327,7 @@
         "Z:\\sota-data\\manifests\\persymbol_e2e_2020_2026_manifest.json",
         "Z:\\sota-data\\manifests\\tca_parity_reconciliation_manifest.json",
         "Z:\\sota-data\\manifests\\1000rpm_lossless_workflow_manifest.json",
-        "Z:\\sota-data\\manifests\\nonstop_compounding_loop_status.json",
-        "Z:\\sota-data\\manifests\\grand_reversal_playback_study.json",
-        "Z:\\sota-data\\manifests\\nvda_premarket_observational_diagnostic.json"
+        "Z:\\sota-data\\manifests\\nonstop_compounding_loop_status.json"
       ],
       "e2e_verification_gates": [
         "just test tests/test_core_engine.py",
