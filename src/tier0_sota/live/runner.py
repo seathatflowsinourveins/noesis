@@ -8199,7 +8199,7 @@ def _run_backfill_since_anchor_cli(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--manifest-dir", type=Path, default=default_manifest_dir())
+    p.add_argument("--manifest-dir", type=Path)
     p.add_argument("--top-k", type=int, default=15)
     p.add_argument("--pin-symbols", default=",".join(DEFAULT_PIN_SYMBOLS))
     p.add_argument("--tv-qty", "--qty", dest="tv_qty", type=int, default=1)
@@ -8228,6 +8228,15 @@ def main() -> None:
         help=(
             "Optional Alpaca paper lane account target for --confirm-tv-alert "
             f"({', '.join(sorted(ALPACA_LANE_PROFILES))})"
+        ),
+    )
+    p.add_argument(
+        "--expected-preset-sha256",
+        default=None,
+        metavar="SHA256",
+        help=(
+            "Optional 64-lowercase-hex SHA-256 preset digest enforced on "
+            "--confirm-tv-alert or --confirm-tv-alert-live confirmation"
         ),
     )
     mode = p.add_mutually_exclusive_group(required=True)
@@ -8305,6 +8314,15 @@ def main() -> None:
         help="Comma-separated broker order ids, or @PATH to a file with one id per line",
     )
     args = p.parse_args()
+    if args.expected_preset_sha256 is not None and not (
+        args.confirm_tv_alert is not None or args.confirm_tv_alert_live is not None
+    ):
+        raise ValueError(
+            "--expected-preset-sha256 is only supported with "
+            "--confirm-tv-alert or --confirm-tv-alert-live"
+        )
+    if args.manifest_dir is None:
+        args.manifest_dir = default_manifest_dir()
     if args.resolve_parked_fills is not None:
         print(json.dumps(_run_resolve_parked_fills_cli(args), sort_keys=True, default=str))
         return
@@ -8314,7 +8332,7 @@ def main() -> None:
     if (
         args.supervise_live
         or args.live_self_check
-        or args.confirm_tv_alert_live
+        or args.confirm_tv_alert_live is not None
         or args.live_tier3_status
     ):
         # Before anything else: the paper options below change the process environment.
@@ -8334,15 +8352,17 @@ def main() -> None:
             )
             print(json.dumps(report, indent=2))
             return
-        if args.confirm_tv_alert_live:
+        if args.confirm_tv_alert_live is not None:
             from tier0_sota.live.execution import submit_confirmed_tv_preset_live
 
+            digest = args.expected_preset_sha256
             receipt = submit_confirmed_tv_preset_live(
                 shared_dir,
                 alert_id=args.confirm_tv_alert_live,
                 live_manifest_dir=live_dir,
                 qty=args.tv_qty,
                 dry_run=args.dry_run,
+                **({"expected_preset_sha256": digest} if digest is not None else {}),
             )
             print(json.dumps(receipt, indent=2))
             return
@@ -8359,7 +8379,7 @@ def main() -> None:
         raise SystemExit("Live supervision ended: every market data stream stopped")
     target_account: str | None = None
     if args.account is not None:
-        if not args.confirm_tv_alert:
+        if args.confirm_tv_alert is None:
             raise ValueError("--account is only supported with --confirm-tv-alert")
         target_account = str(args.account).strip().upper()
         if target_account not in ALPACA_LANE_PROFILES:
@@ -8378,7 +8398,7 @@ def main() -> None:
 
         run_execution(args.manifest_dir)
         return
-    if args.confirm_tv_alert:
+    if args.confirm_tv_alert is not None:
         from tier0_sota.live.execution import submit_confirmed_tv_preset_paper
 
         receipt = submit_confirmed_tv_preset_paper(
@@ -8387,6 +8407,7 @@ def main() -> None:
             qty=args.tv_qty,
             dry_run=args.dry_run,
             target_account=target_account,
+            expected_preset_sha256=args.expected_preset_sha256,
         )
         print(json.dumps(receipt, indent=2))
         return
