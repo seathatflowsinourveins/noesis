@@ -807,8 +807,7 @@
         "direct",
         "omniroute-direct"
       ],
-      "sota_routing_verdict": "Admitted for Lane-2 banked_api workloads over loopback http://127.0.0.1:20128 (binding=omniroute-direct, API-key-only, OMNIROUTE_EMERGENCY_FALLBACK=false, zero combo routing) with seamless direct <-> omniroute-direct switching. Lane-1 interactive consumer OAuth remains 100% native login (interactive_oauth_admitted=false, fail-closed exit=3).",
-      "windows_autostart": "omniroute autostart enable --no-tray (Startup OmniRoute.vbs) + Keep-Up"
+      "sota_routing_verdict": "Admitted for Lane-2 banked_api workloads over loopback http://127.0.0.1:20128 (binding=omniroute-direct, API-key-only, OMNIROUTE_EMERGENCY_FALLBACK=false, zero combo routing) with seamless direct <-> omniroute-direct switching. Lane-1 interactive consumer OAuth remains 100% native login (interactive_oauth_admitted=false, fail-closed exit=3)."
     },
     "claude_code_interactive_auth": {
       "mode": "native-oauth-only",

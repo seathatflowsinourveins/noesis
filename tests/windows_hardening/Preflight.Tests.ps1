@@ -22,7 +22,6 @@ Describe 'Windows preflight decisions' {
         }
 
         . (Get-PreflightBlock 'function Record-Gate {')
-        . (Get-PreflightBlock 'function Test-OmniHealthReply {')
         . (Get-PreflightBlock 'function Resolve-PreflightVerdict {')
         $lanes = Get-PreflightBlock '$CandidateLanes = '
         $verdictBlock = Get-PreflightBlock @(
@@ -83,12 +82,6 @@ Describe 'Windows preflight decisions' {
             '$StaleSessionVars = ', 'Record-Gate -Name "disk_z_env"'
         )
         $script:directory = [scriptblock]::Create(@($scopeDouble, $lookup, $gate7) -join "`n")
-        # Omit Reconcile and host/profile path construction. Only the query double is callable.
-        $script:health = Get-PreflightBlock @('$OmniUrl = ', '$OmniHealthy = ', 'try { $omniResp = Invoke-WebRequest ')
-        $script:countGate = Get-PreflightBlock @(
-            '$OmniConnActive = ', '$OmniConnUnknown = ', 'if ($OmniConnUnknown -eq "")',
-            '$OmniConnMeasured = ', '$OmniConnText = ', 'Record-Gate -Name "omniroute_local_router"'
-        )
     }
 
     BeforeEach {
@@ -149,58 +142,5 @@ Describe 'Windows preflight decisions' {
         $report.session_stale | Should -Be $stale
         $report.real_directory | Should -Be ($kind -eq 'directory')
         $report.redirect | Should -Be ($kind -in 'junction','symlink')
-    }
-
-    It 'Gate 13 - <case>' -ForEach @(
-        @{ case='healthy positive'; status='ok'; reply='1'; measured=1; reason=''; result='PASS' }
-        @{ case='healthy zero'; status='ok'; reply='0'; measured=0; reason=''; result='FAIL' }
-        @{ case='missing Python'; status='ok'; missing='python'; reason='venv_python_missing'; result='UNKNOWN' }
-        @{ case='missing storage'; status='ok'; missing='storage'; reason='storage_missing'; result='UNKNOWN' }
-        @{ case='failed query with output'; status='ok'; reply='2'; queryExit=3; reason='count_exit_3'; result='UNKNOWN' }
-        @{ case='empty query'; status='ok'; reply=''; reason='count_unparsable'; result='UNKNOWN' }
-        @{ case='unhealthy positive'; status='down'; reply='2'; measured=2; reason=''; result='FAIL' }
-        @{ case='unhealthy zero'; status='down'; reply='0'; measured=0; reason=''; result='FAIL' }
-        @{ case='unhealthy unreadable'; status='down'; reply=''; reason='count_unparsable'; result='FAIL' }
-    ) {
-        $fixture = $_
-        $calls = [System.Collections.Generic.List[string]]::new()
-        $OmniAutostartVbs = $false
-        & {
-            function Get-FixtureHealth {
-                $calls.Add('health')
-                [pscustomobject]@{ StatusCode=200; Content=(@{status=$status} | ConvertTo-Json -Compress) }
-            }
-            function Test-FixtureInput($LiteralPath) {
-                if ([object]::ReferenceEquals($LiteralPath, $VenvPy)) { return $fixture.missing -ne 'python' }
-                if ($LiteralPath -eq $OmniDbPath) { return $fixture.missing -ne 'storage' }
-                throw 'Unexpected query input'
-            }
-            Set-Alias Invoke-WebRequest Get-FixtureHealth -Scope Local
-            Set-Alias Test-Path Test-FixtureInput -Scope Local
-            $VenvPy = { $calls.Add('query'); $fixture.reply }
-            $OmniDbPath = 'storage'
-            $LASTEXITCODE = [int]$fixture.queryExit
-            . $script:health
-            . $script:countGate
-        }
-        Assert-Outcome omniroute_local_router $result
-        $gate = $Gates.omniroute_local_router
-        ($calls -join ',') | Should -Be $(if ($fixture.missing) { 'health' } else { 'health,query' })
-        $gate.healthy | Should -Be ($status -eq 'ok')
-        $gate.autostart_vbs_present | Should -Be $OmniAutostartVbs
-        $gate.Contains('active_oauth_connections') | Should -BeTrue
-        if ($fixture.ContainsKey('measured')) {
-            $gate.active_oauth_connections | Should -BeOfType ([int])
-            $gate.active_oauth_connections | Should -Be $fixture.measured
-        } else {
-            ($null -eq $gate.active_oauth_connections) | Should -BeTrue
-        }
-        $gate.count_unknown_reason | Should -BeExactly $reason
-        if ($result -eq 'UNKNOWN') {
-            $gate.status | Should -BeExactly 'UNKNOWN'
-            $Failures[0] | Should -BeLike 'omniroute_local_router: UNKNOWN *'
-        } else {
-            $gate.Contains('status') | Should -BeFalse
-        }
     }
 }

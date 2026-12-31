@@ -91,18 +91,15 @@ $Failures = [System.Collections.Generic.List[string]]::new()
 $ReconcileActions = [System.Collections.Generic.List[object]]::new()
 $Gates = [ordered]@{}
 
-# -Unknown records a gate that could not measure what it checks. UNKNOWN is never ok, whatever
-# -Passed says, and it blocks like a failure: it is added to $Failures.
 function Record-Gate {
     param(
         [string]$Name,
         [bool]$Passed,
         [string]$Detail,
         [hashtable]$Meta = @{},
-        [switch]$Unknown,
         [switch]$Closed
     )
-    $ok = if ($Closed -and $Passed -and !$Unknown) { $null } else { $Passed -and !$Unknown }
+    $ok = if ($Closed -and $Passed) { $null } else { $Passed }
     $entry = [ordered]@{
         ok     = $ok
         detail = $Detail
@@ -110,15 +107,12 @@ function Record-Gate {
     foreach ($k in $Meta.Keys) {
         $entry[$k] = $Meta[$k]
     }
-    if ($Unknown) {
-        $entry["status"] = "UNKNOWN"
-    }
     $Gates[$Name] = $entry
     if ($false -eq $ok) {
-        $Failures.Add($(if ($Unknown) { "${Name}: UNKNOWN $Detail" } else { "${Name}: $Detail" }))
+        $Failures.Add("${Name}: $Detail")
     }
     if (-not $Json) {
-        $tag = if ($null -eq $ok) { "CLOSED" } elseif ($Unknown) { "UNKNOWN" } elseif ($ok) { "OK" } else { "FAIL" }
+        $tag = if ($null -eq $ok) { "CLOSED" } elseif ($ok) { "OK" } else { "FAIL" }
         $color = if ($null -eq $ok) { "Yellow" } elseif ($ok) { "Green" } else { "Red" }
         Write-Host ("[{0}] {1}: {2}" -f $tag, $Name, $Detail) -ForegroundColor $color
     }
@@ -129,16 +123,6 @@ function Write-InfoLine {
     if (-not $Json) {
         Write-Host ("[{0}] {1}" -f $Tag, $Message) -ForegroundColor $Color
     }
-}
-
-function Test-OmniHealthReply {
-    param($Reply)
-    if ($null -ne $Reply -and -not ($Reply -is [array]) -and
-        $Reply -is [System.Management.Automation.PSCustomObject]) {
-        $status = $Reply.PSObject.Properties['status']
-        return ($null -ne $status -and $status.Value -is [string] -and $status.Value -eq "ok")
-    }
-    return $false
 }
 
 function Test-TcpPortOpen {
@@ -1105,94 +1089,7 @@ Record-Gate -Name "paper_farm_preflight" `
         perf_manifest     = $PerfManifestPath
     }
 
-# 13. OmniRoute local router (:20128) & OAuth account pool readiness
-$OmniUrl = "http://127.0.0.1:20128/api/health"
-$OmniHealthy = $false
-try {
-    $omniResp = Invoke-WebRequest -Uri $OmniUrl -TimeoutSec 3 -UseBasicParsing -ErrorAction Stop
-    $omniBody = $omniResp.Content | ConvertFrom-Json -NoEnumerate
-    $OmniHealthy = ($omniResp.StatusCode -eq 200 -and (Test-OmniHealthReply $omniBody))
-} catch {
-    $OmniHealthy = $false
-}
-if (-not $OmniHealthy -and $Reconcile) {
-    Write-InfoLine -Tag "RECONCILE" -Message "Starting OmniRoute daemon hidden (:20128)..."
-    $nodeExe = Join-Path $env:LOCALAPPDATA "mise\installs\node\global\node.exe"
-    $omniMjs = Get-ChildItem (Join-Path $env:LOCALAPPDATA "mise\installs\node") -Filter "omniroute.mjs" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
-    $startOk = $false
-    if ((Test-Path -LiteralPath $nodeExe) -and $omniMjs) {
-        Start-Process -FilePath $nodeExe -ArgumentList @($omniMjs, "serve", "--no-open", "--no-tray") -WindowStyle Hidden | Out-Null
-        $startOk = $true
-    } elseif (Get-Command omniroute -ErrorAction SilentlyContinue) {
-        Start-Process -FilePath "omniroute" -ArgumentList @("serve", "--daemon", "--no-open", "--no-tray") -WindowStyle Hidden | Out-Null
-        $startOk = $true
-    }
-    if ($startOk) {
-        for ($i = 1; $i -le 10; $i++) {
-            Start-Sleep -Seconds 1
-            try {
-                $omniResp2 = Invoke-WebRequest -Uri $OmniUrl -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
-                $omniBody2 = $omniResp2.Content | ConvertFrom-Json -NoEnumerate
-                if ($omniResp2.StatusCode -eq 200 -and (Test-OmniHealthReply $omniBody2)) {
-                    $OmniHealthy = $true
-                    break
-                }
-            } catch {
-                $OmniHealthy = $false
-            }
-        }
-    }
-    $ReconcileActions.Add([ordered]@{
-        action = "omniroute_start"
-        ok     = $OmniHealthy
-        detail = if ($OmniHealthy) { "http://127.0.0.1:20128/api/health ok" } else { "failed to start :20128" }
-    })
-}
-
-$OmniDbPath = Join-Path $env:USERPROFILE ".omniroute\storage.sqlite"
-$OmniAutostartVbs = Test-Path -LiteralPath (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\OmniRoute.vbs")
-$VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-# The count stays $null until it is measured, and $OmniConnUnknown says why it was not. A count
-# that cannot be read is not a zero: a checkout reached through the WSL share may hold no
-# Windows venv, and then the gate has measured nothing.
-$OmniConnActive = $null
-$OmniConnUnknown = @(
-    if (-not (Test-Path -LiteralPath $VenvPy)) { "venv_python_missing" }
-    if (-not (Test-Path -LiteralPath $OmniDbPath)) { "storage_missing" }
-) -join "+"
-if ($OmniConnUnknown -eq "") {
-    try {
-        $cntOut = & $VenvPy -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('SELECT count(*) FROM provider_connections WHERE is_active=1').fetchone()[0])" $OmniDbPath 2>$null
-        $cntExit = $LASTEXITCODE
-        $cntText = "$cntOut".Trim()
-        if ($cntExit -ne 0) {
-            $OmniConnUnknown = "count_exit_$cntExit"
-        } elseif ($cntText -notmatch '^\d+$') {
-            $OmniConnUnknown = "count_unparsable"
-        } else {
-            $OmniConnActive = [int]$cntText
-        }
-    } catch {
-        $OmniConnUnknown = "count_exception: $($_.Exception.Message)"
-    }
-}
-$OmniConnMeasured = ($null -ne $OmniConnActive)
-$OmniConnText = if ($OmniConnMeasured) { "$OmniConnActive" } else { "unknown($OmniConnUnknown)" }
-# PASS needs health ok and a measured count of 1 or more. Health ok with an unread count is a
-# blocking UNKNOWN. Health not ok, or a measured zero, is a FAIL.
-Record-Gate -Name "omniroute_local_router" `
-    -Passed ($OmniHealthy -and $OmniConnMeasured -and $OmniConnActive -ge 1) `
-    -Unknown:($OmniHealthy -and -not $OmniConnMeasured) `
-    -Detail "health=$OmniHealthy active_oauth_connections=$OmniConnText autostart_vbs=$OmniAutostartVbs" `
-    -Meta @{
-        url                       = $OmniUrl
-        healthy                   = $OmniHealthy
-        active_oauth_connections  = $OmniConnActive
-        count_unknown_reason      = $OmniConnUnknown
-        autostart_vbs_present     = $OmniAutostartVbs
-    }
-
-# 14. Orca native multi-account readiness & zero global API-key CLI override
+# 13. Orca native multi-account readiness & zero global API-key CLI override
 $OrcaAccountsOk = $false
 $ClaudeAccountsCount = 0
 $CodexAccountsCount = 0

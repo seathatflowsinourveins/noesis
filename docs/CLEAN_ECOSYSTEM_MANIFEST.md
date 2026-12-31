@@ -39,7 +39,7 @@
 
 ## 2. Hosted SOTA Portals & Paper Farm Readiness
 
-- **Hosted Local Portals (`15/15` Baseline + `3` Extended = `18` Total, incl. OmniRoute `:20128`):** The single canonical portal table and health-check matrix lives in [`POST_RESTART_RESUME_PLAYBOOK.md`](POST_RESTART_RESUME_PLAYBOOK.md) (mirrored programmatically in `LLM_HARNESS_MANIFEST.json`, gated by `local_portals_15` + `omniroute_local_router` via `just preflight` / `just resume`).
+- **Hosted Local Portals (`15/15` Baseline + `3` Extended = `18` Total, incl. OmniRoute `:20128`):** The single canonical portal table and health-check matrix lives in [`POST_RESTART_RESUME_PLAYBOOK.md`](POST_RESTART_RESUME_PLAYBOOK.md) (mirrored programmatically in `LLM_HARNESS_MANIFEST.json`, gated by `local_portals_15` and, in WSL2 only, `omniroute_local_router` via `just preflight` / `just resume`).
 
 ### 4-Account Clean-Slate Practice Plane (`Z:\sota-data\manifests`)
 
