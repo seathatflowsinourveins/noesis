@@ -408,6 +408,8 @@ def test_native_review_argv_stdin_and_refusals(repo: Path, recipe: str, model: s
         assert argv[0] == "exec" and argv[-3:] == ["review", "--base", "origin/main"]
         assert argv[argv.index("-m") + 1] == "gpt-6.3-astra"
         assert argv[argv.index("--sandbox") + 1] == "read-only"
+        assert argv[argv.index("--effort") + 1] == "xhigh"
+        assert {"--no-read-memories", "--ephemeral"} <= set(argv)
         assert {"--strict-config", "--ignore-user-config"} <= set(argv)
         disabled = {argv[i + 1] for i, a in enumerate(argv) if a == "--disable"}
         assert {"apps", "plugins", "skill_mcp_dependency_install"} <= disabled
