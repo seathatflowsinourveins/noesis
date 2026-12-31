@@ -9767,7 +9767,7 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
     frontier_line = (
         "- **Starred Frontier Alpha (`starred_frontier_landscape_manifest.json`):** "
         f"MAPIE Cov `{f_cov_str}` · skchange CPs `{f_cps}` "
-        f"· shapiq Pairs `{frontier.get('shapiq_interactions_count', 0)}` "
+        f"· SHAP Pairs `{frontier.get('shapiq_interactions_count', 0)}` "
         f"· sqlglot PIT `{bool(frontier.get('sqlglot_pit_ok', False))}` "
         f"· EdgarTools PIT `{bool(frontier.get('edgartools_pit_safe', False))}`\n"
         if frontier.get("present")

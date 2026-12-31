@@ -438,8 +438,7 @@
         "lightgbm-org/LightGBM",
         "catboost/catboost",
         "shap/shap",
-        "NorskRegnesentral/skchange",
-        "mmschlk/shapiq"
+        "NorskRegnesentral/skchange"
       ],
       "artifacts": [
         "src/tier0_sota/discovery.py"
@@ -773,7 +772,6 @@
     "L12": {
       "name": "Tabular Foundation, Time-Series Foundation, Drift & Attribution",
       "graduated_or_admitted_entries": [
-        "mmschlk/shapiq",
         "NorskRegnesentral/skchange"
       ],
       "unadmitted_watch_candidates": [
@@ -837,11 +835,9 @@
           "slug": "mmschlk/shapiq",
           "alias": "shapiq",
           "spdx": "MIT",
-          "status": "graduated",
-          "graduated_to": "L2",
-          "version": "1.8.0",
+          "status": "retired_superseded",
           "adr": "ADR-0028",
-          "trigger": "interaction Shapley attribution (GRADUATED to active L2 in ADR-0028: compute_shapiq_interactions in src/tier0_sota/discovery.py)"
+          "trigger": "a study needs Shapley interactions above order 2 or for a model without a tree explainer"
         },
         {
           "slug": "evidentlyai/evidently",
@@ -1883,13 +1879,7 @@
             "repo": "shap/shap",
             "version": "0.54.1",
             "spdx": "MIT",
-            "api": "TreeExplainer exact additivity attribution (values feed the ml4t dashboards and DuckDB tables)"
-          },
-          {
-            "repo": "mmschlk/shapiq",
-            "version": "1.8.0",
-            "spdx": "MIT",
-            "api": "k-SII order-2 interaction attribution (DuckDB interaction table)"
+            "api": "TreeExplainer exact additivity and order-2 interaction attribution (values feed the ml4t dashboards and DuckDB tables)"
           },
           {
             "repo": "caddyserver/caddy",

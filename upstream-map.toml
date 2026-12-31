@@ -182,7 +182,7 @@ rejected_overlaps = ["pandas-datareader", "yfinance", "clickhouse-local-server"]
 
 [layers.L2]
 name = "Features, Streaming Drift, Regime Change, Explainability & ML"
-winners = ["ml4t-engineer", "river", "ruptures", "stumpy-dev/stumpy", "lightgbm", "catboost", "shap", "skchange", "shapiq"]
+winners = ["ml4t-engineer", "river", "ruptures", "stumpy-dev/stumpy", "lightgbm", "catboost", "shap", "skchange"]
 rejected_overlaps = ["ta-lib", "sktime", "fingpt", "finrl", "rd-agent"]
 
 [layers.L3]
@@ -375,9 +375,9 @@ why = "Delegates prompt reflection, safety evals, MCP stdio transport, and seman
 how = "integrate"
 upstream = "polars"
 adr = "ADR-0003"
-secondary_upstreams = ["exchange_calendars", "ml4t-engineer", "river", "ruptures", "stumpy-dev/stumpy", "scipy", "lightgbm", "catboost", "shap", "fredapi", "duckdb", "sqlglot", "edgartools", "skchange", "shapiq"]
-feature = "Causal PIT (<=2026-10-15, t_ns+60s, XNYS), sqlglot AST PIT DuckDB SQL guard, offline-first edgartools SEC & FRED vintages, skchange PELT/MovingWindow/CAPA regime anomalies, Sim/Live RVOL parity (compute_causal_session_rvol_frame matching scanner.py ToD U-shape & 09:30 auction exclusion), 5-tier extreme-mover taxonomy, per-symbol microstructure min_trailing_pct, LightGBM/CatBoost/SHAP ranker & shapiq k-SII order-2 interactions"
-why = "Delegates causal data transforms, PIT SQL AST validation, SEC/FRED vintages, calendar ops, drift, changepoint/anomaly detection, motif, early-mover calibration & GBDT+SHAP/shapiq attribution to pinned upstreams"
+secondary_upstreams = ["exchange_calendars", "ml4t-engineer", "river", "ruptures", "stumpy-dev/stumpy", "scipy", "lightgbm", "catboost", "shap", "fredapi", "duckdb", "sqlglot", "edgartools", "skchange"]
+feature = "Causal PIT (<=2026-10-15, t_ns+60s, XNYS), sqlglot AST PIT DuckDB SQL guard, offline-first edgartools SEC & FRED vintages, skchange PELT/MovingWindow/CAPA regime anomalies, Sim/Live RVOL parity (compute_causal_session_rvol_frame matching scanner.py ToD U-shape & 09:30 auction exclusion), 5-tier extreme-mover taxonomy, per-symbol microstructure min_trailing_pct, LightGBM/CatBoost/SHAP ranker & SHAP order-2 interactions"
+why = "Delegates causal data transforms, PIT SQL AST validation, SEC/FRED vintages, calendar ops, drift, changepoint/anomaly detection, motif, early-mover calibration & GBDT+SHAP attribution to pinned upstreams"
 
 [files."src/tier0_sota/research.py"]
 how = "integrate"
@@ -875,7 +875,7 @@ why = "Exercises real upstream NautilusTrader v2 RiskEngine/TradingState, isolat
 how = "integrate"
 upstream = "nautilus_trader"
 adr = "ADR-0028"
-secondary_upstreams = ["hftbacktest", "polars", "duckdb", "skfolio", "ml4t-diagnostic", "edgartools", "sqlglot", "skchange", "shapiq", "mapie"]
+secondary_upstreams = ["hftbacktest", "polars", "duckdb", "skfolio", "ml4t-diagnostic", "edgartools", "sqlglot", "skchange", "shap", "mapie"]
 feature = "Pre-wall (<=2026-10-15) H109 multi-feed ADR-0028 6-gate falsification study combining NautilusTrader v2 BacktestEngine, Rust hftbacktest L1 queue markout and graduated ADR-0028 primitives"
 why = "Executes preregistered causal falsification studies directly inside verified upstream backtest, L1 markout, and statistical engines"
 
@@ -891,8 +891,8 @@ why = "Populates native NautilusTrader v2 ParquetDataCatalog and generates unmod
 how = "integrate"
 upstream = "ml4t-diagnostic"
 adr = "ADR-0016"
-secondary_upstreams = ["skfolio", "shap", "shapiq", "lightgbm", "catboost", "polars", "duckdb", "mlflow"]
-feature = "Causal pre-wall skfolio CombinatorialPurgedCV (>=16 paths) artifacts, interactive reports written by the upstreams' own functions (ml4t-diagnostic generate_backtest_tearsheet / FeatureImportanceDashboard, skfolio plot_train_test_folds / Population.plot_distribution) + DuckDB sim audit snapshot (TreeSHAP and shapiq k-SII values)"
+secondary_upstreams = ["skfolio", "shap", "lightgbm", "catboost", "polars", "duckdb", "mlflow"]
+feature = "Causal pre-wall skfolio CombinatorialPurgedCV (>=16 paths) artifacts, interactive reports written by the upstreams' own functions (ml4t-diagnostic generate_backtest_tearsheet / FeatureImportanceDashboard, skfolio plot_train_test_folds / Population.plot_distribution) + DuckDB sim audit snapshot (TreeSHAP and SHAP interaction values)"
 why = "One upstream call per report file with run data only: no figure, page, section or table composed here, and no typed-in result numbers (missing inputs stay missing)"
 
 [files."scripts/backfill_extreme_mover_lake.py"]
@@ -1113,7 +1113,7 @@ how = "integrate"
 upstream = "pyyaml"
 adr = "ADR-0057"
 secondary_upstreams = ["pytest"]
-feature = "Declarative 6-lane/65-upstream SOTA contract verifier executed in sota-eval-builder-and-lane-convergence.yml"
+feature = "Declarative 6-lane/64-upstream SOTA contract verifier executed in sota-eval-builder-and-lane-convergence.yml"
 why = "Canonical CI provenance & prohibited-legacy-model verification gate over lane_upstream_contract.json."
 
 [files."evals/mutants/gen_entry_hold.py"]

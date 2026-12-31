@@ -39,7 +39,7 @@ def test_frontier_lazy_imports_honored_adr0026() -> None:
     probe = (
         "import json, sys; "
         "import tier0_sota.discovery, tier0_sota.research; "
-        "heavy = ['doubleml', 'mapie', 'skchange', 'shapiq', 'sqlglot', 'edgar', "
+        "heavy = ['doubleml', 'mapie', 'skchange', 'sqlglot', 'edgar', "
         "'lightgbm', 'catboost', 'shap', 'skfolio']; "
         "print(json.dumps([m for m in heavy if m in sys.modules]))"
     )
@@ -218,7 +218,8 @@ def test_compute_shapiq_interactions_extracts_synergistic_pair() -> None:
     x = rng.normal(size=(160, 4))
     # Inject strong synergistic interaction between feature 0 (rvol) and feature 2 (gap_range)
     y = 0.01 + 0.002 * x[:, 0] + 0.015 * (x[:, 0] * x[:, 2]) + rng.normal(0.0, 0.001, size=160)
-    fnames = ["rvol", "vbr", "gap_range", "trf_darkpool"]
+    x = np.column_stack([x, np.zeros(160)])  # the model never uses "flat", so it has no pair
+    fnames = ["rvol", "vbr", "gap_range", "trf_darkpool", "flat"]
 
     model = lgb.LGBMRegressor(
         n_estimators=24,
@@ -235,9 +236,10 @@ def test_compute_shapiq_interactions_extracts_synergistic_pair() -> None:
     rep = disc.compute_shapiq_interactions(
         model,
         x[:120],
-        x[120:136],
+        x[120:],
         fnames,
         max_order=2,
+        max_eval_rows=16,
     )
     assert rep["index"] == "k-SII"
     assert rep["max_order"] == 2
@@ -246,7 +248,47 @@ def test_compute_shapiq_interactions_extracts_synergistic_pair() -> None:
     assert rep["top_interaction"] is not None
     assert set(rep["top_interaction"]["features"]) == {"rvol", "gap_range"}
     assert rep["top_interaction"]["mean_abs_interaction"] > 0.0
-    assert rep["shapiq_version"] != "unknown"
+    assert rep["shap_version"]
+    # What shapiq 1.9.0 gave for this model and these rows, rounded to six decimals:
+    # the mean absolute and the mean signed k-SII value of each pair.
+    from_shapiq = {
+        "rvol x gap_range": [0.002564, -0.001537],
+        "rvol x vbr": [0.001333, 0.000395],
+        "rvol x trf_darkpool": [0.000175, -0.000111],
+        "vbr x trf_darkpool": [0.0001, -0.00001],
+        "gap_range x trf_darkpool": [0.000084, -0.000028],
+        "vbr x gap_range": [0.000066, 0.000022],
+    }
+    pairs = rep["pairwise_interactions"]
+    got = {p["pair"]: [p["mean_abs_interaction"], p["mean_signed_interaction"]] for p in pairs}
+    assert list(got) == list(from_shapiq)
+    np.testing.assert_allclose(list(got.values()), list(from_shapiq.values()), rtol=0, atol=2e-6)
+    assert rep["main_effects"] == pytest.approx(
+        dict(zip(fnames, [0.001195, 0.001073, 0.001468, 0.000254, 0.0], strict=True)), abs=2e-6
+    )
+    with pytest.raises(ValueError, match="max_order=2"):
+        disc.compute_shapiq_interactions(model, x[:120], x[120:136], fnames, max_order=1)
+    with pytest.raises(ValueError, match="Feature count mismatch"):
+        disc.compute_shapiq_interactions(model, x[:120, :3], x[120:136, :3], fnames[:3])
+    native = disc.compute_shapiq_interactions(
+        model.booster_, x[:120], x[120:], fnames, max_eval_rows=16
+    )
+    assert native == rep
+
+
+def test_compute_shapiq_interactions_refuses_what_shap_gets_wrong() -> None:
+    import lightgbm as lgb
+
+    # shap 0.54.1 gives -0.25 for the row (0, 0) of this model. The right value is +0.25.
+    x = np.array([[a, b] for a in (0.0, 1.0) for b in (0.0, 1.0)] * 30)
+    options: dict[str, Any] = {"min_child_samples": 1, "n_jobs": 1, "verbosity": -1}
+    category = lgb.LGBMRegressor(n_estimators=1, num_leaves=3, learning_rate=1.0, **options)
+    category.fit(x, (1 - x[:, 0]) * (1 - x[:, 1]), categorical_feature=[0])
+    with pytest.raises(ValueError, match="category splits"):
+        disc.compute_shapiq_interactions(category, x, x[:1], ["a", "b"])
+    classes = lgb.LGBMClassifier(n_estimators=2, **options).fit(x, x[:, 0] + x[:, 1])
+    with pytest.raises(ValueError, match="one score per row"):
+        disc.compute_shapiq_interactions(classes, x, x[:1], ["a", "b"])
 
 
 def test_fit_conformal_excursion_intervals_coverage_and_hard_stop_cap() -> None:

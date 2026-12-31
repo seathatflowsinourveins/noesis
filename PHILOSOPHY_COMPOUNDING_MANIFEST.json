@@ -190,7 +190,7 @@
     "causal_pit_and_features": {
       "primary": ["polars", "duckdb", "pandera", "exchange_calendars", "sqlglot", "ml4t-engineer", "river", "ruptures", "skchange", "stumpy"],
       "fundamentals_and_macro": ["edgartools", "fredapi"],
-      "ml_and_explainability": ["lightgbm", "catboost", "shap", "shapiq", "optuna"],
+      "ml_and_explainability": ["lightgbm", "catboost", "shap", "optuna"],
       "modules": ["src/tier0_sota/discovery.py", "src/tier0_sota/definitions.py", "src/tier0_sota/live/scanner.py"]
     },
     "statistical_falsification": {
@@ -299,7 +299,6 @@
         "lightgbm",
         "catboost",
         "shap",
-        "shapiq",
         "optuna",
         "skfolio",
         "clarabel",

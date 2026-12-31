@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
+from itertools import combinations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Self, TypedDict
 from zoneinfo import ZoneInfo
@@ -3376,19 +3377,16 @@ def compute_shapiq_interactions(
     *,
     max_order: int = 2,
     max_eval_rows: int = 32,
-    index: str = "k-SII",
 ) -> dict[str, Any]:
-    """Compute k-SII Shapley feature interactions (order <= max_order) via upstream shapiq."""
-    from importlib.metadata import PackageNotFoundError
-    from importlib.metadata import version as pkg_version
+    """Compute Shapley pair interactions of a LightGBM model via shap's exact TreeExplainer.
 
-    import shapiq
+    They equal shapiq's k-SII of order 2. The model gives one score per row and has no category
+    splits. The frozen H109 pre-registration cites this name.
+    """
+    import shap
 
-    try:
-        sq_ver = pkg_version("shapiq")
-    except PackageNotFoundError:
-        sq_ver = str(getattr(shapiq, "__version__", "unknown"))
-
+    if max_order != 2:
+        raise ValueError(f"Only pair interactions (max_order=2) are supported, got {max_order}")
     fnames = [str(f) for f in feature_names]
     x_tr = np.asarray(x_train, dtype=float)
     x_ev = np.asarray(x_eval, dtype=float)
@@ -3397,59 +3395,33 @@ def compute_shapiq_interactions(
     if x_tr.shape[0] < 2 or x_ev.shape[0] < 1:
         raise ValueError("x_train requires >= 2 rows and x_eval requires >= 1 row")
     n_features = int(x_tr.shape[1])
-    if x_ev.shape[1] != n_features or len(fnames) != n_features:
+    booster = getattr(model, "booster_", model)
+    # shap does not check this: with too few columns it reads and writes outside its arrays.
+    if not x_ev.shape[1] == len(fnames) == booster.num_feature() == n_features:
         raise ValueError(
             f"Feature count mismatch: x_train={n_features}, x_eval={x_ev.shape[1]}, "
-            f"feature_names={len(fnames)}"
+            f"feature_names={len(fnames)}, model={booster.num_feature()}"
         )
+    # shap 0.54.1 misreads some category codes, for example 0.
+    if (booster.trees_to_dataframe()["decision_type"] == "==").any():
+        raise ValueError("Models with category splits are not supported")
+    if booster.num_model_per_iteration() != 1:
+        raise ValueError("Only models with one score per row are supported")
     if not (bool(np.all(np.isfinite(x_tr))) and bool(np.all(np.isfinite(x_ev)))):
         raise ValueError("x_train and x_eval must contain only finite values")
 
-    order = max(1, min(int(max_order), n_features))
     x_ev_sub = x_ev[: max(1, int(max_eval_rows))]
 
-    shapiq_mod: Any = shapiq
-    index_arg: Any = index
-    try:
-        explainer: Any = shapiq_mod.TreeExplainer(
-            model=model,
-            index=index_arg,
-            max_order=order,
-        )
-        backend = "TreeExplainer"
-    except (TypeError, ValueError):
-        explainer = shapiq_mod.TabularExplainer(
-            model=model,
-            data=x_tr,
-            index=index_arg,
-            max_order=order,
-            random_state=42,
-        )
-        backend = "TabularExplainer"
-
-    main_buckets: dict[int, list[float]] = {i: [] for i in range(n_features)}
-    pair_buckets: dict[tuple[int, int], list[float]] = {}
-    for row in x_ev_sub:
-        iv = explainer.explain(row)
-        for coalition, raw_val in iv.dict_values.items():
-            val = float(raw_val)
-            if not math.isfinite(val):
-                continue
-            if len(coalition) == 1:
-                main_buckets[int(coalition[0])].append(val)
-            elif len(coalition) == 2:
-                i0, i1 = sorted((int(coalition[0]), int(coalition[1])))
-                pair_buckets.setdefault((i0, i1), []).append(val)
-
+    values = np.asarray(shap.TreeExplainer(model).shap_interaction_values(x_ev_sub), dtype=float)
     main_effects = {
-        fnames[i]: round(float(np.mean(np.abs(vals))), 6) if vals else 0.0
-        for i, vals in sorted(main_buckets.items())
+        name: round(float(np.mean(np.abs(values[:, i, i]))), 6) for i, name in enumerate(fnames)
     }
     pairwise_interactions: list[dict[str, Any]] = []
-    for (i0, i1), vals in pair_buckets.items():
-        if not vals:
+    for i0, i1 in combinations(range(n_features), 2):
+        # shap puts one half of a pair's interaction in (i0, i1) and the other half in (i1, i0).
+        arr_v = values[:, i0, i1] + values[:, i1, i0]
+        if not np.any(arr_v):
             continue
-        arr_v = np.asarray(vals, dtype=float)
         pairwise_interactions.append(
             {
                 "features": [fnames[i0], fnames[i1]],
@@ -3461,15 +3433,15 @@ def compute_shapiq_interactions(
     pairwise_interactions.sort(key=lambda r: (-float(r["mean_abs_interaction"]), str(r["pair"])))
 
     return {
-        "index": index,
-        "max_order": order,
-        "explainer_backend": backend,
+        "index": "k-SII",
+        "max_order": 2,
+        "explainer_backend": "TreeExplainer",
         "n_features": n_features,
         "n_eval_rows": int(x_ev_sub.shape[0]),
         "main_effects": main_effects,
         "pairwise_interactions": pairwise_interactions,
         "top_interaction": pairwise_interactions[0] if pairwise_interactions else None,
-        "shapiq_version": sq_ver,
+        "shap_version": shap.__version__,
     }
 
 
