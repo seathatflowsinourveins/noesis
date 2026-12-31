@@ -31,9 +31,16 @@ from tier0_sota.catalysts import (
 from tier0_sota.discovery import (
     DEFAULT_MARKET_DATA_ROOT,
     DISCOVERY_WALL_ISO,
+    PreWallViolationError,
     get_xnys_calendar,
 )
-from tier0_sota.provenance import PREWALL_FIT_MAX_DATE, PREWALL_FIT_MAX_UTC_NS, PREWALL_MAX_DATE
+from tier0_sota.provenance import (
+    EDGAR_POPULATION_V2_SCHEMA,
+    PREWALL_FIT_MAX_DATE,
+    PREWALL_FIT_MAX_UTC_NS,
+    PREWALL_MAX_DATE,
+    EdgarFilingPopulationV2,
+)
 
 # ---------------------------------------------------------------------------
 # Stockbee EP Rubrics & SEC / FDA Taxonomies
@@ -690,7 +697,8 @@ def _ipo_events(tables: dict[str, pl.DataFrame], as_of_ns: int) -> list[Catalyst
         if sym in withdrawn_symbols:
             continue
         accepted_ns = rec["_accepted_ns"]
-        acc_dt = _ns_to_utc_dt(accepted_ns)
+        public_ns = rec.get("_public_ns")
+        public_dt = _ns_to_utc_dt(accepted_ns if public_ns is None else public_ns)
         known_ns = rec["known_at_ns"]
         ev_id = f"EVT_IPO_SEC_{sym}_{_slug(form_val)}_{filed_str}"
         events_by_id[ev_id] = CatalystEventV1(
@@ -700,10 +708,10 @@ def _ipo_events(tables: dict[str, pl.DataFrame], as_of_ns: int) -> list[Catalyst
             category=CatalystCategory.IPO_SCHEDULE,
             sub_type=f"IPO_FILING_{_slug(form_val)}",
             title=f"{sym} SEC IPO Filing {form_val} ({filed_str})",
-            scheduled_date_utc=acc_dt,
+            scheduled_date_utc=public_dt,
             known_at_ns=known_ns,
-            event_window_start_utc=acc_dt,
-            event_window_end_utc=acc_dt + timedelta(hours=8),
+            event_window_start_utc=public_dt,
+            event_window_end_utc=public_dt + timedelta(hours=8),
             direction=CatalystDirection.LONG
             if form_val in {"424B4", "EFFECT"}
             else CatalystDirection.NEUTRAL,
@@ -869,7 +877,16 @@ _REQUIRED = {
     "alfred_macro_vintages": "series_id vintage_date observation_date value",
     "ohlcv": "symbol date open high low close volume",
 }
-_CLOCKS = ("known_at_ns", "accepted", "accepted_at_utc")
+# `disseminated_at_utc` is the instant EDGAR made a filing public. SEC withholds most submissions
+# begun after 17:30 ET until the next business day, so acceptance alone can be hours too early:
+# https://www.sec.gov/submit-filings/filer-support-resources/how-do-i-guides/determine-status-my-filing
+# A schedule from a feed without this column still uses acceptance, but such a feed cannot produce
+# the filing population that causal promotion evidence needs (`build_edgar_filing_population`).
+# In a feed that has it, every clock must name its time zone, repeated acceptance columns must agree
+# and no filing date or filing time may follow the release: otherwise the schedule and the
+# population could date the same filing differently.
+_ACCEPTANCE_COPIES = ("accepted_at_utc", "acceptanceDateTime")
+_CLOCKS = ("known_at_ns", "accepted", *_ACCEPTANCE_COPIES, "disseminated_at_utc")
 _PLANS = ("target_date_utc", "scheduled_date_utc")
 _IPO_DATES = ("debut_date", "lockup_expiry_date")
 _DAYS = ("filed", "filing_date", "date", "observation_date", "vintage_date", *_IPO_DATES)
@@ -900,6 +917,17 @@ _NUMBERS = {
 _FLAGS = {"withdrawn", "binary_risk_flag"}
 
 
+def _lossless_cik(raw: pl.Expr, dtype: pl.DataType) -> pl.Expr:
+    """A CIK is a positive number of at most ten digits. Nothing is rounded or cast into one."""
+    if dtype == pl.String:
+        raw = pl.when(raw.str.contains(r"^[0-9]{1,10}$")).then(raw)
+    cik = raw.cast(pl.Int64, strict=False)
+    valid = cik.is_between(1, 9_999_999_999)
+    if dtype.is_float():
+        valid &= raw == cik
+    return pl.when(valid).then(cik)
+
+
 def _typed_inputs(lf: pl.LazyFrame, source: str, schema: pl.Schema) -> pl.LazyFrame:
     """Convert only the fields used by this source. Time fields need the original precision."""
     fields = set(_REQUIRED[source].split()) | set(_OPTIONAL.get(source, "").split())
@@ -921,7 +949,9 @@ def _typed_inputs(lf: pl.LazyFrame, source: str, schema: pl.Schema) -> pl.LazyFr
             elif dtype == pl.String:
                 raw = raw.str.strip_chars()
             if name in _INTS:
-                columns[name] = raw.cast(pl.Int64, strict=False)
+                columns[name] = (
+                    _lossless_cik(raw, dtype) if name == "cik" else raw.cast(pl.Int64, strict=False)
+                )
                 if name == "cik":
                     columns["_cik_error"] = pl.when(
                         raw.is_not_null() & columns[name].is_null()
@@ -958,7 +988,8 @@ def _schema_problem(source: str, schema: pl.Schema) -> str | None:
         elif name in (*_CLOCKS, *_DAYS, *_PLANS):
             if dtype.is_integer() and name in (
                 "accepted",
-                "accepted_at_utc",
+                *_ACCEPTANCE_COPIES,
+                "disseminated_at_utc",
                 "date",
                 "filed",
                 "observation_date",
@@ -974,8 +1005,13 @@ def _schema_problem(source: str, schema: pl.Schema) -> str | None:
     return None
 
 
-def _instant(name: str, dtype: pl.DataType) -> pl.Expr:
-    return _polars_sec_accepted_utc_expr(dtype, allow_naive_utc=True, column=name).dt.epoch("ns")
+def _instant(name: str, dtype: pl.DataType, *, zoned: bool = False) -> pl.Expr:
+    """Parse one instant. `zoned` refuses values whose time zone would have to be assumed."""
+    ns = _polars_sec_accepted_utc_expr(dtype, allow_naive_utc=not zoned, column=name).dt.epoch("ns")
+    # SEC documents its 14-digit acceptance stamp as Eastern time, but no such form for release.
+    if zoned and name == "disseminated_at_utc" and dtype == pl.String:
+        ns = pl.when(~pl.col(name).str.strip_chars().str.contains(_PL_SEC14_RE)).then(ns)
+    return ns
 
 
 def _day(name: str, dtype: pl.DataType, ns: pl.Expr) -> pl.Expr:
@@ -991,10 +1027,32 @@ def _day(name: str, dtype: pl.DataType, ns: pl.Expr) -> pl.Expr:
     return day
 
 
+def _filed_after(name: str, dtype: pl.DataType, public_ns: pl.Expr) -> pl.Expr:
+    """Whether a filing date or time contradicts the release; null when it cannot be read.
+
+    The schedule hides a row until its filing time, so a time after the release would show the
+    filing later than the knowledge clock says. A time of day without a zone cannot be compared
+    with the release at all. Midnight without a zone is how a plain date is often stored.
+    """
+    if dtype.is_integer():  # Integer filing dates are epoch days.
+        observed = zoned = pl.lit(None, dtype=pl.Int64)
+    else:
+        observed, zoned = (_instant(name, dtype, zoned=named) for named in (False, True))
+    public_day = pl.from_epoch(public_ns, time_unit="ns").dt.date()
+    return (
+        (_day(name, dtype, observed) > public_day)
+        | (observed > public_ns).fill_null(False)
+        | (zoned.is_null() & (observed % 86_400_000_000_000 != 0)).fill_null(False)
+    )
+
+
 def _schedule_rows(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> pl.LazyFrame:
     """Filter evidence before classifying unreadable rows. Plans can outlive the fit period."""
     schema = lf.collect_schema()
     clocks: list[pl.Expr] = []
+    accepted_ns: pl.Expr | None = None
+    public_ns: pl.Expr | None = None
+    zoned = "disseminated_at_utc" in schema
     errors: list[pl.Expr] = []
     normalized: dict[str, pl.Expr] = {}
     for name in (*_CLOCKS, *_DAYS, *_PLANS):
@@ -1010,16 +1068,16 @@ def _schedule_rows(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> p
         elif dtype.is_integer() and name not in _CLOCKS:
             ns = pl.lit(None, dtype=pl.Int64)
         else:
-            ns = _instant(name, dtype)
+            ns = _instant(name, dtype, zoned=zoned and name in _CLOCKS)
         if dtype == pl.String:
             alias = f"_parsed_{name}"
             lf = lf.with_columns(ns.alias(alias))
             ns = pl.col(alias)
-        # ISO text cannot substitute for the required integer clock, but it can
-        # still identify a sealed row that must never enter the error count.
+        # ISO text cannot substitute for the required integer clock, nor a naive time for a
+        # zoned one, but both can still identify a sealed row that must never enter the error count.
         observed = (
             pl.coalesce(ns, _instant(name, dtype))
-            if name == "known_at_ns" and dtype == pl.String
+            if (name == "known_at_ns" and dtype == pl.String) or (zoned and name in _CLOCKS)
             else ns
         )
         day = _day(name, dtype, observed)
@@ -1048,13 +1106,23 @@ def _schedule_rows(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> p
                 clocks.append(ns)
                 bad = ns.is_null()
                 if name == "accepted":
-                    normalized["_accepted_ns"] = ns
-                if name == "accepted_at_utc":
+                    normalized["_accepted_ns"] = accepted_ns = ns
+                if name in _ACCEPTANCE_COPIES:
                     bad &= present
+                    if zoned and accepted_ns is not None:
+                        bad |= ns != accepted_ns
+                if name == "disseminated_at_utc":
+                    # A feed that observes dissemination must have it for every row. A filing
+                    # cannot become public before EDGAR accepted it.
+                    normalized["_public_ns"] = public_ns = ns
+                    if accepted_ns is not None:
+                        bad |= ns < accepted_ns
             else:
                 bad = day.is_null()
                 if name in ("filed", "filing_date"):
                     bad &= present
+                if public_ns is not None:
+                    bad |= _filed_after(name, dtype, public_ns)
                 # Preserve filing labels and main's treatment of integer bars.
                 if name != "filed" and not (name == "date" and dtype.is_integer()):
                     normalized[name] = day
@@ -1113,13 +1181,17 @@ def _ipo_plans(lf: pl.LazyFrame, default_lockup_days: int) -> pl.LazyFrame:
     )
 
 
-def _scan_filings(lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool) -> pl.LazyFrame:
+def _scan_filings(
+    lf: pl.LazyFrame, as_of_ns: int, prewall_enforced: bool, *, all_forms: bool = False
+) -> pl.LazyFrame:
     schema = lf.collect_schema()
     lf = lf.with_columns(
         form=pl.col("form").str.strip_chars().str.to_uppercase(),
         items=pl.col("items") if schema.get("items") == pl.String else pl.lit(None, pl.String),
         filed=pl.col("filed") if "filed" in schema else pl.lit(""),
-    ).filter(pl.col("form").is_in(sorted(_EXPANDED_SEC_FORMS)))
+    )
+    if not all_forms:
+        lf = lf.filter(pl.col("form").is_in(sorted(_EXPANDED_SEC_FORMS)))
     lf = _schedule_rows(lf, as_of_ns, prewall_enforced)
     valid_items = pl.col("items").str.contains(
         r"^[\s,]*[1-9]\.[0-9]{2}(?:\s*,[\s,]*[1-9]\.[0-9]{2})*[\s,]*$"
@@ -1244,6 +1316,135 @@ def _read_tables(
     return tables, counts
 
 
+def build_edgar_filing_population(
+    sec_filings: Path | pl.DataFrame,
+    *,
+    issuers: Mapping[str, int | None],
+    universe_sha256: str,
+    window_start_ns: int,
+    window_end_ns: int,
+) -> dict[str, Any]:
+    """List every raw EDGAR filing of the universe's issuers that became public in a FIT window.
+
+    The result is what an independent custodian seals; causal reconciliation compares decisions
+    with it. Rows are read exactly as the catalyst schedule reads them, but no form filter applies
+    and one filing that the schedule would drop, date differently or see in two versions refuses
+    the whole population, because its completeness could no longer be shown. A filing date is not a
+    clock: both `accepted` and the observed `disseminated_at_utc` are required.
+
+    Rows released after the window are removed first, by their clocks alone, so nothing else in a
+    sealed row can change this result. A row without a usable release time is removed only if it
+    was accepted after the window; otherwise it might belong inside, and it refuses the population.
+    Rows released before the window are removed too when every clock they have agrees with that, but
+    a filing inside the window may not have such an earlier copy, whichever registrant lists it.
+    """
+    if not all(type(bound) is int and bound > 0 for bound in (window_start_ns, window_end_ns)):
+        raise ValueError(
+            "EDGAR population bounds must be positive integers, got "
+            f"{window_start_ns!r}, {window_end_ns!r}"
+        )
+    if window_end_ns > PREWALL_FIT_MAX_UTC_NS:
+        raise PreWallViolationError(
+            f"EDGAR population window_end_ns ({window_end_ns}) reads past the FIT window "
+            f"({PREWALL_FIT_MAX_UTC_NS})"
+        )
+    lf = (
+        sec_filings.lazy()
+        if isinstance(sec_filings, pl.DataFrame)
+        else pl.scan_parquet(sec_filings)
+    )
+    schema = lf.collect_schema()
+    accession = "accession_number" if "accession_number" in schema else "accession_no"
+    needed = ("cik", "form", "items", accession, "accepted", "disseminated_at_utc")
+    if missing := [name for name in needed if name not in schema]:
+        raise ValueError(f"EDGAR population needs column(s) {missing}")
+    if problem := _schema_problem("sec_filings", schema):
+        raise ValueError(f"EDGAR population cannot read column {problem!r} ({schema[problem]})")
+
+    released, accepted = pl.col("_released"), pl.col("_accepted")
+    settled = [released < window_start_ns, accepted <= released]
+    for name, dtype in schema.items():
+        if name == "known_at_ns":
+            settled.append(_known_ns(dtype) < window_start_ns)
+        elif name in _ACCEPTANCE_COPIES:
+            blank = pl.col(name).is_null()
+            if dtype == pl.String:
+                blank |= pl.col(name).str.strip_chars() == ""
+            settled.append(blank | (_instant(name, dtype, zoned=True) == accepted))
+        elif name in _DAYS and name not in _IPO_DATES:
+            settled.append(~_filed_after(name, dtype, released).fill_null(False))
+    lf = lf.with_columns(
+        _released=_instant("disseminated_at_utc", schema["disseminated_at_utc"], zoned=True),
+        _accepted=_instant("accepted", schema["accepted"], zoned=True),
+    ).with_columns(
+        _after_window=(pl.coalesce(released, accepted) > window_end_ns).fill_null(False),
+        _before_window=pl.all_horizontal(settled).fill_null(False),
+    )
+    after_window, before_window = pl.col("_after_window"), pl.col("_before_window")
+    ciks = sorted({cik for cik in issuers.values() if cik is not None})
+    in_universe = pl.col("cik").is_in(ciks)
+    number = pl.col(accession).cast(pl.String).str.strip_chars()
+    earlier = lf.filter(before_window).select(accession_number=number)
+    typed = _typed_inputs(lf.filter(~after_window & ~before_window), "sec_filings", schema)
+    ours = typed.filter(in_universe)
+    # A submission can also list registrants outside the universe. Their copies are evidence about
+    # the same submission, so they are read and compared, although they are not sealed.
+    others = typed.filter(~in_universe).join(ours.select(accession), on=number, how="semi")
+    copies = pl.concat([ours, others])
+    scanned = _scan_filings(copies, window_end_ns, True, all_forms=True).with_columns(
+        accession_number=pl.col("accession_number").str.strip_chars(),
+        items=pl.col("items").str.extract_all(r"[^\s,]+").list.unique().list.sort().list.join(","),
+    )
+    unknown_cik, n_copies, rows, released_earlier = pl.collect_all(
+        [typed.select(pl.col("cik").is_null().sum()), copies.select(pl.len()), scanned, earlier]
+    )
+    usable = rows.filter(
+        pl.col("_bad_column").is_null()
+        & (pl.col("accession_number").fill_null("") != "")
+        & (pl.col("form").fill_null("") != "")
+        # Any other clock after the release is an instant the schedule would have waited for.
+        & (pl.col("known_at_ns") == pl.col("_public_ns"))
+    )
+    # The reader leaves out rows whose clocks disagree about the window, so count from its input.
+    if n_bad := unknown_cik.item() + n_copies.item() - usable.height:
+        raise ValueError(
+            f"{n_bad} EDGAR filing(s) lack an identity, valid items or a usable "
+            "acceptance/dissemination clock, so the population cannot be sealed as complete"
+        )
+    # One accession is one submission. Compare whole copies before any column is dropped.
+    submission = ("accession_number", "form", "items", "filed", "_accepted_ns", "_public_ns")
+    numbers = usable.select(submission).unique()["accession_number"]
+    disputed = numbers.is_duplicated() | numbers.is_in(
+        released_earlier["accession_number"].implode()
+    )
+    if conflicts := sorted(numbers.filter(disputed).unique()):
+        raise ValueError(f"EDGAR filing(s) have conflicting copies: {conflicts[:5]}")
+    filings = (
+        usable.filter(in_universe & pl.col("_public_ns").is_between(window_start_ns, window_end_ns))
+        .select(
+            "accession_number",
+            "cik",
+            "items",
+            form_type="form",
+            accepted_at_ns="_accepted_ns",
+            disseminated_at_ns="_public_ns",
+        )
+        .unique()
+        .sort("disseminated_at_ns", "accession_number", "cik")
+    )
+    return EdgarFilingPopulationV2.model_validate(
+        {
+            "schema_version": EDGAR_POPULATION_V2_SCHEMA,
+            "window": "FIT",
+            "universe_sha256": universe_sha256,
+            "window_start_ns": window_start_ns,
+            "window_end_ns": window_end_ns,
+            "issuers": dict(issuers),
+            "filings": filings.to_dicts(),
+        }
+    ).model_dump(mode="json")
+
+
 def load_sec_catalyst_schedule(
     *,
     sec_filings_path: Path | None = None,
@@ -1304,20 +1505,21 @@ def _sec_events(
     if want_syms is not None:
         sym_lf = sym_lf.filter(pl.col("symbol").is_in(sorted(want_syms)))
     fil_lf = tables["sec_filings"].lazy()
+    observed = "_public_ns" in tables["sec_filings"].columns
+    # A filing date bounds acceptance, not release: a filing can become public days after it.
     min_filed_iso = (
         (as_of_dt - timedelta(days=max(1, int(lookback_days)) + 2)).date().isoformat()
-        if lookback_days is not None
+        if lookback_days is not None and not observed
         else None
     )
     if min_filed_iso is not None:
         fil_lf = fil_lf.filter((pl.col("filed") == "") | (pl.col("filed") >= min_filed_iso))
     if min_known_ns is not None:
-        fil_lf = fil_lf.filter(pl.col("_accepted_ns") >= min_known_ns)
-    joined = (
-        fil_lf.join(sym_lf, on="cik", how="inner")
-        .sort(["symbol", "form", "filed", "_accepted_ns", "items"])
-        .collect()
-    )
+        fil_lf = fil_lf.filter(pl.col("_public_ns" if observed else "_accepted_ns") >= min_known_ns)
+    order = ["symbol", "form", "filed", "_accepted_ns", "items"]
+    if "file_number" in tables["sec_filings"].columns:
+        order.append("file_number")  # Copies of one submission always leave the same one behind.
+    joined = fil_lf.join(sym_lf, on="cik", how="inner").sort(order).collect()
     citation = _citation_for_sec(as_of_dt)
 
     events_by_id: dict[str, CatalystEventV1] = {}
@@ -1325,6 +1527,8 @@ def _sec_events(
         accepted_ns = row["_accepted_ns"]
         known_ns = row["known_at_ns"]
         acc_dt = _ns_to_utc_dt(accepted_ns)
+        public_ns = row.get("_public_ns")
+        public_dt = acc_dt if public_ns is None else _ns_to_utc_dt(public_ns)
         sym = row["symbol"].strip().upper()
         form = row["form"].strip().upper()
         filed = (row["filed"] or acc_dt.date().isoformat()).strip()
@@ -1396,7 +1600,9 @@ def _sec_events(
         suffix_parts.append(str(accepted_ns))
         if items_norm:
             suffix_parts.append(_slug("_".join(items_norm)))
-        if file_no:
+        # One submission can carry several file numbers. They tell filings apart only when there is
+        # no accession number to do it.
+        if file_no and not acc_no:
             suffix_parts.append(_slug(file_no))
         uniq_suffix = "_".join(suffix_parts)
         ev_id = f"EVT_SEC_{sym}_{_slug(form)}_{filed}_{uniq_suffix}"
@@ -1407,10 +1613,10 @@ def _sec_events(
             category=CatalystCategory.SEC_FILING,
             sub_type=f"SEC_{_slug(form)}",
             title=f"{sym} SEC Form {form} ({filed})",
-            scheduled_date_utc=acc_dt,
+            scheduled_date_utc=public_dt,
             known_at_ns=known_ns,
-            event_window_start_utc=acc_dt,
-            event_window_end_utc=acc_dt + timedelta(hours=8),
+            event_window_start_utc=public_dt,
+            event_window_end_utc=public_dt + timedelta(hours=8),
             direction=direction,
             impact_score=score,
             binary_risk_flag=binary,
@@ -1424,6 +1630,7 @@ def _sec_events(
                 "file_number": file_no,
                 "sic": row.get("sic") or "",
                 "exchange": row.get("exchange") or "",
+                **({} if public_ns is None else {"disseminated": _ns_to_utc_iso_exact(public_ns)}),
             },
             citation=citation,
         )
@@ -2070,6 +2277,7 @@ __all__ = [
     "EP_CATALYST_BASE_SCORES",
     "EP_TYPE_BY_CATALYST",
     "FeedSchedule",
+    "build_edgar_filing_population",
     "load_fda_catalyst_schedule",
     "load_ipo_schedule",
     "load_macro_incentive_schedule",

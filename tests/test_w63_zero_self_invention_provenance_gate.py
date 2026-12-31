@@ -1207,6 +1207,37 @@ def validate_pr_review_ecosystem_firewall(
     return errors
 
 
+def _assert_causal_validation_uses_upstream_splitters(upstream_doc: dict[str, Any]) -> None:
+    """Both validation stages call unmodified skfolio splitters; no local splitter exists."""
+    from skfolio.model_selection import CombinatorialPurgedCV, WalkForward
+
+    from tier0_sota import research
+
+    _require(type(research._cpcv()) is CombinatorialPurgedCV, "CPCV must be the skfolio class")
+    imported: set[str] = set()
+    for rel in ("src/tier0_sota/research.py", "src/tier0_sota/provenance.py"):
+        entry = upstream_doc["files"][rel]
+        _require(
+            "skfolio" in (entry["upstream"], *entry["secondary_upstreams"]),
+            f"{rel} must declare skfolio provenance",
+        )
+        for node in ast.walk(ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom) and node.module == "skfolio.model_selection":
+                imported.update(alias.name for alias in node.names)
+            if isinstance(node, ast.ClassDef):
+                bases = {ast.unparse(base).rsplit(".", 1)[-1] for base in node.bases}
+                methods = {n.name for n in node.body if isinstance(n, ast.FunctionDef)}
+                _require(
+                    not (methods & {"split", "get_n_splits"})
+                    and not (bases & {CombinatorialPurgedCV.__name__, WalkForward.__name__}),
+                    f"{rel}:{node.lineno} wraps or reimplements an upstream splitter",
+                )
+    _require(
+        imported >= {CombinatorialPurgedCV.__name__, WalkForward.__name__},
+        f"Both skfolio splitters must be imported directly, found {sorted(imported)}",
+    )
+
+
 def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     """Positive gate: 100% of tracked src/evals/scripts/pine files are mapped with valid ADRs."""
     upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
@@ -1246,6 +1277,7 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
 
     cov_errors = validate_provenance_coverage(tracked_files, upstream_doc, valid_adrs)
     _require(cov_errors == [], f"Provenance coverage failures: {cov_errors}")
+    _assert_causal_validation_uses_upstream_splitters(upstream_doc)
 
     base_debt_register = _load_base_debt_register(REPO_ROOT)
     _require(
