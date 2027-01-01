@@ -48,6 +48,7 @@ from tier0_sota.engine import (
     EXECUTION_VENUE_PROFILES,
     EXIT_TAG,
     IBKR_OUTSIDE_RTH_TAG,
+    POOLED_TRAILING_SCHEDULES,
     SESSION_PROTECTION_24X5,
     SIP_23X5_CUTOVER_DATE,
     VENUE_XNAS,
@@ -285,6 +286,25 @@ def test_24x5_session_protection_and_4tier_progressive_trailing() -> None:
         )
         == s4
     )
+
+
+@pytest.mark.parametrize("schedule", ["baseline", "tight_near_lossless"])
+def test_premarket_gain_of_55_bps_moves_the_stop_to_break_even(schedule: str) -> None:
+    prof = get_session_protection_profile("PRE_MARKET", POOLED_TRAILING_SCHEDULES[schedule])
+    entry = Decimal("100.00")
+    init_s = compute_capped_stop_price(entry, "LONG", max_loss_pct=prof.initial_max_loss_pct)
+    stop, tier, _ = compute_progressive_trailing_stop(
+        entry_price=entry,
+        side="LONG",
+        favorable_extreme=Decimal("100.55"),
+        current_stop=init_s,
+        profile=prof,
+        natr_pct=Decimal("0.015"),
+        initial_stop=init_s,
+    )
+    assert init_s < entry
+    assert tier >= 1
+    assert stop >= entry
 
 
 def test_nautilus_backtest_4tier_reentry_and_autoreverse() -> None:

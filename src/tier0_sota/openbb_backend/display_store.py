@@ -81,7 +81,7 @@ def listings() -> tuple[dict[str, str], str]:
     if not lines or not lines[-1].startswith("File Creation Time:"):
         raise ValueError("undated listing")
     created = lines[-1].split("|")[0].removeprefix("File Creation Time:").strip()
-    stamp = datetime.strptime(created.replace(":", ""), "%m%d%Y%H%M")
+    stamp = datetime.strptime(created.replace(":", ""), "%m%d%Y%H%M")  # noqa: DTZ007 (date only)
     types = {}
     for row in csv.DictReader(lines[:-1], delimiter="|"):
         if row["Test Issue"] != "N" or row["Nasdaq Traded"] != "Y":

@@ -521,7 +521,9 @@
         "evals/__init__.py",
         "evals/advisory_contract.py",
         "evals/banked_api_pool_ledger.py",
-        "evals/banked_api_sota/**",
+        "evals/banked_api_sota/README.md",
+        "evals/banked_api_sota/__init__.py",
+        "evals/banked_api_sota/workloads.json",
         "evals/catalyst_research_eval.py",
         "evals/decimal_meter.py",
         "evals/dspy_self_reflect.py",
@@ -529,7 +531,6 @@
         "evals/entry_hold.qnt",
         "evals/formal_risk_z3.py",
         "evals/genai_meter_receipt.py",
-        "evals/jev_decision_engine.py",
         "evals/live_promotion.qnt",
         "evals/mutants/**",
         "evals/pit_seal.py",
@@ -1017,15 +1018,6 @@
           "upstream_map_layer": "L2",
           "parity_source": "uv_lock",
           "native_workflow": "TreeSHAP attribution over prewall FIT cohorts"
-        },
-        {
-          "name": "shapiq",
-          "package": "shapiq",
-          "pinned_version": "1.9.0",
-          "upstream_repo_url": "https://github.com/mmschlk/shapiq",
-          "upstream_map_layer": "L2",
-          "parity_source": "uv_lock",
-          "native_workflow": "k-SII order-2 interaction importance diagnostics"
         }
       ],
       "required_native_review_rubric": [

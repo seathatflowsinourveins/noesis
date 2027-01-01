@@ -23,7 +23,7 @@ just check           # ruff, ty, deptry, import-linter, ast-grep, sync_manifest,
 just docs-build      # uv run --no-sync zensical build --clean --strict
 just preflight       # Workstation/portal/Orca preflight -> manifest
 just resume          # Reconcile WSL2 systemd + Docker + preflight post-restart
-just reflect         # Dual-Flywheel self-reflection (Nautilus+Optuna+MLflow+Inspect+DSPy+XERJ)
+just reflect         # Dual-Flywheel self-reflection (Nautilus+Optuna+MLflow+Inspect+XERJ)
 just account-status  # Read-only Orca native Claude/Codex OAuth headroom check
 ```
 

@@ -238,9 +238,6 @@ DEFAULT_PERSYMBOL_MTF_PLAYBACK_MANIFEST = (
 )
 DEFAULT_MULTI_INTERVAL_MANIFEST_FILENAME = "multi_interval_sota_decision_manifest.json"
 DEFAULT_GRAND_MARKET_RANKING_FILENAME = "grand_market_ranking_manifest.json"
-DEFAULT_GRAND_REVERSAL_PLAYBACK_STUDY = (
-    disc.DEFAULT_DATA_ROOT / "manifests" / "grand_reversal_playback_study.json"
-)
 GRAND_MARKET_RANKING_SCHEMA_VERSION = "tier0.grand-market-ranking.v1"
 RISK_KERNEL_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 MTF_INTERVALS: tuple[tuple[str, str, int], ...] = (
@@ -2611,42 +2608,6 @@ def _detect_technical_breakout_leader(
         and last_close <= last_open
         and (last_close <= prior_low or last_close < or_low or range_exp)
     )
-
-
-def _classify_potential_category(
-    *,
-    symbol: str,
-    is_ext: bool,
-    is_tech_breakout_leader: bool,
-    vol_buildup_ratio: float,
-    rvol_normalized: float,
-    lit_iso_sweep_ratio: float | None,
-    trf_val: float | None,
-    trf_block_ratio: float | None,
-    hidden_volume_ratio: float,
-    uoa_active: bool,
-) -> str:
-    """Classify each ranked mover into a deterministic early-find potential category."""
-    if is_ext:
-        return "EXTREME_READY"
-    if symbol in INVERSE_ETF_ANNUAL_EXPENSE_RATES:
-        return "CRASH_HEDGE_INVERSE"
-    if (
-        vol_buildup_ratio >= 2.0
-        or rvol_normalized >= 2.5
-        or (lit_iso_sweep_ratio is not None and lit_iso_sweep_ratio >= 0.25)
-    ):
-        return "SUDDEN_VOLUME_SURGE"
-    if (
-        uoa_active
-        or (trf_val is not None and trf_val >= 0.35)
-        or (trf_block_ratio is not None and trf_block_ratio >= 0.15)
-        or hidden_volume_ratio >= 1.5
-    ):
-        return "UV_DARKPOOL_OPRA_BUILDUP"
-    if is_tech_breakout_leader:
-        return "TECHNICAL_BREAKOUT_LEADER"
-    return "PINNED_STANDBY"
 
 
 def _classify_calibrated_category(
@@ -6178,9 +6139,7 @@ def compute_first_hint_unusual_volume_movers(
             )
         )
         row_sess = str(row.get("session") or "RTH")
-        early_bp = _build_volume_breakpoint_payload(
-            row, active_session=row_sess, chg=chg, thresholds=None
-        )
+        early_bp = _build_volume_breakpoint_payload(row, active_session=row_sess, chg=chg)
         is_rocket = _is_early_momentum_rocket(
             row,
             px=px,
@@ -11298,94 +11257,6 @@ def _bars_seq_to_polars_1m(symbol: str, bars: Sequence[Any]) -> tuple[pl.DataFra
     return pl.DataFrame(rows), bool(max_close_ns <= disc.DISCOVERY_WALL_UTC_NS)
 
 
-GRAND_REVERSAL_PLAYBACK_THRESHOLDS_PROVENANCE: Final[str] = PLAYBACK_PROVENANCE_FROZEN_PREWALL
-
-
-def load_grand_reversal_playback_thresholds(
-    manifest_path: Path | None = None,
-) -> dict[str, float]:
-    """Load PIT-safe (<= 2026-10-15) calibrated thresholds with frozen pre-wall defaults.
-
-    Provenance is `GRAND_REVERSAL_PLAYBACK_THRESHOLDS_PROVENANCE`
-    (`FROZEN_PREWALL_ADR0040_0044`): these legacy <= 2026-10-15 thresholds are never strict FIT.
-    """
-    defaults: dict[str, float] = {
-        "pm_bar_vol_ratio_min": 3.0,
-        "pm_tod_rvol_min": 2.0,
-        "pm_vol_zscore_min": 2.5,
-        "rth_bar_vol_ratio_min": 2.5,
-        "rth_tod_rvol_min": 1.5,
-        "rth_vol_zscore_min": 2.0,
-        "climax_vol_ratio_min": 3.5,
-        "min_wick_rejection": 0.35,
-        "min_extension_natr": 2.0,
-        "k_prior": 15.0,
-        "min_events": 8.0,
-        "max_leverage_confidence_min": 80.0,
-        "max_leverage_quality_min": 82.0,
-    }
-    path = manifest_path if manifest_path is not None else DEFAULT_GRAND_REVERSAL_PLAYBACK_STUDY
-    if not path.is_file():
-        return defaults
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return defaults
-    if not isinstance(doc, Mapping):
-        return defaults
-    wall_raw = str(doc.get("prewall_cutoff_iso") or doc.get("prewall_wall_date") or "").strip()
-    if not (_ISO_DATE_RE.match(wall_raw) and wall_raw <= PREWALL_PIT_WALL_DATE):
-        return defaults
-    cal = doc.get("calibrated_thresholds") or doc.get("calibrated_recommendations")
-    if not isinstance(cal, Mapping):
-        return defaults
-    pm = cal.get("early_breakpoint_pre_market") or cal.get("early_ignition_pre_market")
-    if isinstance(pm, Mapping):
-        if (v := _safe_finite(pm.get("bar_vol_ratio_min"))) is not None and v > 0.0:
-            defaults["pm_bar_vol_ratio_min"] = v
-        if (v := _safe_finite(pm.get("tod_rvol_min"))) is not None and v > 0.0:
-            defaults["pm_tod_rvol_min"] = v
-        if (v := _safe_finite(pm.get("vol_zscore_min"))) is not None and v > 0.0:
-            defaults["pm_vol_zscore_min"] = v
-    rth = cal.get("early_breakpoint_early_rth") or cal.get("early_ignition_early_rth")
-    if isinstance(rth, Mapping):
-        if (v := _safe_finite(rth.get("bar_vol_ratio_min"))) is not None and v > 0.0:
-            defaults["rth_bar_vol_ratio_min"] = v
-        if (v := _safe_finite(rth.get("tod_rvol_min"))) is not None and v > 0.0:
-            defaults["rth_tod_rvol_min"] = v
-        if (v := _safe_finite(rth.get("vol_zscore_min"))) is not None and v > 0.0:
-            defaults["rth_vol_zscore_min"] = v
-    eb = cal.get("scarcity_and_auto_leverage_gating") or cal.get("empirical_bayes_shrinkage")
-    if isinstance(eb, Mapping):
-        if (v := _safe_finite(eb.get("k_prior") or eb.get("recommended_k_prior"))) is not None and (
-            v >= 1.0
-        ):
-            defaults["k_prior"] = v
-        if (
-            v := _safe_finite(eb.get("min_events_for_max_leverage") or eb.get("min_events"))
-        ) is not None and v >= 1.0:
-            defaults["min_events"] = v
-        if (v := _safe_finite(eb.get("max_leverage_confidence_min"))) is not None and v > 0.0:
-            defaults["max_leverage_confidence_min"] = v * 100.0 if v <= 1.0 else v
-        if (v := _safe_finite(eb.get("max_leverage_quality_min"))) is not None and v > 0.0:
-            defaults["max_leverage_quality_min"] = v
-    clx = cal.get("at_decisive_reversal_confirmed") or cal.get("climax_reconcile_reversal")
-    if isinstance(clx, Mapping):
-        if (
-            v := _safe_finite(clx.get("climax_bar_vol_ratio_min") or clx.get("min_bar_vol_ratio"))
-        ) is not None and v > 0.0:
-            defaults["climax_vol_ratio_min"] = v
-        if (
-            v := _safe_finite(clx.get("wick_rejection_min") or clx.get("min_wick_rejection_ratio"))
-        ) is not None and 0.0 < v < 1.0:
-            defaults["min_wick_rejection"] = v
-        if (
-            v := _safe_finite(clx.get("vwap_dist_natr_min") or clx.get("min_extension_natr"))
-        ) is not None and v > 0.0:
-            defaults["min_extension_natr"] = v
-    return defaults
-
-
 _BAR_TS_MISSING: Final[object] = object()
 
 
@@ -11441,12 +11312,6 @@ def _extract_bar_ts_ns_strict(bar: Any) -> tuple[bool, int | None]:
         if math.isfinite(val):
             return True, int(val if abs(val) >= 1e15 else val * 1_000_000_000)
     return True, None
-
-
-def _extract_bar_ts_ns(bar: Any) -> int | None:
-    """Extract canonical bar timestamp in UTC nanoseconds (None if absent or invalid)."""
-    _, ts_ns = _extract_bar_ts_ns_strict(bar)
-    return ts_ns
 
 
 def _extract_bar_raw_volume(bar: Any) -> Any:
@@ -11524,7 +11389,6 @@ def _build_volume_breakpoint_payload(
     *,
     active_session: str,
     chg: float,
-    thresholds: Mapping[str, float] | None = None,
     bars_seq: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble volume_breakpoint metrics & early extreme-volume breakpoint flag."""
@@ -11554,17 +11418,10 @@ def _build_volume_breakpoint_payload(
     hvr_v = round(max(0.0, hidden_vol if hidden_vol is not None else 1.0), 4)
     trf_v = round(max(0.0, trf_ratio), 4) if trf_ratio is not None else None
 
-    thr = thresholds or {}
-    pm_bvr = float(thr.get("pm_bar_vol_ratio_min", 3.0))
-    pm_tod = float(thr.get("pm_tod_rvol_min", 2.0))
-    pm_vz = float(thr.get("pm_vol_zscore_min", 2.5))
-    rth_bvr = float(thr.get("rth_bar_vol_ratio_min", 2.5))
-    rth_tod = float(thr.get("rth_tod_rvol_min", 1.5))
-    rth_vz = float(thr.get("rth_vol_zscore_min", 2.0))
-
-    pm_break = sess_u == "PRE_MARKET" and (bvr_v >= pm_bvr or tod_v >= pm_tod) and vz_v >= pm_vz
+    # Frozen numbers of the pre-wall playback study (ADR-0044).
+    pm_break = sess_u == "PRE_MARKET" and (bvr_v >= 3.0 or tod_v >= 2.0) and vz_v >= 2.5
     rth_break = sess_u == "RTH" and (
-        (bvr_v >= rth_bvr and tod_v >= rth_tod) or (bvr_v >= 3.0 and vz_v >= rth_vz)
+        (bvr_v >= 2.5 and tod_v >= 1.5) or (bvr_v >= 3.0 and vz_v >= 2.0)
     )
     general_break = tod_v >= 2.5 and (bvr_v >= 3.0 or vbr_v >= 1.8) and abs(chg) >= 1.5
     extreme_bp = bool(
@@ -12140,7 +11997,6 @@ def build_grand_market_ranking(
     universe_scanned: int = 0,
     generated_at_utc: str | None = None,
     output_path: Path | None = None,
-    calibration_study_path: Path | None = None,
     manifest_dir: Path | None = None,
     top_n: int = 25,
     max_disarmed_candidates: int = DEFAULT_MAX_DISARMED_CANDIDATES,
@@ -12171,7 +12027,6 @@ def build_grand_market_ranking(
         snap_meta=snap_meta,
         target_digest=eff_scan_code_digest,
     )
-    cal_thr = load_grand_reversal_playback_thresholds(calibration_study_path)
     merged = _merge_first_hint_rows(candidates, snap_meta)
     explicit_candidate_syms = {
         str(r.get("symbol") or "").strip().upper()
@@ -12424,8 +12279,6 @@ def build_grand_market_ranking(
             hist_ctx,
             pb_ctx,
             mtf_sum,
-            k_prior=float(cal_thr["k_prior"]),
-            min_events=int(cal_thr["min_events"]),
             as_of_dt=as_of_dt,
             decision_ts_invalid=decision_ts_invalid,
         )
@@ -12433,7 +12286,6 @@ def build_grand_market_ranking(
             row,
             active_session=sess_u,
             chg=chg,
-            thresholds=cal_thr,
             bars_seq=(bars_map or {}).get(sym),
         )
         tod_rvol = float(vol_bp["tod_rvol"] or 0.0)
@@ -12581,8 +12433,6 @@ def build_grand_market_ranking(
             reversal_stage=rev_stage,
             reconcile_confidence=float(rev_conv["reconcile_confidence"]),
             sync_state=sync_state,
-            max_lev_conf_min=float(cal_thr["max_leverage_confidence_min"]),
-            max_lev_qual_min=float(cal_thr["max_leverage_quality_min"]),
         )
         lossless_prot = _build_lossless_protection_payload(
             sym,

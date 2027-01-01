@@ -1143,7 +1143,7 @@ def _detect_upstream_engine_label(filename: str) -> str:
     if "ml4t" in low:
         return "ml4t-diagnostic"
     if "shap" in low:
-        return "SHAP / shapiq"
+        return "SHAP"
     if "lean" in low or "quantconnect" in low:
         return "QuantConnect LEAN"
     if "nautilus" in low:

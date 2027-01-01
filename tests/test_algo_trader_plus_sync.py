@@ -712,6 +712,9 @@ def test_slgl_extreme_mover_captured_while_aehl_wide_mu_stay_filtered() -> None:
     assert slgl_dec["disarm_reasons"] == []
     assert slgl_dec["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
     assert slgl_dec["recommended_cash_alloc_pct"] == 2.0
+    # The same mover scores no less while its spread is not known.
+    no_spread = scanner.evaluate_decisive_moment_and_quality(slgl_row | {"spread_bps": None})
+    assert no_spread["decisive_confidence_score"] >= slgl_dec["decisive_confidence_score"]
 
     # MU negative prewall edge + wide spread still disarms cleanly.
     mu_dec = scanner.evaluate_decisive_moment_and_quality(

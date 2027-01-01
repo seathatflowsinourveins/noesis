@@ -60,10 +60,8 @@ research = [
     "edgartools[ai]>=6.0.0",
     "fredapi>=0.5.2",
     "lightgbm>=4.5.0",
-    # 2026-12-20: mapie private regression quantile contract (https://pypi.org/project/MAPIE/1.6.0/), re-open when revalidated on 1.7
-    "mapie>=1.6.0,<1.7",
+    "mapie>=1.6.0",
     "shap>=0.54.0",
-    "shapiq>=1.8.0",
     "skchange>=0.18.0",
     "sqlglot>=30.35.0",
 ]
@@ -74,6 +72,15 @@ readonly-mcp = [
 ]
 test-reports = [
     "allure-pytest==2.16.2",
+]
+# Coverage of the lines a pull request changes: pytest-cov in the ten CI shards, diff-cover in the
+# report job. Not default groups, so a developer's environment stays without them. Two groups, because
+# diff-cover brings chardet, and requests would then use it in the tests, unlike in production.
+coverage = [
+    "pytest-cov==7.1.0",
+]
+diff-coverage = [
+    "diff-cover==12.0.0",
 ]
 evals = [
     "dspy>=3.0.0",
@@ -138,10 +145,11 @@ src = ["src", "tests", "scripts", "evals"]
 extend-exclude = [".claude/skills"]
 
 [tool.ruff.lint]
-select = ["E", "F", "UP", "B", "SIM", "I", "S", "INP001"]
+# DTZ: ty 1.5.0 does not tell naive datetimes from aware ones.
+select = ["E", "F", "UP", "B", "SIM", "I", "S", "DTZ", "INP001"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101", "S603"]
+"tests/*" = ["DTZ001", "DTZ007", "S101", "S603"]
 "evals/*" = ["S101", "S603"]
 # Import Linter does not read a folder without __init__.py, so src/ must not have one.
 "!src/**.py" = ["INP001"]
@@ -193,7 +201,6 @@ DEP004 = [
   "prometheus_client",
   "pydantic_ai",
   "shap",
-  "shapiq",
   "skchange",
   "sqlglot",
   "yaml",
@@ -237,12 +244,10 @@ type = "forbidden"
 source_modules = ["tier0_sota.engine", "tier0_sota.live"]
 forbidden_modules = [
     "tier0_sota.catalyst_research",
-    "tier0_sota.decision_quality_calibration",
     "tier0_sota.definitions",
     "tier0_sota.openbb_backend",
     "tier0_sota.paper_jev_shadow_advisor",
     "tier0_sota.research",
-    "tier0_sota.table2_event_enrichment",
 ]
 # Debt: only build_l1_replay_audit_v2 needs this import, and only tests call it. The entry lets
 # every import from provenance to research pass. The run fails when it matches nothing.
@@ -262,13 +267,11 @@ forbidden_modules = [
     "google", "httpx2", "inspect_ai", "langchain", "langgraph", "litellm", "mcp", "openai",
     "pydantic_ai", "scripts",
     "tier0_sota.catalyst_research",
-    "tier0_sota.decision_quality_calibration",
     "tier0_sota.definitions",
     "tier0_sota.openbb_backend",
     "tier0_sota.openbb_backend.**",
     "tier0_sota.paper_jev_shadow_advisor",
     "tier0_sota.research",
-    "tier0_sota.table2_event_enrichment",
 ]
 # The same debt as above.
 ignored_imports = ["tier0_sota.provenance -> tier0_sota.research"]

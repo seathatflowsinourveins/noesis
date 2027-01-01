@@ -30,6 +30,7 @@ SEVEN_PLATFORM_TOOLS = (
     "just",
     "node",
     "opa",
+    "pint",
     "prek",
     "python",
     "reviewdog",
@@ -81,7 +82,7 @@ def test_mise_locked_provenance_settings() -> None:
 
 def test_mise_lock_retains_all_expected_platforms() -> None:
     present_list = [(tool, platform) for tool, platform, _ in _locked_platforms()]
-    assert len(REQUIRED_LOCKED_PLATFORMS) == 128
+    assert len(REQUIRED_LOCKED_PLATFORMS) == 135
     assert len(present_list) == len(set(present_list))
     assert set(present_list) >= REQUIRED_LOCKED_PLATFORMS
 
