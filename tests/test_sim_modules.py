@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from functools import partial
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -678,3 +680,141 @@ def test_microstructure_fill_model_validation_and_determinism() -> None:
     m2 = UsEquitiesMicrostructureFillModel(prob_fill_on_limit=0.5, prob_slippage=0.5, random_seed=7)
     assert [m1.is_limit_filled() for _ in range(10)] == [m2.is_limit_filled() for _ in range(10)]
     assert [m1.is_slipped() for _ in range(10)] == [m2.is_slipped() for _ in range(10)]
+    assert m1.stops_at_market_price is False
+
+
+@pytest.mark.parametrize("side", [1, -1])
+@pytest.mark.parametrize(
+    ("opens", "worst", "loss_usd", "loss_at_market_usd"),
+    [
+        (100.0, 95.0, 200.94, 500.96),  # jumps past the stop inside the minute
+        (100.0, 98.0, 200.94, 200.96),  # passes the stop by a cent
+        (100.0, 98.01, 200.94, 199.96),  # only touches the stop
+        (95.0, 95.0, 501.94, 500.96),  # opens beyond the stop
+    ],
+)
+def test_a_stop_at_the_market_price_pays_for_a_jump_inside_a_minute(
+    side: int, opens: float, worst: float, loss_usd: float, loss_at_market_usd: float
+) -> None:
+    """100 shares at 100, the stop at 98.01. A minute has 10 shares, so most trade a cent worse.
+
+    With the option, all shares trade at the worst price. A short position is mirrored.
+    """
+    t0 = _et_ns(2026, 9, 30, 10, 0)
+    bars = [(100.0, 100.0)] * 3 + [(opens, worst), (100.0, 100.0)]
+    mirror = [(100 + side * (o - 100), 100 + side * (c - 100)) for o, c in bars]
+    run = partial(
+        eng.run_nautilus_signal_backtest,
+        _make_bars_df(
+            "NVDA",
+            [t0 + i * _MIN_NS for i in range(5)],
+            [(o, max(o, c), min(o, c), c) for o, c in mirror],
+            vol=10.0,
+        ),
+        {t0 + _MIN_NS: side},
+        starting_cash=100_000,
+        cost_bps_per_side=0,
+        rth_entry_mode="MARKET",
+        fixed_qty=100,
+        auto_reverse=False,
+        auto_reentry=False,
+        prob_slippage=0.0,
+    )
+    for result, loss in ((run(), loss_usd), (run(stops_at_market_price=True), loss_at_market_usd)):
+        assert result.fills_total == 2  # the entry and the stop
+        assert result.total_return_pct * 1_000 == pytest.approx(-loss, abs=0.001)
+
+
+@pytest.mark.parametrize(
+    ("side", "price", "worst", "later", "slip", "bps", "qty", "loss_usd"),
+    [
+        (1, 1.10, 1.05, 1.10, 0.0, 0, 1_000, 50),
+        (1, 1.10, 1.05, 1.02, 0.0, 0, 1_000, 50),  # the same with four decimals
+        (1, 1.10, 1.05, 1.10, 1.0, 0, 1_000, 70),  # bought at 1.11, sells at 1.04
+        (1, 1.10, 1.05, 1.02, 1.0, 0, 1_000, 70),  # the same with four decimals
+        (1, 1.10, 1.05, 1.10, 0.0, 50, 1_000, 70),  # both 0.5% worse, in whole cents
+        (1, 1.10, 1.05, 1.02, 0.0, 50, 1_000, 70),  # the same with four decimals
+        (-1, 1.04, 1.08, 1.04, 0.0, 0, 1_000, 40),
+        (-1, 0.97, 0.9999, 0.97, 1.0, 0, 1_000, 30.1),  # sold at 0.9699, bought back at 1.00
+        (1, 0.01, 0.0095, 0.01, 0.0, 0, 2_000_000, 1_000),  # sells every share
+    ],
+)
+def test_a_stop_at_the_market_price_follows_one_rule_for_two_and_four_decimals(
+    side: int,
+    price: float,
+    worst: float,
+    later: float,
+    slip: float,
+    bps: int,
+    qty: int,
+    loss_usd: float,
+) -> None:
+    """The price reaches `worst` inside a minute and comes back. The stop trades at `worst`.
+
+    A price below 1.03 anywhere in the run gives a stock four decimals. From one dollar on, a price
+    has whole cents all the same (Rule 612), also after the random extra tick.
+    """
+    t0 = _et_ns(2026, 9, 30, 10, 0)
+    flat = (price, price, price, price)
+    dip = (price, max(price, worst), min(price, worst), price)
+    result = eng.run_nautilus_signal_backtest(
+        _make_bars_df(
+            "PENY",
+            [t0 + i * _MIN_NS for i in range(5)],
+            [flat] * 3 + [dip, (later, later, later, later)],
+            vol=1e8,
+        ),
+        {t0 + _MIN_NS: side},
+        starting_cash=100_000,
+        cost_bps_per_side=0,
+        rth_entry_mode="MARKET",
+        fixed_qty=qty,
+        auto_reverse=False,
+        auto_reentry=False,
+        prob_slippage=slip,
+        slippage_bps=bps,
+        stops_at_market_price=True,
+    )
+    assert result.fills_total == 2
+    assert result.total_return_pct * 1_000 == pytest.approx(-loss_usd, abs=0.001)
+
+
+def test_a_stop_at_the_market_price_needs_a_bid_and_an_ask() -> None:
+    """If one of them is missing, the model invents none, as `BestPriceFillModel`."""
+    model = UsEquitiesMicrostructureFillModel(stops_at_market_price=True)
+    px, cent = nm.Price.from_str("95.00"), nm.Price.from_str("0.01")
+    stock = SimpleNamespace(
+        id=nm.InstrumentId.from_str("NVDA.XNAS"), price_precision=2, price_increment=cent
+    )
+    for side in (nm.OrderSide.SELL, nm.OrderSide.BUY):
+        stop = SimpleNamespace(
+            order_type=nm.OrderType.STOP_MARKET, side=side, quantity=nm.Quantity.from_int(100)
+        )
+        assert model.get_orderbook_for_fill_simulation(stock, stop, px, px) is not None
+        assert model.get_orderbook_for_fill_simulation(stock, stop, None, px) is None
+        assert model.get_orderbook_for_fill_simulation(stock, stop, px, None) is None
+
+
+def test_the_option_does_not_change_orders_outside_regular_hours() -> None:
+    """Entry by a limit order, exit by a stop limit order: both keep NautilusTrader's rule.
+
+    The minutes of the signal and of the stop have few shares, so both orders fill in parts.
+    """
+    t0 = _et_ns(2026, 9, 30, 17, 0)
+    flat, fallen = (100.0, 100.0, 100.0, 100.0), (98.3, 98.3, 98.3, 98.3)
+    rows = [flat, flat, flat, flat, (100.0, 100.0, 98.4, 98.4), fallen]
+    shares = pl.Series("v", [200.0, 200.0, 1e6, 1e6, 10.0, 10.0])
+    run = partial(
+        eng.run_nautilus_signal_backtest,
+        _make_bars_df("NVDA", [t0 + i * _MIN_NS for i in range(6)], rows).with_columns(shares),
+        {t0 + _MIN_NS: 1},
+        starting_cash=100_000,
+        cost_bps_per_side=0,
+        fixed_qty=100,
+        auto_reverse=False,
+        auto_reentry=False,
+        prob_slippage=0.0,
+    )
+    before, now = run(), run(stops_at_market_price=True)
+    assert before.fills_total == now.fills_total == 2
+    assert before.total_return_pct == now.total_return_pct
