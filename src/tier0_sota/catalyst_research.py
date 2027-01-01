@@ -1835,12 +1835,9 @@ def resolve_ecosystem_peers(
     adr43_path = root / "docs" / "adr" / "ADR-0043.md"
     adr39_path = root / "docs" / "adr" / "ADR-0039.md"
     try:
-        adr_graph = parse_and_validate_adrs(root)
-        in_sync = bool(adr_graph.get("catalog_and_zensical_in_sync"))
-        graph_sha = str(adr_graph.get("corpus_sha256", EXPECTED_RISK_SHA256))[:16]
+        in_sync = bool(parse_and_validate_adrs(root).get("catalog_and_zensical_in_sync"))
     except Exception:  # noqa: BLE001
         in_sync = False
-        graph_sha = "unsynced"
 
     records.append(
         PeerResolutionRecordV1(
@@ -1853,7 +1850,7 @@ def resolve_ecosystem_peers(
             checksum_or_commit=(
                 hashlib.sha256(adr43_path.read_bytes()).hexdigest()[:16]
                 if adr43_path.is_file()
-                else graph_sha
+                else "unsynced"
             ),
             notes="Living MADR 4.0 Catalyst Schedule & Event-Intelligence ADR",
         )
