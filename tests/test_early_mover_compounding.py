@@ -626,6 +626,8 @@ def test_prometheus_premarket_session_gate_and_alertmanager_momentum_grouping() 
     assert "topk by (symbol) (1," in dp_expr
     assert "{{ $labels.session }}" in dp_rule["annotations"]["summary"]
     assert "{{ $labels.calibrated_category }}" in dp_rule["annotations"]["summary"]
+    # The query result has no severity label, so the text would show an empty value.
+    assert "$labels.severity" not in dp_rule["annotations"]["description"]
 
     am_doc = yaml.safe_load((REPO_ROOT / "docker" / "alertmanager.yml").read_text(encoding="utf-8"))
     momentum_route = next(

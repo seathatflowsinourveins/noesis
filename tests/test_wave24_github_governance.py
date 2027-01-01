@@ -77,7 +77,6 @@ def test_required_checks_have_producers_on_the_right_events() -> None:
             "uv lock --check",
         }
     )
-    assert any(s.get("run") == "uv lock --check" for s in ci["pr-lock-and-compose-proof"]["steps"])
 
 
 def test_change_scope_and_required_proof_are_independent() -> None:
@@ -95,7 +94,16 @@ def test_change_scope_and_required_proof_are_independent() -> None:
     assert checkout["with"]["fetch-depth"] == 0
     assert "ref" not in checkout["with"]  # Keep the proposed merge as HEAD.
     runs = [s["run"] for s in job["steps"] if "run" in s]
-    assert "uv lock --check" in runs
+    check = "uv lock --check --refresh --no-build"
+    ops_locks = sorted((ROOT / "ops").glob("*/uv.lock"))
+    (lock_step,) = [s for s in job["steps"] if check in s.get("run", "")]
+    # Nothing in the step may hide a refused lock: no other line, shell or continue-on-error.
+    assert lock_step.keys() == {"name", "run"}
+    commands = [line for line in lock_step["run"].splitlines() if not line.startswith("#")]
+    projects = [f"{check} --project ops/{lock.parent.name}" for lock in ops_locks]
+    assert commands == ["set -x", check, *projects]
+    for lock in (ROOT / "uv.lock", *ops_locks):  # The limit that --refresh applies.
+        assert tomllib.loads(lock.read_text())["options"]["exclude-newer-span"] == "P7D"
     assert any("docker compose" in r and "docker buildx build --check" in r for r in runs)
     gate = ci["sota-quality-and-safety-gate"]
     assert {"change-scope", "formal-and-docs"} <= set(gate["needs"])
