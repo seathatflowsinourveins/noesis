@@ -238,6 +238,27 @@ def test_scanner_quarantine_and_flagship_quiet_tier_fallback(tmp_path: Path) -> 
     assert sym_entry["lossless_trailing"]["be_plus_fee_price"] == 100.30
 
 
+@pytest.mark.parametrize(
+    ("spread_bps", "tier", "cash_pct"),
+    [
+        (None, "TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 2.0),
+        (8.0, "TIER_1_MEGA_FLAGSHIP_LIQUID", 20.0),
+        (8.1, "TIER_2_MID_INSTITUTIONAL_LIQUID", 12.0),
+        (18.0, "TIER_2_MID_INSTITUTIONAL_LIQUID", 12.0),
+        (18.1, "TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 2.0),
+    ],
+)
+def test_scanner_and_order_side_judge_a_spread_the_same(
+    spread_bps: float | None, tier: str, cash_pct: float
+) -> None:
+    """ADR-0039: tier 1 needs at most 8 bps and tier 2 at most 18. Unknown is not enough."""
+    row = _strong_row("NVDA") | {"spread_bps": spread_bps}
+    decision = scanner.evaluate_decisive_moment_and_quality(row, side="BUY")
+    assert decision["symbol_quality_tier"] == tier
+    assert decision["recommended_cash_alloc_pct"] == cash_pct
+    assert paper_farm.classify_symbol_liquidity_quality(row)["symbol_quality_tier"] == tier
+
+
 def test_paper_farm_pa1_sizing_and_feedback_gates(tmp_path: Path) -> None:
     _write_policy_manifest(tmp_path, _sample_policy_payload())
 
