@@ -130,7 +130,7 @@ def test_backtest_node_catalog_streaming_and_fail_closed_prewall(tmp_path: Path)
     assert ts_path.is_file() and ts_path.stat().st_size > 50_000
     assert "nautilus" in ts_path.read_text(encoding="utf-8").lower()
 
-    # Suite entrypoint with use_backtest_node=True also succeeds cleanly.
+    # The suite's entry point also succeeds cleanly.
     suite_ts = tmp_path / "tearsheets" / "suite_node_tearsheet.html"
     suite_rep = run_empirical_backtest_from_catalog(
         cat_dir,
@@ -140,7 +140,6 @@ def test_backtest_node_catalog_streaming_and_fail_closed_prewall(tmp_path: Path)
         tearsheet_paths=(suite_ts,),
         venue_profile="ALPACA_PAPER_1000",
         benchmark_symbols=("SPY", "QQQ", "SOXX"),
-        use_backtest_node=True,
         rth_entry_mode="COLLARED_LIMIT_OTO",
         emulate_oto_stop=True,
         r_lock_preset="breathing_compound",

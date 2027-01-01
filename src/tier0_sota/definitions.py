@@ -27,6 +27,7 @@ from dagster import (
     job,
     op,
 )
+from pydantic import BaseModel, ConfigDict
 
 if TYPE_CHECKING:
     from evals.decimal_meter import BankedPoolBalance
@@ -2066,13 +2067,15 @@ weekday_pydantic_dbos_edgar_catalyst_schedule = ScheduleDefinition(
 )
 
 
-class PromptfooRegressionScheduleConfig(Config):
-    """Config for weekday off-hot-path Promptfoo regression suite schedule.
+class PromptfooRegressionScheduleConfig(BaseModel):
+    """Settings of the weekday Promptfoo regression run that the systemd timer starts.
 
-    The job runs on Google's Gemini Developer API by default, behind the monthly pool ledger.
+    It runs on Google's Gemini Developer API by default, behind the monthly pool ledger.
     Leave `model` empty to honor `TIER0_PROMPTFOO_MODEL` (systemd defaults to `gemini-4-neon`;
     frontier fast-tier fallback when unset is `gemini-4-hydrogen`).
     """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     provider: Literal["anthropic", "openai", "google"] = "google"
     model: str = ""
@@ -2083,7 +2086,6 @@ class PromptfooRegressionScheduleConfig(Config):
     max_concurrency: int = 1
 
 
-@op(name="promptfoo_regression_op")
 def promptfoo_regression_op(
     config: PromptfooRegressionScheduleConfig,
 ) -> dict[str, object]:
@@ -2109,13 +2111,13 @@ def promptfoo_regression_op(
     # are not required for it; when an operator sets them they still apply below.
     pool_ledger = _assert_off_hot_path_pool_ledger() if config.provider == "google" else None
     if pool_headroom is None and config.provider != "google":
-        # This op always makes funded calls. With no headroom configured there is nothing to
+        # This run always makes funded calls. With no headroom configured there is nothing to
         # hold the spend above the pool floor, so the run is refused, not waved through.
         raise DailyBudgetExceededError(
             "Promptfoo regression is a funded run and no banked-API pool headroom is configured "
             "(USD 25.00 pool floor; fail-closed): set TIER0_BANKED_API_POOL_METERED_BALANCE_USD "
             "with TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC, or "
-            "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD, or op config "
+            "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD, or the setting "
             "pool_remaining_above_floor_usd"
         )
     if pool_headroom is not None and daily_budget > pool_headroom:
@@ -2155,7 +2157,7 @@ def promptfoo_regression_op(
         _sanitize_no_home_leaks(
             {
                 "schema_version": "tier0.weekday-promptfoo-regression-receipt.v1",
-                "schedule_name": "weekday_promptfoo_regression_schedule",
+                "schedule_name": "tier0-sota-promptfoo-regression.timer",
                 "generated_at_utc": datetime.now(UTC).isoformat(),
                 "status": suite_result.get("status"),
                 "paper_only": True,
@@ -2215,33 +2217,6 @@ def summarize_promptfoo_regression_for_journal(receipt: Mapping[str, Any]) -> di
         "stop": suite.get("stop"),
         "pool_ledger": suite.get("pool_ledger"),
     }
-
-
-@job(
-    name="promptfoo_regression_job",
-    description=(
-        "Off-hot-path weekday Promptfoo 0.127.0 regression suite job "
-        "(PROMPTFOO_DISABLE_TELEMETRY=1, PROMPTFOO_DISABLE_UPDATE=1, FIT <= 2026-10-01, "
-        "explicit daily USD budget cap, $25 pool floor, $0 card liability, "
-        "MLflow :15000 + OTel :4318 gen_ai.* telemetry, atomic receipt)."
-    ),
-)
-def promptfoo_regression_job() -> None:
-    promptfoo_regression_op()
-
-
-weekday_promptfoo_regression_schedule = ScheduleDefinition(
-    name="weekday_promptfoo_regression_schedule",
-    job=promptfoo_regression_job,
-    cron_schedule="30 17 * * 1-5",
-    execution_timezone="America/New_York",
-    default_status=DefaultScheduleStatus.STOPPED,
-    description=(
-        "Weekday 17:30 ET (post-RTH close, outside 18:00-20:30 ET live exclusion window) "
-        "off-hot-path Promptfoo regression schedule (FIT <= 2026-10-01, "
-        "fail-closed budget & banked-API credential guard, LIVE_EXECUTION_ENABLED=false)."
-    ),
-)
 
 
 def _summarize_adr0040_real_order_e2e(manifests_dir: Path) -> dict[str, Any]:
@@ -2421,12 +2396,10 @@ defs = Definitions(
         nonstop_compounding_loop_job,
         frontier_and_parity_job,
         pydantic_dbos_edgar_catalyst_job,
-        promptfoo_regression_job,
     ],
     schedules=[
         daily_compounding_reflection_schedule,
         daily_frontier_and_parity_schedule,
         weekday_pydantic_dbos_edgar_catalyst_schedule,
-        weekday_promptfoo_regression_schedule,
     ],
 )
