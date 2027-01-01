@@ -23,7 +23,7 @@ Eight fictional cases exercise an approval, a rejection, swapped issuer evidence
 | OpenAI Decisions | Named choice in an answers array | Qualified direct Decisions model snapshot and admitted request |
 | TypeSafe Jev 1.14.0 | Named choice with a probability map | TypeSafe SDK 0.7.6 and separately qualified hosted access |
 | System One adapter 0.2.1 | Named choice with a probability map | Released adapter configuration and pinned underlying model |
-| Claude Opus 5.5 baseline | A structured choice with a probability map | Admitted direct Anthropic SDK response with an observed model ID |
+| Claude Opus 5.6 baseline | A structured choice with a probability map | Admitted direct Anthropic SDK response with an observed model ID |
 
 `solver.txt`, `question.json` and `states.json` form the public solver input. The oracle lives in `public-expectations.json`. The deliberately constructed responses in `public-replays.json` carry `public-fixture/` model IDs. A CI pass measures fixture grading on these formats. Provider accuracy, calibration and promotion require separately admitted outputs. Keep private outputs and blind answers outside this suite.
 

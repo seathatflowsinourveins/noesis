@@ -29,6 +29,8 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from evals.pit_seal import assert_no_sealed_holdout_evidence  # noqa: E402
+
 from tier0_sota.discovery import (  # noqa: E402
     BAR_DURATION_NS,
     DISCOVERY_WALL_ISO,
@@ -1086,6 +1088,145 @@ def _read_reflection_trial_count(path: Path) -> int:
         return count
 
 
+def _opt_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)) and math.isfinite(val):
+        return float(val)
+    return None
+
+
+def assess_performance_health(manifest_snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Derive fail-closed health status & required upstream remediations from telemetry."""
+    assert_no_sealed_holdout_evidence(
+        manifest_snapshot,
+        allow_postwall_live=False,
+        allow_policy_cutoff_mentions=True,
+        context="assess_performance_health.manifest_snapshot",
+    )
+    perf_src: dict[str, Any] = {}
+    if isinstance(manifest_snapshot.get("performance_metrics"), dict):
+        perf_src = manifest_snapshot["performance_metrics"]
+    elif isinstance(manifest_snapshot.get("paper_farm"), dict):
+        pf_block = manifest_snapshot["paper_farm"]
+        summary_block = pf_block.get("summary")
+        perf_src = summary_block if isinstance(summary_block, dict) else pf_block
+
+    if perf_src.get("roundtrips") == 0:
+        perf_src = {}
+    perf_metrics: dict[str, float | None] = {
+        "realized_pnl_usd": _opt_float(perf_src.get("realized_pnl_usd")),
+        "profit_factor": _opt_float(perf_src.get("profit_factor")),
+        "expectancy_usd": _opt_float(perf_src.get("expectancy_usd")),
+        "win_rate": _opt_float(perf_src.get("win_rate")),
+        "avg_win_usd": _opt_float(perf_src.get("avg_win_usd")),
+        "avg_loss_usd": _opt_float(perf_src.get("avg_loss_usd")),
+    }
+
+    live_src: dict[str, Any] = {}
+    if isinstance(manifest_snapshot.get("live_performance_metrics"), dict):
+        live_src = manifest_snapshot["live_performance_metrics"]
+    elif isinstance(manifest_snapshot.get("paper_farm"), dict) and isinstance(
+        manifest_snapshot["paper_farm"].get("live_1share_performance"), dict
+    ):
+        live_src = manifest_snapshot["paper_farm"]["live_1share_performance"]
+    if live_src.get("roundtrips") == 0:
+        live_src = {}
+    live_pf = _opt_float(live_src.get("profit_factor"))
+    live_exp = _opt_float(live_src.get("expectancy_usd"))
+
+    raw_sim_ab = manifest_snapshot.get("sim_ab_benchmark")
+    sim_ab: dict[str, Any] = raw_sim_ab if isinstance(raw_sim_ab, dict) else {}
+    raw_sota = sim_ab.get("sota_closed_loop_v2")
+    sota_arm: dict[str, Any] = raw_sota if isinstance(raw_sota, dict) else {}
+    sim_oos_bps = _opt_float(sota_arm.get("oos_mean_bps"))
+    if sim_oos_bps is None:
+        sim_oos_bps = _opt_float(manifest_snapshot.get("sim_oos_bps"))
+
+    if sota_arm.get("n_trades") == 0:
+        sim_oos_bps = None
+
+    quarantined = [
+        str(s).strip().upper()
+        for s in (manifest_snapshot.get("quarantined_symbols") or ())
+        if str(s).strip()
+    ]
+
+    reasons: list[str] = []
+    remediations: list[str] = []
+    pf = perf_metrics["profit_factor"]
+    exp = perf_metrics["expectancy_usd"]
+    pnl = perf_metrics["realized_pnl_usd"]
+
+    if pf is not None and pf < 1.0:
+        reasons.append(f"profit_factor={pf:.4f} < 1.0")
+        remediations.append(
+            "Enforce COMPOUNDING_BLEED_QUARANTINE and 0.35x step-down on negative-PF symbols/lanes."
+        )
+    if exp is not None and exp < 0.0:
+        reasons.append(f"expectancy_usd={exp:.2f} < 0")
+        remediations.append(
+            "Sync session-calibrated BE+fee floors (tca_calibration_manifest.json) and "
+            "require T1 breathing R-activation."
+        )
+    if pnl is not None and pnl < 0.0:
+        reasons.append(f"realized_pnl_usd={pnl:.2f} < 0")
+    if live_pf is not None and live_pf < 1.0:
+        reasons.append(f"live_profit_factor={live_pf:.4f} < 1.0")
+        remediations.append(
+            "Block live 1-share entries for quarantined negative-expectancy symbols."
+        )
+    if live_exp is not None and live_exp < 0.0:
+        reasons.append(f"live_expectancy_usd={live_exp:.2f} < 0")
+    if sim_oos_bps is not None and sim_oos_bps < 0.0:
+        reasons.append(f"sim_oos_bps={sim_oos_bps:.4f} < 0")
+        remediations.append(
+            "Require causal MTF (5m/15m) + volume-ignition (>=1.6x) confirmation and "
+            "wide_natr_adaptive breathing trailing in pre-wall sim."
+        )
+    if quarantined:
+        remediations.append(
+            f"Maintain active quarantine on bleeding symbols: {', '.join(quarantined)}."
+        )
+
+    remediation_required = bool(
+        (pf is not None and pf < 1.0)
+        or (exp is not None and exp < 0.0)
+        or (live_pf is not None and live_pf < 1.0)
+        or (live_exp is not None and live_exp < 0.0)
+        or (sim_oos_bps is not None and sim_oos_bps < 0.0)
+    )
+    severe_paper = (pf is not None and pf < 0.65) and (exp is not None and exp < 0.0)
+    severe_sim_and_paper = (sim_oos_bps is not None and sim_oos_bps < 0.0) and (
+        (pf is not None and pf < 1.0) or (exp is not None and exp < 0.0)
+    )
+    severe_sim_delta = (
+        isinstance(sim_ab.get("delta_oos_bps"), (int, float))
+        and float(sim_ab["delta_oos_bps"]) < -1.0
+        and (sim_oos_bps is not None and sim_oos_bps < 0.0)
+    )
+
+    status: Literal["HEALTHY", "REMEDIATION_REQUIRED", "REGRESSING", "UNKNOWN"]
+    if severe_sim_and_paper or severe_paper or severe_sim_delta:
+        status = "REGRESSING"
+    elif remediation_required:
+        status = "REMEDIATION_REQUIRED"
+    elif all(value is None for value in (pf, exp, live_pf, live_exp, sim_oos_bps)):
+        status = "UNKNOWN"
+    else:
+        status = "HEALTHY"
+
+    return {
+        "performance_health_status": status,
+        "remediation_required": None if status == "UNKNOWN" else remediation_required,
+        "remediation_reasons": reasons,
+        "required_upstream_remediations": list(dict.fromkeys(remediations)),
+        "performance_metrics": perf_metrics,
+        "sim_oos_bps": sim_oos_bps,
+        "quarantined_symbols": quarantined,
+    }
+
+
 def run_compounding_reflection(
     *,
     offline: bool = False,
@@ -1533,17 +1674,6 @@ def _run_reflection(
         enable_sim_modules=enable_sim_modules,
     )
 
-    import dspy
-
-    dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=True)
-
-    from evals.dspy_self_reflect import (
-        configure_safe_dspy_cache,
-        run_live_dspy_reflection,
-        verify_dspy_reflection_module,
-    )
-
-    configure_safe_dspy_cache()
     from evals.tier0_inspect_eval import tier0_safety_eval, verify_inspect_safety_suite
     from inspect_ai import eval as inspect_eval
 
@@ -1579,9 +1709,6 @@ def _run_reflection(
         }
     else:
         inspect_suite = verify_inspect_safety_suite()
-
-    dspy_status = verify_dspy_reflection_module()
-    omniroute_reachable = None
 
     paper_manifest_path = input_manifest_dir / "paper_farm_live_performance_manifest.json"
     paper_doc: dict[str, Any] = {}
@@ -1721,7 +1848,7 @@ def _run_reflection(
         "avg_loss_usd": live_perf_summary.get("avg_loss_usd"),
     }
 
-    live_dspy_reflection = run_live_dspy_reflection(
+    performance_health = assess_performance_health(
         {
             "optuna": {
                 "best_profile": best_profile,
@@ -1742,8 +1869,7 @@ def _run_reflection(
                 "accuracy": inspect_accuracy,
                 "samples_count": inspect_suite.get("samples_count"),
             },
-        },
-        offline=True,
+        }
     )
 
     resolved_mlflow_uri = (
@@ -1793,7 +1919,6 @@ def _run_reflection(
             metrics_to_log: dict[str, float] = {
                 **({"optuna_best_value": float(best_value)} if best_value is not None else {}),
                 **({"inspect_accuracy": inspect_accuracy} if inspect_accuracy is not None else {}),
-                "dspy_wiring_metric_score": float(dspy_status["metric_score"]),
                 "hft_events_replayed": float(hft_markout.get("events_replayed", 0)),
                 "n_trials_cumulative": float(effective_trials),
             }
@@ -1881,8 +2006,6 @@ def _run_reflection(
             for leg in ("LONG", "SHORT", "COMBINED")
         },
         "inspect_accuracy": inspect_accuracy,
-        "dspy_executed_live": live_dspy_reflection["executed_live"],
-        "dspy_metric_score": live_dspy_reflection["metric_score"],
         "risk_sha256_match": risk_digest == EXPECTED_RISK_SHA256,
         "tv_half_auto": {
             "reason": tv_half_auto_summary["reason"],
@@ -1967,11 +2090,7 @@ def _run_reflection(
             "log_dir": str(resolved_inspect_dir),
             "log_file": inspect_log_file,
         },
-        "dspy": {
-            **dspy_status,
-            "omniroute_reachable": omniroute_reachable,
-            "live_reflection": live_dspy_reflection,
-        },
+        "performance_health": performance_health,
         "mlflow": mlflow_status,
         "paper_farm": paper_summary,
         "tv_half_auto": tv_half_auto_summary,

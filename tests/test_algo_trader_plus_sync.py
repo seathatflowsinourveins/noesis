@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -956,7 +957,11 @@ def test_backfill_extreme_mover_lake_offline_fixture_and_catalog_e2e(tmp_path: P
     assert len(list(cat.instruments())) == 1
     assert len(list(cat.query_bars(identifiers=["SLGL.XNAS-1-MINUTE-LAST-EXTERNAL"]))) == 2
 
-    assert backfill_main(["--symbols", "SLGL", "--dry-run"]) == 0
+    dry_run = ["--symbols", "SLGL", "--dry-run", "--prewall-root"]
+    assert backfill_main([*dry_run, str(tmp_path / "new")]) == 0
+    assert not (tmp_path / "new").exists()
+    with pytest.raises(FileExistsError, match="--prewall-root"):
+        backfill_main([*dry_run, str(prewall_root)])
 
 
 def test_fetch_stock_trades_paginated_max_total_per_symbol_no_trailing_truncation() -> None:
@@ -1234,6 +1239,53 @@ def test_prewall_2026_10_15_after_hours_boundary_and_holdout_segregation(tmp_pat
     )
     assert post_16_pq.is_file()
     assert pl.read_parquet(post_16_pq)["t_ns"].to_list() == [int(t_post_rth.timestamp()) * 10**9]
+
+
+def test_a_second_rebuild_cannot_replace_the_prices_of_the_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A day file holds the symbols of one run, so every rebuild needs folders of its own."""
+    bar = {"o": 10, "h": 10, "l": 10, "c": 10, "v": 5, "n": 1, "vw": 10}
+    bars = [bar | {"t": f"2026-10-{day}T15:00:00+00:00"} for day in ("09", "16")]
+    fixture = tmp_path / "fixture.json"
+    rebuild = partial(run_backfill, symbols=["BBBB"], offline_fixture=fixture)
+    # One folder three ways: from the home folder, absolute and relative.
+    first, second = Path("~/first/prewall-lake"), Path("~/second/prewall-lake")
+    holdout, end = tmp_path / "first/postwall-holdout", date(2026, 10, 16)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # the home folder on Windows
+    monkeypatch.chdir(tmp_path)
+    catalog = Path("first")  # the other two lie in it
+
+    def answer(path: str, data: dict[str, Any]) -> dict[str, Any]:
+        """The first run still downloads: a second one stops before it opens its fixture."""
+        with pytest.raises(FileExistsError, match="--prewall-root"):
+            rebuild(prewall_root=first)
+        with pytest.raises(FileExistsError, match="--postwall-root"):
+            rebuild(prewall_root=second, postwall_root=holdout, postwall_end_date=end)
+        with pytest.raises(FileExistsError, match="--catalog-dir"):
+            rebuild(prewall_root=second, catalog_dir=catalog, write_catalog=True)
+        return {"bars": {"AAAA": bars}, "next_page_token": None}
+
+    client = SimpleNamespace(get=answer)
+    run_backfill(
+        symbols=["AAAA"],
+        prewall_root=first,
+        postwall_end_date=end,
+        write_catalog=True,
+        catalog_dir=catalog,
+        data_client=client,
+        corp_actions_client=client,
+    )
+    stored = pl.read_parquet(tmp_path / "first/*/alpaca-sip/raw/bars-1min/*/*.parquet")
+    assert stored["symbol"].to_list() == ["AAAA", "AAAA"]
+    with pytest.raises(FileNotFoundError):
+        rebuild(prewall_root=second)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["first"]  # nothing is left behind
+    # A folder that this run does not write to may be in use.
+    fixture.write_text(json.dumps({"bars": {"BBBB": bars}}), encoding="utf-8")
+    rebuild(prewall_root=second, postwall_root=holdout, catalog_dir=catalog)
+    assert len(list(tmp_path.glob("second/prewall-lake/alpaca-sip/raw/*/*/*.parquet"))) == 1
 
 
 def test_first_hint_top_level_negative_prewall_edge_never_leaks_tier_a() -> None:

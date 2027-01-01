@@ -892,11 +892,6 @@ def test_convergence_runner_distinguishes_offline_and_fails_on_live_host_drift(
     )
     monkeypatch.setattr(
         conv_mod,
-        "probe_omniroute_health",
-        lambda *_a, **_kw: {"reachable": True, "healthy": True, "combo_count": 10},
-    )
-    monkeypatch.setattr(
-        conv_mod,
         "_probe_cli_version",
         lambda name: {
             "binary": name,
@@ -946,3 +941,14 @@ def test_convergence_runner_distinguishes_offline_and_fails_on_live_host_drift(
         "agy_cli_allow_non_workspace_access_enabled" in err
         for err in drifted_written["host_errors"]
     )
+
+
+@pytest.mark.parametrize("bad", ["source-sentinel-441", "0" * 32, None])
+def test_unadmitted_source_is_unbound(bad: str | None) -> None:
+    for field in ("generated_at_utc", "invocation_id"):
+        report = {"generated_at_utc": "2024-02-08T12:00:00+00:00", "invocation_id": "1" * 32}
+        report[field] = bad
+        brief = conv_mod._build_cli_json_summary(report, offline=True)
+        assert brief["invocation_id"] == "unbound"
+        assert brief["generated_at_utc"] is None
+        assert "source-sentinel-441" not in json.dumps(brief)
