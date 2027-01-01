@@ -381,12 +381,10 @@ def test_dspy_reflection_module_and_dagster_definitions(
         "inspect_safety_and_philosophy_eval",
         "paper_farm_performance_snapshot",
         "persymbol_performance_manifest",
-        "prewall_backtest_suite_run",
         "prewall_pit_audit",
         "risk_kernel_sha256_attestation",
         "shadow_replay_tca_parity_reconciliation",
         "sim_vs_paper_parity_reconciliation",
-        "unified_sota_backtest_manifest",
     ]
     schedule_names = sorted(s.name for s in (defs.schedules or []))
     assert schedule_names == [
@@ -1167,7 +1165,7 @@ def test_scanner_sec_pit_catalysts_and_frontier_telemetry_wiring(
     asset_names = [
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     ]
-    assert len(asset_names) == 14
+    assert len(asset_names) == 12
 
     ft_rep = frontier_trigger_telemetry()
     assert isinstance(ft_rep, dict)

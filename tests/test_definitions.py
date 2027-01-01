@@ -20,7 +20,7 @@ def test_dagster_definitions_schedule_and_risk_attestation() -> None:
     jobs_by_name = {j.name: j for j in resolved_defs.resolve_all_job_defs()}
     assert "compounding_reflection_job" in jobs_by_name
     assert "frontier_and_parity_job" in jobs_by_name
-    assert "prewall_backtest_launchpad_job" in jobs_by_name
+    assert "prewall_backtest_launchpad_job" not in jobs_by_name
     assert daily_compounding_reflection_schedule.default_status == DefaultScheduleStatus.RUNNING
     assert daily_compounding_reflection_schedule.cron_schedule == "0 21 * * 1-5"
     assert daily_compounding_reflection_schedule.execution_timezone == "America/New_York"
@@ -172,7 +172,7 @@ def test_active_dagster_compounding_assets_and_frontier_telemetry(
     asset_names = sorted(
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     )
-    assert len(asset_names) == 14
+    assert len(asset_names) == 12
     assert {
         "adr_governance_and_graph_sync",
         "catalyst_schedule_asset",
@@ -645,109 +645,6 @@ def test_frontier_trigger_telemetry_real_lake_disk_size_and_tabicl_artifact(
     assert triggers_pr["l12_tabicl_benchmark_pending"] is False
 
 
-def test_prewall_backtest_launchpad_job_and_unified_manifest(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from dagster import RunConfig, materialize
-
-    from tier0_sota.definitions import (
-        PrewallBacktestSetupConfig,
-        prewall_backtest_suite_run,
-        prewall_pit_audit,
-        risk_kernel_sha256_attestation,
-        unified_sota_backtest_manifest,
-    )
-
-    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
-    monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
-    manifests = tmp_path / "manifests"
-    tearsheets = manifests / "tearsheets"
-    tearsheets.mkdir(parents=True, exist_ok=True)
-    (tearsheets / "qc_lean_prewall_report.html").write_text("<html/>", encoding="utf-8")
-    (manifests / "sim_backtest_coverage_manifest.json").write_text(
-        json.dumps(
-            {
-                "compounding_run_id": "test-run-001",
-                "sessions": {"count": 15, "first_date": "2026-09-25", "last_date": "2026-10-15"},
-                "empirical_backtest": {
-                    "total_orders": 120,
-                    "total_fills": 118,
-                    "win_rate": 0.55,
-                    "total_return_pct": 1.25,
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    (manifests / "tv_official_backtest_v4_manifest.json").write_text(
-        json.dumps(
-            {
-                "strategy_sync": {"cloud_version": "4.0"},
-                "aggregate_v4_8symbols": {"aggregate_profit_factor": 0.7087},
-                "aggregate_v3_vs_v4_matched7": {"delta_aggregate_pf": 0.0509},
-                "mlflow": {"experiment_id": "16"},
-            }
-        ),
-        encoding="utf-8",
-    )
-    # Include a synthetic user home path to confirm sanitizer strips it cleanly.
-    fake_home_path = "/home/" + "alice/scratch/test.json"
-    (manifests / "sota_upstream_native_manifest.json").write_text(
-        json.dumps(
-            {
-                "summary": {"source_hint": fake_home_path, "mlflow_canonical_runs": 25},
-                "engine_reports": {"quantconnect_lean": {"total_orders": 4987}},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    # Crypto / disallowed symbols must be rejected cleanly.
-    with pytest.raises(ValueError, match="rejected"):
-        prewall_backtest_suite_run(
-            PrewallBacktestSetupConfig(symbols=["BTC-USD"], offline_dry_run=True)
-        )
-
-    res = materialize(
-        [
-            prewall_pit_audit,
-            risk_kernel_sha256_attestation,
-            prewall_backtest_suite_run,
-            unified_sota_backtest_manifest,
-        ],
-        run_config=RunConfig(
-            ops={
-                "prewall_backtest_suite_run": PrewallBacktestSetupConfig(
-                    symbols=["spy", "nvda", "soxs"],
-                    max_days=15,
-                    offline_dry_run=True,
-                )
-            }
-        ),
-    )
-    assert res.success is True
-    suite_out = res.output_for_node("prewall_backtest_suite_run")
-    assert isinstance(suite_out, dict)
-    assert suite_out["mode"] == "offline_dry_run"
-    assert suite_out["symbols"] == ["SPY", "NVDA", "SOXS"]
-    assert suite_out["paper_only"] is True
-    assert suite_out["live_execution_enabled"] is False
-
-    manifest_path = manifests / "unified_sota_backtest_manifest.json"
-    assert manifest_path.is_file()
-    raw_manifest = manifest_path.read_text(encoding="utf-8")
-    assert "/home/" not in raw_manifest
-    manifest_doc = json.loads(raw_manifest)
-    assert manifest_doc["schema_version"] == "tier0.unified-sota-backtest-manifest.v2"
-    assert len(manifest_doc["manifest_sha256"]) == 64
-    assert manifest_doc["zero_custom_html_js"] is True
-    assert manifest_doc["zero_crypto"] is True
-    assert manifest_doc["risk_kernel_sha256_match"] is True
-    assert manifest_doc["nautilus_v2"]["compounding_run_id"] == "test-run-001"
-    assert manifest_doc["quantconnect_lean"]["report_present"] is True
-    assert manifest_doc["tradingview_official_v4"]["present"] is True
-
-
 def test_persymbol_performance_manifest_dagster_asset_offline(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -759,7 +656,6 @@ def test_persymbol_performance_manifest_dagster_asset_offline(
         prewall_pit_audit,
         risk_kernel_sha256_attestation,
         shadow_replay_tca_parity_reconciliation,
-        unified_sota_backtest_manifest,
     )
 
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
@@ -770,7 +666,6 @@ def test_persymbol_performance_manifest_dagster_asset_offline(
             risk_kernel_sha256_attestation,
             paper_farm_performance_snapshot,
             shadow_replay_tca_parity_reconciliation,
-            unified_sota_backtest_manifest,
             persymbol_performance_manifest,
         ]
     )
@@ -784,106 +679,6 @@ def test_persymbol_performance_manifest_dagster_asset_offline(
     assert (manifests / "persymbol_e2e_2020_2026_manifest.json").is_file()
     assert (manifests / "persymbol_e2e_2020_2026_rows.parquet").is_file()
     assert (manifests / "persymbol_unified_summary.parquet").is_file()
-
-
-def test_unified_manifest_discovers_prewall_dossiers_in_hypothesis_order(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from tier0_sota.definitions import EXPECTED_RISK_SHA256, unified_sota_backtest_manifest
-
-    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
-    monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
-    manifests = tmp_path / "manifests"
-    (manifests / "dossiers").mkdir(parents=True)
-    stamp = "2026-11-29T22:35:11Z"
-    for hid, doc in {
-        "h1000": {"status": "PENDING", "selected_arm_id": "baseline"},
-        "h117": {
-            "schema_version": "tier0.h117.dossier.v1",
-            "created_utc": stamp,
-            "verdict": "DISCARD",
-            "selected_arm": "selective",
-        },
-        "h116": {
-            "schema_version": "tier0.prewall-h116-falsification-dossier.v1",
-            "generated_at_utc": stamp,
-            "verdict": {"overall_verdict": "DISCARD"},
-            "tuning": {"widths": {"LONG": 4, "SHORT": 4}},
-        },
-        "h111": {"status": "COMPLETE", "tuning": {"selected_arm_id": "H111_A02"}},
-        "h110": {"status": "OUT_OF_SCOPE"},
-        "historical": {"status": "NOT_A_HYPOTHESIS"},
-    }.items():
-        (manifests / f"{hid}_prewall_dossier.json").write_text(json.dumps(doc), encoding="utf-8")
-
-    unified_sota_backtest_manifest()
-    output = manifests / "unified_sota_backtest_manifest.json"
-    result = json.loads(output.read_bytes())
-    hypotheses = result["nautilus_v2"]["hypotheses_dossiers"]
-    assert list(hypotheses) == ["h111", "h116", "h117", "h1000"]
-    assert hypotheses["h111"]["status"] == "COMPLETE"
-    assert hypotheses["h111"]["selected_arm_id"] == "H111_A02"
-    assert hypotheses["h116"]["status"] == hypotheses["h117"]["status"] == "DISCARD"
-    assert hypotheses["h116"]["generated_at_utc"] == hypotheses["h117"]["generated_at_utc"] == stamp
-    assert hypotheses["h116"]["selected_arm_id"] is None  # Per-leg widths, not a single arm ID.
-    assert hypotheses["h117"]["selected_arm_id"] == "selective"
-    assert hypotheses["h117"]["schema_version"] == "tier0.h117.dossier.v1"
-    assert hypotheses["h1000"]["selected_arm_id"] == "baseline"
-    assert result["conviction_leverage_dossier"] == {
-        "present": False,
-        "verdict": None,
-        "dry_run": None,
-        "risk_kernel_sha256": None,
-        "generated_at_utc": None,
-    }
-
-    # research.write_conviction_leverage_prewall_dossier emits the verdict on its measured leg.
-    conviction = {
-        "holdout_six_gate": {"SHORT": {"verdict": "DISCARD"}},
-        "promoted_1x_and_2x": False,
-        "risk_kernel_sha256": EXPECTED_RISK_SHA256,
-        "generated_at_utc": stamp,
-    }
-    (manifests / "dossiers" / "conviction_leverage_prewall_dossier.json").write_text(
-        json.dumps(conviction), encoding="utf-8"
-    )
-    unified_sota_backtest_manifest()
-    assert json.loads(output.read_bytes())["conviction_leverage_dossier"] == {
-        "present": True,
-        "verdict": "DISCARD",
-        "dry_run": False,
-        "risk_kernel_sha256": EXPECTED_RISK_SHA256,
-        "generated_at_utc": stamp,
-    }
-
-    # A dry-run dossier must never appear as a measured promotion.
-    (manifests / "dossiers" / "conviction_leverage_prewall_dossier.json").write_text(
-        json.dumps(
-            {
-                "dry_run": True,
-                "promoted_1x_and_2x": True,
-                "risk_kernel_sha256": EXPECTED_RISK_SHA256,
-                "generated_at_utc": stamp,
-            }
-        ),
-        encoding="utf-8",
-    )
-    # Legacy prewall_h118_falsification_dossier fallback and non-dict tuning list must not crash.
-    (manifests / "prewall_h118_falsification_dossier.json").write_text(
-        json.dumps(
-            {
-                "status": "COMPLETE",
-                "tuning": [{"arm": "A"}],
-                "selected_arm": "H118_A",
-            }
-        ),
-        encoding="utf-8",
-    )
-    unified_sota_backtest_manifest()
-    res_dry = json.loads(output.read_bytes())
-    assert res_dry["conviction_leverage_dossier"]["verdict"] == "DRY_RUN"
-    assert res_dry["conviction_leverage_dossier"]["dry_run"] is True
-    assert res_dry["nautilus_v2"]["hypotheses_dossiers"]["h118"]["selected_arm_id"] == "H118_A"
 
 
 def test_paper_farm_performance_snapshot_sentinel590_companion_controls(

@@ -7179,7 +7179,6 @@ def build_unified_performance_scoreboard(
         "ibkr_gateway_ready": bool(ibkr_doc.get("ready") is True),
     }
 
-    unified_bt = _read_json_safe(manifest_dir / "unified_sota_backtest_manifest.json")
     sim_cov = _read_json_safe(manifest_dir / "sim_backtest_coverage_manifest.json")
     mtf_play = _read_json_safe(manifest_dir / "prewall_mtf_volume_leverage_playback_study.json")
     em_tune = _read_json_safe(manifest_dir / "early_mover_tuning_manifest.json")
@@ -7201,19 +7200,14 @@ def build_unified_performance_scoreboard(
         else None
     )
     sim_sec = {
-        "present": bool(unified_bt or sim_cov or mtf_play or em_tune or latest_dossier),
+        "present": bool(sim_cov or mtf_play or em_tune or latest_dossier),
         "prewall_cutoff_iso": (
-            unified_bt.get("prewall_cutoff_iso")
+            sim_cov.get("prewall_cutoff_iso")
             or mtf_play.get("prewall_cutoff_iso")
             or em_tune.get("prewall_cutoff_iso")
             or latest_dossier.get("prewall_cutoff_iso")
         ),
-        "unified_backtest_generated_at_utc": unified_bt.get("generated_at_utc"),
-        "risk_kernel_sha256_match": (
-            unified_bt.get("risk_kernel_sha256_match")
-            if unified_bt
-            else sim_cov.get("risk_kernel_sha256_match")
-        ),
+        "risk_kernel_sha256_match": sim_cov.get("risk_kernel_sha256_match"),
         "sim_coverage_present": bool(sim_cov),
         "mtf_playback_present": bool(mtf_play),
         "mtf_playback_generated_at_utc": mtf_play.get("generated_at_utc"),
