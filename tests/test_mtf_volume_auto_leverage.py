@@ -24,6 +24,7 @@ from tier0_sota import discovery as disc
 from tier0_sota import risk as rk
 from tier0_sota.live import execution, runner, scanner
 from tier0_sota.live import paper_farm as pf
+from tier0_sota.tv import tickets
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -398,6 +399,52 @@ def test_scarcity_empirical_bayes_penalizes_thin_history_and_unlocks_proxy_and_m
     assert blocked_rpm.blocked_reason == "PROTECTIVE_EXIT_RATE_RESERVE_ONLY"
     # Exit slot remains reserved and usable even when entry is blocked.
     assert tight_budget.try_consume(101.1, is_exit=True) is True
+
+
+@pytest.mark.parametrize(
+    ("spread_bps", "tier", "leverage"),
+    [
+        (0.0, "MAX_AUTO_LEVERAGE_EXTREME_VOLUME", 4.0),
+        (15.0, "MAX_AUTO_LEVERAGE_EXTREME_VOLUME", 4.0),
+        (15.1, "SCARCE_OR_LOW_CONFIDENCE", 0.5),
+        (None, "SCARCE_OR_LOW_CONFIDENCE", 0.5),
+    ],
+)
+def test_an_unknown_spread_gets_no_leverage(
+    spread_bps: float | None, tier: str, leverage: float
+) -> None:
+    """In regular hours a spread of at most 15 bps may get leverage. Unknown is not enough."""
+    row = {
+        "symbol": "NVDA",
+        "session": "RTH",
+        "last_price": 130.0,
+        "daily_change_pct": 2.8,
+        "move_from_open_pct": 2.8,
+        "dollar_vol": 45_000_000.0,
+        "spread_bps": spread_bps,
+        "tod_rvol": 3.2,
+        "bar_vol_ratio": 4.2,
+        "vol_buildup_ratio": 2.4,
+        "vol_zscore": 3.5,
+        "mtf_summary": {"mtf_alignment_score": 92.0, "intervals_available_count": 5},
+        "macro_regime": 1,
+        "stress_vix_level": 16.0,
+    }
+    edge = {
+        "n_ignition_events": 145,
+        "n_reconcile_events": 12,
+        "ignition_1r_hit_rate": 0.64,
+        "ignition_stop_survival_rate": 0.88,
+        "research_conviction_score": 90.0,
+    }
+    (hint,), _, _ = scanner.compute_first_hint_unusual_volume_movers(
+        [row], historical_edge_by_symbol={"NVDA": edge}
+    )
+    assert hint["recommended_auto_leverage_tier"] == tier
+    assert tickets._extract_m4_early_mover_fields(hint)["max_permitted_leverage"] == leverage
+    paper = pf.build_opportunity_from_mover_row(row | edge, side="LONG")
+    assert paper is not None
+    assert paper.leverage_tier == tier
 
 
 @pytest.mark.parametrize(

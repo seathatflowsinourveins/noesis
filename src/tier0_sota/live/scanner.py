@@ -5740,7 +5740,8 @@ def _compute_first_hint_opportunity_enrichment(
         symbol=sym,
         side="LONG" if side == "BUY" else "SHORT",
         session=session_lit,
-        spread_bps=Decimal(str(round(max(0.0, spread_bps if spread_bps is not None else 5.0), 4))),
+        # Unknown is not enough for leverage (ADR-0039): it counts as far too wide.
+        spread_bps=Decimal(str(round(max(0.0, 999.0 if spread_bps is None else spread_bps), 4))),
         dollar_vol_usd=Decimal(str(round(max(0.0, dollar_vol), 2))),
         natr_pct=Decimal(str(round(natr_val, 6))),
         mtf_alignment_score=Decimal(str(round(eff_mtf, 4))),
