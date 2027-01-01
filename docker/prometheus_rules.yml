@@ -169,7 +169,7 @@ groups:
           lane: paper
         annotations:
           summary: "Tier-0 FINRA TRF darkpool surge on {{ $labels.symbol }} [{{ $labels.session }} / {{ $labels.calibrated_category }}] ({{ $value | humanizePercentage }})"
-          description: "Off-exchange FINRA TRF darkpool volume ratio crossed >= 45% on {{ $labels.symbol }} during {{ $labels.session }} (category={{ $labels.calibrated_category }}, severity={{ $labels.severity }}, TRF={{ $value | humanizePercentage }})."
+          description: "Off-exchange FINRA TRF darkpool volume ratio crossed >= 45% on {{ $labels.symbol }} during {{ $labels.session }} (category={{ $labels.calibrated_category }}, TRF={{ $value | humanizePercentage }})."
 
       - alert: Tier0ParabolicClimaxReversalArmed
         expr: max(tier0_momentum_climax_reversal_count) > 0 or max(tier0_paper_farm_peak_reverse_armed_count) > 0
@@ -230,7 +230,7 @@ groups:
           description: "Sustained host CPU saturation detected via OTel host_metrics; inspect active runs, IDE processes, or runaway workers."
 
       - alert: Tier0WorkstationHighMemoryUsed
-        expr: 100 * system_memory_usage_bytes{state="used"} / sum(system_memory_usage_bytes) > 85
+        expr: 100 * max(system_memory_utilization_ratio{state="used"}) > 85
         for: 10m
         labels:
           severity: warning
@@ -392,6 +392,7 @@ groups:
   - name: tier0_sota_watchdog_alerts
     interval: 30s
     rules:
+      # pint disable alerts/comparison
       - alert: Watchdog
         expr: vector(1)
         labels:

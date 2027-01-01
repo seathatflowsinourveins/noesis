@@ -399,11 +399,11 @@ def test_prewall_ab_benchmark_determinism_and_compounding_reflection_scoreboard(
     assert sb["live_counterfactual"]["observational_postwall_only"] is True
     assert (tmp_path / "compounding_feedback_policy_manifest.json").is_file()
 
-    # DSPy must NOT rubber-stamp HEALTHY when profit_factor < 1.0 and expectancy_usd < 0
-    live_ref = rep["dspy"]["live_reflection"]
-    assert live_ref["performance_health_status"] in {"REMEDIATION_REQUIRED", "REGRESSING"}
-    assert live_ref["remediation_required"] is True
-    assert live_ref["required_upstream_remediations"]
+    # The report must NOT say HEALTHY when profit_factor < 1.0 and expectancy_usd < 0
+    health = rep["performance_health"]
+    assert health["performance_health_status"] in {"REMEDIATION_REQUIRED", "REGRESSING"}
+    assert health["remediation_required"] is True
+    assert health["required_upstream_remediations"]
 
 
 def test_nonstop_loop_stage4_calls_tca_sync_and_feedback_policy_summary(
@@ -415,7 +415,7 @@ def test_nonstop_loop_stage4_calls_tca_sync_and_feedback_policy_summary(
     def _fake_tca_parity(**kw: Any) -> dict[str, Any]:
         calls["tca_parity_kwargs"] = kw
         doc = {
-            "schema_version": "tier0.tca-parity-reconciliation-manifest.v1",
+            "schema_version": "tier0.tca-parity-reconciliation-manifest.v2",
             "generated_at_utc": "2026-11-30T22:00:00+00:00",
             "parity_within_2x_envelope": True,
             "total_paper_fills": 42,
@@ -518,8 +518,17 @@ def test_dspy_performance_health_gating_and_risk_invariants() -> None:
                 philosophy_charter="", optuna_trial_summary="", paper_farm_snapshot=""
             )
 
-    from evals.dspy_self_reflect import run_live_dspy_reflection, verify_dspy_reflection_module
+    from evals.dspy_self_reflect import verify_dspy_reflection_module
+    from evals.pit_seal import SealedHoldoutViolationError
     from scripts import run_compounding_reflection as reflection
+
+    # The date guard refuses days after the sealed window too, and it runs first: reading any
+    # field before it would raise a TypeError.
+    class Unread(dict[str, Any]):
+        get = None
+
+    with pytest.raises(SealedHoldoutViolationError):
+        reflection.assess_performance_health(Unread(trade_date="2026-10-16"))
 
     empty = reflection.run_prewall_ab_benchmark(
         [], cost_bps_1x=Decimal("1"), enable_sim_modules=False
@@ -538,30 +547,32 @@ def test_dspy_performance_health_gating_and_risk_invariants() -> None:
     )
     assert empty["delta_oos_bps"] is None and empty["sota_beats_baseline"] is None
     assert (
-        reflect.assess_performance_health({"sim_ab_benchmark": empty})["performance_health_status"]
+        reflection.assess_performance_health({"sim_ab_benchmark": empty})[
+            "performance_health_status"
+        ]
         == "UNKNOWN"
     )
     assert (
-        reflect.assess_performance_health(
+        reflection.assess_performance_health(
             {"sim_ab_benchmark": {"sota_closed_loop_v2": {"n_trades": 0, "oos_mean_bps": 0}}}
         )["performance_health_status"]
         == "UNKNOWN"
     )
     neutral = {"roundtrips": 0, "profit_factor": 1.0, "expectancy_usd": 0.0}
-    no_trades = reflect.assess_performance_health(
+    no_trades = reflection.assess_performance_health(
         {"performance_metrics": neutral, "live_performance_metrics": neutral}
     )
     assert no_trades["performance_health_status"] == "UNKNOWN"
     assert no_trades["performance_metrics"]["profit_factor"] is None
     assert no_trades["performance_metrics"]["expectancy_usd"] is None
-    missing = run_live_dspy_reflection({}, offline=True)
+    missing = reflection.assess_performance_health({})
     assert missing["performance_health_status"] == "UNKNOWN"
     assert missing["remediation_required"] is None
     wiring = verify_dspy_reflection_module()
     assert wiring["ok"] is True
 
     # Negative PF / expectancy -> REMEDIATION_REQUIRED or REGRESSING
-    neg_res = run_live_dspy_reflection(
+    neg_res = reflection.assess_performance_health(
         {
             "optuna": {"best_profile": "core_24x5_compound"},
             "performance_metrics": {
@@ -574,8 +585,7 @@ def test_dspy_performance_health_gating_and_risk_invariants() -> None:
             },
             "sim_ab_benchmark": {"sota_closed_loop_v2": {"oos_mean_bps": -4.5}},
             "quarantined_symbols": ["SOXL", "ANDD"],
-        },
-        offline=True,
+        }
     )
     assert neg_res["performance_health_status"] == "REGRESSING"
     assert neg_res["remediation_required"] is True
@@ -583,7 +593,7 @@ def test_dspy_performance_health_gating_and_risk_invariants() -> None:
     assert any("sim_oos_bps" in r for r in neg_res["remediation_reasons"])
 
     # Healthy positive PF / expectancy / OOS sim -> HEALTHY
-    pos_res = run_live_dspy_reflection(
+    pos_res = reflection.assess_performance_health(
         {
             "optuna": {"best_profile": "core_24x5_compound"},
             "performance_metrics": {
@@ -596,8 +606,7 @@ def test_dspy_performance_health_gating_and_risk_invariants() -> None:
             },
             "sim_ab_benchmark": {"sota_closed_loop_v2": {"oos_mean_bps": 14.2}},
             "quarantined_symbols": [],
-        },
-        offline=True,
+        }
     )
     assert pos_res["performance_health_status"] == "HEALTHY"
     assert pos_res["remediation_required"] is False

@@ -381,25 +381,27 @@ def test_dspy_reflection_module_and_dagster_definitions(
         "inspect_safety_and_philosophy_eval",
         "paper_farm_performance_snapshot",
         "persymbol_performance_manifest",
-        "prewall_backtest_suite_run",
         "prewall_pit_audit",
         "risk_kernel_sha256_attestation",
         "shadow_replay_tca_parity_reconciliation",
         "sim_vs_paper_parity_reconciliation",
-        "unified_sota_backtest_manifest",
     ]
     schedule_names = sorted(s.name for s in (defs.schedules or []))
     assert schedule_names == [
         "daily_compounding_reflection_schedule",
         "daily_frontier_and_parity_schedule",
-        "weekday_promptfoo_regression_schedule",
         "weekday_pydantic_dbos_edgar_catalyst_schedule",
     ]
 
 
-def test_compounding_reflection_offline_tmp_path(tmp_path: Path) -> None:
+def test_compounding_reflection_offline_tmp_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from scripts.run_compounding_reflection import run_compounding_reflection
 
+    # The run needs no DSPy: `import dspy` fails from here on.
+    for name in ("dspy", "evals.dspy_self_reflect"):
+        monkeypatch.setitem(sys.modules, name, None)
     rep = run_compounding_reflection(offline=True, manifest_dir=tmp_path)
     manifest_file = tmp_path / "compounding_self_reflection_manifest.json"
     assert manifest_file.is_file()
@@ -409,7 +411,7 @@ def test_compounding_reflection_offline_tmp_path(tmp_path: Path) -> None:
     assert len(rep["optuna"]["profiles"]) == 3
     assert rep["inspect"]["samples_count"] == 7
     assert rep["inspect"]["accuracy"] == 1.0
-    assert rep["dspy"]["ok"] is True
+    assert "dspy" not in rep
 
 
 def test_discovery_env_parameterization() -> None:
@@ -499,8 +501,6 @@ def test_compounding_reflection_cross_leg_empirical_pbo_and_no_hardcoded_pbo(
     assert skf["oos_strictly_out_of_sample"] is True
     assert skf["in_sample_observations"] >= 3 and skf["oos_observations"] >= 2
     assert isinstance(skf["oos_mean_bps"], float)
-    assert rep["dspy"]["live_reflection"]["executed_live"] is False
-    assert rep["dspy"]["live_reflection"]["metric_score"] is None
 
     # Second run on the same optuna.db must carry cumulative n_trials_total >= 6 (no undercounting).
     rep2 = run_compounding_reflection(offline=True, mode="offline", manifest_dir=tmp_path)
@@ -1167,7 +1167,7 @@ def test_scanner_sec_pit_catalysts_and_frontier_telemetry_wiring(
     asset_names = [
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     ]
-    assert len(asset_names) == 14
+    assert len(asset_names) == 12
 
     ft_rep = frontier_trigger_telemetry()
     assert isinstance(ft_rep, dict)

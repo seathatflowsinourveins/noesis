@@ -348,7 +348,7 @@
         {
           "name": "uv",
           "package": "uv",
-          "pinned_version": "0.13.11",
+          "pinned_version": "0.14.0",
           "peer_wave26_version": "0.13.12",
           "upstream_repo_url": "https://github.com/astral-sh/uv",
           "upstream_map_layer": "L0",

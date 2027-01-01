@@ -24,7 +24,7 @@ import time_machine
 import yaml
 
 from tier0_sota.catalyst_research import (
-    CLAUDE_OPUS_55_MIN_OUTPUT_TOKENS,
+    CLAUDE_OPUS_56_MIN_OUTPUT_TOKENS,
     DEFAULT_OMNIROUTE_API_BASE,
     DEFAULT_OMNIROUTE_MODELS,
     GEMINI4_CARBON_MIN_OUTPUT_TOKENS,
@@ -220,11 +220,13 @@ def test_three_family_catalog_validates_plans_without_paid_lm_builders() -> None
     # canonical dspy_self_reflect / decimal_meter delegation + num_retries==0 + pool/TTL guards.
     assert "gemini/gemini-4-neon" in OMNIROUTE_FRONTIER_PAID_KEY_MODELS
     assert "gemini/gemini-4-carbon" in OMNIROUTE_FRONTIER_PAID_KEY_MODELS
-    assert "anthropic/claude-opus-5-5" in OMNIROUTE_FRONTIER_PAID_KEY_MODELS
+    assert "anthropic/claude-opus-5-6" in OMNIROUTE_FRONTIER_PAID_KEY_MODELS
+    assert "anthropic/claude-sonnet-5-6" in OMNIROUTE_FRONTIER_PAID_KEY_MODELS
     # evals.dspy_self_reflect has the final say on these IDs, so it must admit every one.
     for listed in OMNIROUTE_FRONTIER_PAID_KEY_MODELS:
         cfg = resolve_omniroute_direct_config(model=listed, env=VALID_OMNIROUTE_ENV)
         assert cfg.models == (listed,)
+        assert cfg.families == (listed.partition("/")[0],)
     assert (
         resolve_omniroute_model_min_tokens("gemini/gemini-4-neon")
         == GEMINI4_NEON_MIN_OUTPUT_TOKENS
@@ -241,10 +243,14 @@ def test_three_family_catalog_validates_plans_without_paid_lm_builders() -> None
         == 8192
     )
     assert (
-        resolve_omniroute_model_min_tokens("anthropic/claude-opus-5-5")
-        == CLAUDE_OPUS_55_MIN_OUTPUT_TOKENS
+        resolve_omniroute_model_min_tokens("anthropic/claude-opus-5-6")
+        == CLAUDE_OPUS_56_MIN_OUTPUT_TOKENS
         == 4096
     )
+    with pytest.raises(OmniRouteDirectPolicyError, match="Output token floor"):
+        resolve_omniroute_direct_config(
+            model="anthropic/claude-opus-5-6", max_tokens=2048, env=VALID_OMNIROUTE_ENV
+        )
 
     neon_cfg = resolve_omniroute_direct_config(
         model="gemini/gemini-4-neon", env=VALID_OMNIROUTE_ENV
@@ -259,7 +265,7 @@ def test_three_family_catalog_validates_plans_without_paid_lm_builders() -> None
     assert carbon_cfg.max_tokens == 8192
     with pytest.raises(OmniRouteDirectPolicyError, match="cache_write_ttl"):
         resolve_omniroute_direct_config(
-            model="anthropic/claude-opus-5-5",
+            model="anthropic/claude-opus-5-6",
             cache_control={"type": "ephemeral", "ttl": "1h"},
             cache_write_ttl="none",
             env=VALID_OMNIROUTE_ENV,
@@ -428,6 +434,8 @@ def test_output_token_floor_4096_fails_closed(bad_max_tokens: Any) -> None:
         ("anthropic/claude-sonnet-4-5", "Legacy model"),
         ("anthropic/claude-haiku-4-5", "Legacy model"),
         ("anthropic/claude-opus-5-5", "allowlist"),
+        ("anthropic/claude-sonnet-5-5", "allowlist"),
+        ("anthropic/claude-unknown-9", "allowlist"),
         ("gemini/gemini-4-neon", "allowlist"),
         ("openai/unknown-model", "allowlist"),
     ],
@@ -436,17 +444,8 @@ def test_combo_auto_legacy_and_unlisted_models_fail_closed(
     bad_model: str, expected_match: str
 ) -> None:
     """Reject combo/*, auto/*, retired legacy, and unlisted models; enforce frontier floors."""
-    # W50C: opus-5-5 & gemini-4-neon are now admitted frontier models (preserving node IDs!),
-    # verified at canonical floors while rejecting below-floor tokens & unlisted models.
-    if bad_model == "anthropic/claude-opus-5-5":
-        assert validate_omniroute_direct_model(bad_model) == ("anthropic", bad_model)
-        with pytest.raises(OmniRouteDirectPolicyError, match="Output token floor"):
-            resolve_omniroute_direct_config(
-                model=bad_model, max_tokens=2048, env=VALID_OMNIROUTE_ENV
-            )
-        with pytest.raises(OmniRouteDirectPolicyError, match="allowlist"):
-            validate_omniroute_direct_model("anthropic/claude-unknown-9")
-        return
+    # W50C: gemini-4-neon is now an admitted frontier model (preserving node IDs!),
+    # verified at its canonical floor while rejecting below-floor tokens & unlisted models.
     if bad_model == "gemini/gemini-4-neon":
         assert validate_omniroute_direct_model(bad_model) == ("gemini", bad_model)
         with pytest.raises(OmniRouteDirectPolicyError, match="Output token floor"):

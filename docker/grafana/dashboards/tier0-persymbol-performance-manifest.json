@@ -420,7 +420,7 @@
     {
       "id": 10,
       "type": "table",
-      "title": "Sim Shadow-Replay vs Paper TCA Drift & 8.0 bps 2x Envelope ($symbol)",
+      "title": "Paper TCA Within 2x Cost Envelope ($symbol)",
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 21},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "transformations": [
@@ -440,43 +440,21 @@
           "id": "organize",
           "options": {
             "renameByName": {
-              "Value #A": "Slippage Drift (bps)",
-              "Value #B": "Fill Rate Drift",
-              "Value #C": "Within 2x Envelope"
+              "Value": "Within 2x Envelope"
             }
           }
         }
       ],
       "fieldConfig": {
-        "defaults": {
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {"color": "green", "value": null},
-              {"color": "red", "value": 8}
-            ]
-          }
-        },
+        "defaults": {},
         "overrides": []
       },
       "targets": [
         {
-          "expr": "tier0_persymbol_tca_slippage_drift_bps{symbol=~\"$symbol\"}",
-          "format": "table",
-          "instant": true,
-          "refId": "A"
-        },
-        {
-          "expr": "tier0_persymbol_tca_fill_rate_drift{symbol=~\"$symbol\"}",
-          "format": "table",
-          "instant": true,
-          "refId": "B"
-        },
-        {
           "expr": "tier0_persymbol_tca_within_2x_envelope{symbol=~\"$symbol\"}",
           "format": "table",
           "instant": true,
-          "refId": "C"
+          "refId": "A"
         }
       ]
     },

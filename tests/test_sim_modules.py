@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from functools import partial
+from types import SimpleNamespace
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -451,6 +454,82 @@ def test_short_borrow_ctb_matches_paper_farm_and_debits_nautilus_account() -> No
     assert with_ctb.total_return_pct < no_ctb.total_return_pct
 
 
+@pytest.mark.parametrize(
+    ("signals", "paid_days"),
+    [
+        ({(25, 15, 1): -1}, [("2026-09-25", 3), ("2026-09-28", 1)]),
+        ({(27, 20, 6): -1}, [("2026-09-27", 1), ("2026-09-28", 1)]),
+        (
+            {(25, 15, 1): -1, (25, 15, 3): 0, (27, 20, 6): -1},
+            [("2026-09-25", 3), ("2026-09-27", 1), ("2026-09-28", 1)],
+        ),
+        (
+            {(25, 15, 1): -1, (27, 20, 6): 0, (27, 20, 8): -1},
+            [("2026-09-25", 3), ("2026-09-27", 1), ("2026-09-28", 1)],
+        ),
+    ],
+)
+def test_friday_pays_the_borrowing_fee_for_the_weekend(
+    signals: dict[tuple[int, int, int], int], paid_days: list[tuple[str, int]]
+) -> None:
+    """100 shares are sold short at 50 and held until Monday. At 36% a year, a day costs 5 dollars.
+
+    The 25th is a Friday. A position opened on Sunday night pays for Sunday, also if an earlier one
+    paid on Friday and was closed then or on Sunday night.
+    """
+    starts = ((25, 15, 0), (27, 20, 5), (28, 10, 0))
+    ts = [_et_ns(2026, 9, *start) + i * _MIN_NS for start in starts for i in range(4)]
+    borrow = ShortBorrowCtbRecallModule(
+        ShortBorrowCtbRecallConfig(annual_ctb_rate_by_symbol={"SMCI": Decimal("0.36")})
+    )
+    result = eng.run_nautilus_signal_backtest(
+        _make_bars_df("SMCI", ts, [(50.0, 50.0, 50.0, 50.0)] * 12),
+        {_et_ns(2026, 9, *time): signal for time, signal in signals.items()},
+        fixed_qty=100,
+        auto_reverse=False,
+        modules=[borrow],
+    )
+    assert result.fills_total == len(signals)  # still open on Monday
+    assert [(a["session_date"], a["accrual_days"]) for a in borrow.ctb_accruals] == paid_days
+    assert borrow.total_ctb_fee_usd == 5 * sum(days for _, days in paid_days)
+
+
+def test_friday_pays_for_its_own_shares_and_its_own_weekend() -> None:
+    """150 shares pay as 200 on Friday the 18th. 50 more cost nothing extra on Saturday and Sunday.
+
+    The next 50, added on Sunday night, pay for Sunday. The run has no prices on Friday the 25th, so
+    the Sunday after it is not paid yet. Another stock, sold short at the same moment, does not
+    matter.
+    """
+    borrow = ShortBorrowCtbRecallModule(
+        ShortBorrowCtbRecallConfig(annual_ctb_rate_by_symbol={"SMCI": Decimal("0.36")})
+    )
+    steps = ((18, 12, 150), (19, 12, 200), (20, 12, 200), (20, 20, 250), (21, 12, 250))
+    for day, hour, shares in (*steps, (27, 12, 250)):
+        positions = [
+            SimpleNamespace(
+                instrument_id=nm.InstrumentId.from_str(name),
+                is_open=True,
+                is_short=True,
+                quantity=nm.Quantity.from_int(quantity),
+                avg_px_open=50.0,
+                ts_opened=1,
+            )
+            for name, quantity in (("SMCI.XNAS", shares), ("AMD.XNAS", 100))
+        ]
+        context: Any = SimpleNamespace(positions=positions, base_currency=None)
+        borrow.process(_et_ns(2026, 9, day, hour, 0), context)
+    rows = [a for a in borrow.ctb_accruals if a["symbol"] == "SMCI"]
+    assert [
+        (a["session_date"], a["short_qty"], a["round_lot_qty"], a["fee_usd"]) for a in rows
+    ] == [
+        ("2026-09-18", 150, 200, 30),
+        ("2026-09-20", 50, 100, 5),
+        ("2026-09-21", 250, 300, 15),
+        ("2026-09-27", 250, 300, 15),
+    ]
+
+
 def test_short_borrow_locate_cap_blocks_oversized_short_in_engine() -> None:
     """Per-symbol locate cap rejects short entries exceeding available locate inventory."""
     t0 = _et_ns(2026, 10, 14, 10, 0)
@@ -678,3 +757,141 @@ def test_microstructure_fill_model_validation_and_determinism() -> None:
     m2 = UsEquitiesMicrostructureFillModel(prob_fill_on_limit=0.5, prob_slippage=0.5, random_seed=7)
     assert [m1.is_limit_filled() for _ in range(10)] == [m2.is_limit_filled() for _ in range(10)]
     assert [m1.is_slipped() for _ in range(10)] == [m2.is_slipped() for _ in range(10)]
+    assert m1.stops_at_market_price is False
+
+
+@pytest.mark.parametrize("side", [1, -1])
+@pytest.mark.parametrize(
+    ("opens", "worst", "loss_usd", "loss_at_market_usd"),
+    [
+        (100.0, 95.0, 200.94, 500.96),  # jumps past the stop inside the minute
+        (100.0, 98.0, 200.94, 200.96),  # passes the stop by a cent
+        (100.0, 98.01, 200.94, 199.96),  # only touches the stop
+        (95.0, 95.0, 501.94, 500.96),  # opens beyond the stop
+    ],
+)
+def test_a_stop_at_the_market_price_pays_for_a_jump_inside_a_minute(
+    side: int, opens: float, worst: float, loss_usd: float, loss_at_market_usd: float
+) -> None:
+    """100 shares at 100, the stop at 98.01. A minute has 10 shares, so most trade a cent worse.
+
+    With the option, all shares trade at the worst price. A short position is mirrored.
+    """
+    t0 = _et_ns(2026, 9, 30, 10, 0)
+    bars = [(100.0, 100.0)] * 3 + [(opens, worst), (100.0, 100.0)]
+    mirror = [(100 + side * (o - 100), 100 + side * (c - 100)) for o, c in bars]
+    run = partial(
+        eng.run_nautilus_signal_backtest,
+        _make_bars_df(
+            "NVDA",
+            [t0 + i * _MIN_NS for i in range(5)],
+            [(o, max(o, c), min(o, c), c) for o, c in mirror],
+            vol=10.0,
+        ),
+        {t0 + _MIN_NS: side},
+        starting_cash=100_000,
+        cost_bps_per_side=0,
+        rth_entry_mode="MARKET",
+        fixed_qty=100,
+        auto_reverse=False,
+        auto_reentry=False,
+        prob_slippage=0.0,
+    )
+    for result, loss in ((run(), loss_usd), (run(stops_at_market_price=True), loss_at_market_usd)):
+        assert result.fills_total == 2  # the entry and the stop
+        assert result.total_return_pct * 1_000 == pytest.approx(-loss, abs=0.001)
+
+
+@pytest.mark.parametrize(
+    ("side", "price", "worst", "later", "slip", "bps", "qty", "loss_usd"),
+    [
+        (1, 1.10, 1.05, 1.10, 0.0, 0, 1_000, 50),
+        (1, 1.10, 1.05, 1.02, 0.0, 0, 1_000, 50),  # the same with four decimals
+        (1, 1.10, 1.05, 1.10, 1.0, 0, 1_000, 70),  # bought at 1.11, sells at 1.04
+        (1, 1.10, 1.05, 1.02, 1.0, 0, 1_000, 70),  # the same with four decimals
+        (1, 1.10, 1.05, 1.10, 0.0, 50, 1_000, 70),  # both 0.5% worse, in whole cents
+        (1, 1.10, 1.05, 1.02, 0.0, 50, 1_000, 70),  # the same with four decimals
+        (-1, 1.04, 1.08, 1.04, 0.0, 0, 1_000, 40),
+        (-1, 0.97, 0.9999, 0.97, 1.0, 0, 1_000, 30.1),  # sold at 0.9699, bought back at 1.00
+        (1, 0.01, 0.0095, 0.01, 0.0, 0, 2_000_000, 1_000),  # sells every share
+    ],
+)
+def test_a_stop_at_the_market_price_follows_one_rule_for_two_and_four_decimals(
+    side: int,
+    price: float,
+    worst: float,
+    later: float,
+    slip: float,
+    bps: int,
+    qty: int,
+    loss_usd: float,
+) -> None:
+    """The price reaches `worst` inside a minute and comes back. The stop trades at `worst`.
+
+    A price below 1.03 anywhere in the run gives a stock four decimals. From one dollar on, a price
+    has whole cents all the same (Rule 612), also after the random extra tick.
+    """
+    t0 = _et_ns(2026, 9, 30, 10, 0)
+    flat = (price, price, price, price)
+    dip = (price, max(price, worst), min(price, worst), price)
+    result = eng.run_nautilus_signal_backtest(
+        _make_bars_df(
+            "PENY",
+            [t0 + i * _MIN_NS for i in range(5)],
+            [flat] * 3 + [dip, (later, later, later, later)],
+            vol=1e8,
+        ),
+        {t0 + _MIN_NS: side},
+        starting_cash=100_000,
+        cost_bps_per_side=0,
+        rth_entry_mode="MARKET",
+        fixed_qty=qty,
+        auto_reverse=False,
+        auto_reentry=False,
+        prob_slippage=slip,
+        slippage_bps=bps,
+        stops_at_market_price=True,
+    )
+    assert result.fills_total == 2
+    assert result.total_return_pct * 1_000 == pytest.approx(-loss_usd, abs=0.001)
+
+
+def test_a_stop_at_the_market_price_needs_a_bid_and_an_ask() -> None:
+    """If one of them is missing, the model invents none, as `BestPriceFillModel`."""
+    model = UsEquitiesMicrostructureFillModel(stops_at_market_price=True)
+    px, cent = nm.Price.from_str("95.00"), nm.Price.from_str("0.01")
+    stock = SimpleNamespace(
+        id=nm.InstrumentId.from_str("NVDA.XNAS"), price_precision=2, price_increment=cent
+    )
+    for side in (nm.OrderSide.SELL, nm.OrderSide.BUY):
+        stop = SimpleNamespace(
+            order_type=nm.OrderType.STOP_MARKET, side=side, quantity=nm.Quantity.from_int(100)
+        )
+        assert model.get_orderbook_for_fill_simulation(stock, stop, px, px) is not None
+        assert model.get_orderbook_for_fill_simulation(stock, stop, None, px) is None
+        assert model.get_orderbook_for_fill_simulation(stock, stop, px, None) is None
+
+
+def test_the_option_does_not_change_orders_outside_regular_hours() -> None:
+    """Entry by a limit order, exit by a stop limit order: both keep NautilusTrader's rule.
+
+    The minutes of the signal and of the stop have few shares, so both orders fill in parts.
+    """
+    t0 = _et_ns(2026, 9, 30, 17, 0)
+    flat, fallen = (100.0, 100.0, 100.0, 100.0), (98.3, 98.3, 98.3, 98.3)
+    rows = [flat, flat, flat, flat, (100.0, 100.0, 98.4, 98.4), fallen]
+    shares = pl.Series("v", [200.0, 200.0, 1e6, 1e6, 10.0, 10.0])
+    run = partial(
+        eng.run_nautilus_signal_backtest,
+        _make_bars_df("NVDA", [t0 + i * _MIN_NS for i in range(6)], rows).with_columns(shares),
+        {t0 + _MIN_NS: 1},
+        starting_cash=100_000,
+        cost_bps_per_side=0,
+        fixed_qty=100,
+        auto_reverse=False,
+        auto_reentry=False,
+        prob_slippage=0.0,
+    )
+    before, now = run(), run(stops_at_market_price=True)
+    assert before.fills_total == now.fills_total == 2
+    assert before.total_return_pct == now.total_return_pct
