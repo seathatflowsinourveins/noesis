@@ -535,7 +535,11 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             "uv run --no-sync ruff check .",
             "uv run --no-sync ruff format --check src tests scripts evals",
         ],
-        "types-and-dependencies": ["uv run --no-sync ty check", "uv run --no-sync deptry ."],
+        "types-and-dependencies": [
+            "uv run --no-sync ty check",
+            "uv run --no-sync deptry .",
+            "uv run --no-sync lint-imports --no-cache",
+        ],
         "formal-and-docs": [
             "uv run --no-sync python evals/formal_risk_z3.py",
             "uv run --no-sync python scripts/sync_manifest.py --check",
@@ -2522,6 +2526,7 @@ def test_scheduled_drift_audit_and_release_verification_parity() -> None:
     # 2. release.yml verify-and-package mirrors ci.yml (zensical strict, Inspect AI 7/7, CrossHair).
     rel_job = workflows["release.yml"]["jobs"]["verify-and-package"]
     rel_runs = "\n".join(str(step.get("run", "")) for step in rel_job["steps"])
+    assert "uv run --no-sync lint-imports --no-cache" in rel_runs
     assert "zensical build --clean --strict" in rel_runs
     assert "verify_inspect_safety_suite" in rel_runs
     assert "crosshair check --per_condition_timeout=10 evals/symbolic_risk_crosshair.py" in rel_runs
