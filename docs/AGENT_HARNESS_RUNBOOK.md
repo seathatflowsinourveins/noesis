@@ -90,7 +90,7 @@ codex exec --enable ultrafast_mode -c 'service_tier="ultrafast"' --sandbox read-
 ## 5. Upstream Verification Commands
 
 ```bash
-just check                                     # parallel fmt/lint/ty/deptry/ast/manifest/z3/mcp-smoke/gitleaks -> docs-build -> pytest
+just check                                     # parallel fmt/lint/ty/deptry/imports/ast/manifest/z3/mcp-smoke/gitleaks -> docs-build -> pytest
 just check-fast [pytest args]                  # parallel fmt/lint/ty/ast/z3 -> selected tests
 just adr-check                                 # manifest-check, strict Zensical docs build, ADR & Clean SOTA Harness pytest gates
 just fnox-check                                # validate encrypted fnox + age profiles (default, data, paper, live)

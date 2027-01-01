@@ -207,7 +207,7 @@ rejected_overlaps = ["mkdocs", "mkdocs-material", "wandb", "clearml", "neptune",
 
 [layers.L7]
 name = "Static Quality, AST, Formal SMT, Fuzzing & Supply-Chain Security"
-winners = ["ruff", "ty", "ast-grep", "gitleaks", "hypothesis", "pytest", "pytest-xdist", "pytest-split", "time-machine", "reviewdog", "prek", "z3-solver", "crosshair", "mutmut", "deptry", "trivy", "syft", "shellcheck", "zizmor", "open-policy-agent/opa", "codeql", "dependabot", "snyk/agent-scan"]
+winners = ["ruff", "ty", "ast-grep", "gitleaks", "hypothesis", "pytest", "pytest-xdist", "pytest-split", "time-machine", "reviewdog", "prek", "z3-solver", "crosshair", "mutmut", "deptry", "import-linter", "trivy", "syft", "shellcheck", "zizmor", "open-policy-agent/opa", "codeql", "dependabot", "snyk/agent-scan"]
 rejected_overlaps = ["black", "isort", "flake8", "bandit", "mypy", "pyright", "osv-scanner", "pre-commit", "semgrep", "cosmic-ray"]
 
 [layers.L8]
