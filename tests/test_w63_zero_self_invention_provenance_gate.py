@@ -35,10 +35,8 @@ ALLOWED_HOW_ALL: frozenset[str] = ALLOWED_HOW_NON_RISK | {"own-logic"}
 OWN_LOGIC_ONLY_PATH = "src/tier0_sota/risk.py"
 ADR_ID_RE = re.compile(r"^ADR-\d{4}$")
 
-DEBT_REGISTER_HARD_CEILING = 6
+DEBT_REGISTER_HARD_CEILING = 4
 FROZEN_DEBT_MAX_LOC_CEILING: dict[str, int] = {
-    "evals/banked_api_sota/planner.py": 2164,
-    "evals/jev_decision_engine.py": 6095,
     "evals/pr_review_eval_v2/ast_diff_context.py": 927,
     "evals/pr_review_eval_v2/meter_and_grade.py": 823,
     "scripts/orca_account_failover.py": 5035,
@@ -1261,9 +1259,9 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     )
     _require(debt_errors == [], f"Debt register failures: {debt_errors}")
     _require(
-        f"ratchet-only cap (`<= {DEBT_REGISTER_HARD_CEILING}`"
+        "ratchet-only cap (`ratchet_cap` in `upstream-map.toml`"
         in (REPO_ROOT / "REVIEW.md").read_text(encoding="utf-8"),
-        "REVIEW.md must report the current debt cap",
+        "REVIEW.md must point to the debt cap",
     )
     _require(
         upstream_doc["self_invention_debt_register"]["ratchet_cap"] == DEBT_REGISTER_HARD_CEILING,
@@ -1459,13 +1457,13 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
     base_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
     valid_adrs = _load_valid_adr_ids(REPO_ROOT)
 
-    # 1. Ratchet cap raised above hard ceiling (6 -> 7)
+    # 1. Ratchet cap raised above hard ceiling
     doc_cap = copy.deepcopy(base_doc)
     doc_cap["self_invention_debt_register"]["ratchet_cap"] = DEBT_REGISTER_HARD_CEILING + 1
     errs_cap = validate_self_invention_debt_register(doc_cap, REPO_ROOT, valid_adrs)
     _require(any(e.startswith("ratchet_cap_exceeds_ceiling:") for e in errs_cap), str(errs_cap))
 
-    # 2. Adding a 7th unmapped runner (or re-adding retired power router) overflows ratchet_cap
+    # 2. Adding one more unmapped runner (or re-adding retired power router) overflows ratchet_cap
     doc_add = copy.deepcopy(base_doc)
     new_runner = "scripts/brand_new_custom_runner.py"
     synthetic_file = tmp_path / new_runner
@@ -1547,7 +1545,7 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
         str(errs_resurrect_disk),
     )
 
-    # 3. Swapping an existing runner for a new runner (count stays <= 8) STILL fails!
+    # 3. Swapping an existing runner for a new runner (count stays the same) STILL fails!
     doc_swap = copy.deepcopy(base_doc)
     doc_swap["self_invention_debt_register"]["runners"][0]["path"] = new_runner
     errs_swap = validate_self_invention_debt_register(doc_swap, REPO_ROOT, valid_adrs)
@@ -1555,11 +1553,11 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
     _require(f"debt_runner_unmapped_in_files:{new_runner}" in errs_swap, str(errs_swap))
 
     # 4. Merge-base monotonicity: reintroducing a retired runner vs base FAILS even if in allowlist!
-    base_with_6 = copy.deepcopy(base_doc["self_invention_debt_register"])
-    base_with_6["ratchet_cap"] = DEBT_REGISTER_HARD_CEILING - 1
-    retired_path = base_with_6["runners"].pop(0)["path"]
+    base_with_one_fewer = copy.deepcopy(base_doc["self_invention_debt_register"])
+    base_with_one_fewer["ratchet_cap"] = DEBT_REGISTER_HARD_CEILING - 1
+    retired_path = base_with_one_fewer["runners"].pop(0)["path"]
     errs_mono = validate_self_invention_debt_register(
-        base_doc, REPO_ROOT, valid_adrs, base_debt_register=base_with_6
+        base_doc, REPO_ROOT, valid_adrs, base_debt_register=base_with_one_fewer
     )
     _require(
         any(e.startswith("debt_ratchet_cap_regressed_vs_base:") for e in errs_mono), str(errs_mono)

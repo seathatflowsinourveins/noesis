@@ -207,7 +207,7 @@ rejected_overlaps = ["mkdocs", "mkdocs-material", "wandb", "clearml", "neptune",
 
 [layers.L7]
 name = "Static Quality, AST, Formal SMT, Fuzzing & Supply-Chain Security"
-winners = ["ruff", "ty", "ast-grep", "gitleaks", "hypothesis", "pytest", "pytest-xdist", "pytest-split", "time-machine", "reviewdog", "prek", "z3-solver", "crosshair", "mutmut", "deptry", "trivy", "syft", "shellcheck", "zizmor", "open-policy-agent/opa", "codeql", "dependabot", "snyk/agent-scan"]
+winners = ["ruff", "ty", "ast-grep", "gitleaks", "hypothesis", "pytest", "pytest-xdist", "pytest-split", "time-machine", "reviewdog", "prek", "z3-solver", "crosshair", "mutmut", "deptry", "import-linter", "trivy", "syft", "shellcheck", "zizmor", "open-policy-agent/opa", "codeql", "dependabot", "snyk/agent-scan"]
 rejected_overlaps = ["black", "isort", "flake8", "bandit", "mypy", "pyright", "osv-scanner", "pre-commit", "semgrep", "cosmic-ray"]
 
 [layers.L8]
@@ -407,7 +407,7 @@ how = "integrate"
 upstream = "dagster"
 adr = "ADR-0017"
 secondary_upstreams = ["systemd", "mlflow", "duckdb"]
-feature = "Upstream-native Dagster Definitions, 9-asset compounding graph (pre-wall PIT, risk SHA-256, Paper Farm snapshot, TV cockpit, shadow-replay TCA parity, frontier triggers incl. full prewall-lake subtree measurement, DuckLake 1.1 L1 ledger, starred landscape, L15 audit & Alertmanager :9093) & nonstop_compounding_loop_job timer contract"
+feature = "Upstream-native Dagster Definitions, 9-asset compounding graph (pre-wall PIT, risk SHA-256, Paper Farm snapshot, TV cockpit, TCA parity, frontier triggers incl. full prewall-lake subtree measurement, DuckLake 1.1 L1 ledger, starred landscape, L15 audit & Alertmanager :9093) & nonstop_compounding_loop_job timer contract"
 why = "Exposes a clean Dagster Definitions entrypoint and native schedule/job without duplicating scheduler/UI scaffolding"
 
 [files."src/tier0_sota/live/__init__.py"]
@@ -499,11 +499,11 @@ why = "Enforces bounded low-cardinality OTel/Prometheus GenAI model attributes u
 
 [files."src/tier0_sota/live/tca_parity.py"]
 how = "integrate"
-upstream = "nautilus_trader"
+upstream = "duckdb"
 adr = "ADR-0045"
-secondary_upstreams = ["duckdb", "polars", "pydantic", "alpaca-py", "mlflow"]
-feature = "NautilusTrader v2 shadow replay and stratified TCA calibration, signed Alpaca activity reconciliation by origin, and advisory ADR-0045 evidence via MlflowClient"
-why = "Compare fills with simulation, distinguish short borrow from account costs, and verify scoped ledger receipts and native artifact readback without publishing raw activities or changing order eligibility"
+secondary_upstreams = ["pydantic", "alpaca-py", "mlflow"]
+feature = "Stratified TCA calibration from measured paper fills, signed Alpaca activity reconciliation by origin, and advisory ADR-0045 evidence via MlflowClient"
+why = "Compare measured fill cost with the assumed cost, distinguish short borrow from account costs, and verify scoped ledger receipts and native artifact readback without publishing raw activities or changing order eligibility"
 
 [files."src/tier0_sota/live/compounding_feedback.py"]
 how = "integrate"
@@ -844,15 +844,15 @@ why = "Uses native OS systemd timers instead of custom background polling script
 how = "integrate"
 upstream = "orca"
 adr = "ADR-0012"
-secondary_upstreams = ["omniroute", "systemd", "mcp", "pi", "oh-my-pi"]
-feature = "Tracked multi-runtime parity, egress, generated-agent drift and loopback OmniRoute liveness audit CLI"
-why = "Uses official CLIs and sync_manifest for runtime checks and the OmniRoute v3.8.55 liveness contract (https://github.com/cheaper-inference/OmniRoute/blob/07315b10ac3293c54187b125a8041b097937bd19/src/app/api/health/route.ts) for informational router status"
+secondary_upstreams = ["systemd", "mcp", "pi", "oh-my-pi"]
+feature = "Tracked multi-runtime parity, egress and generated-agent drift audit CLI"
+why = "Uses official CLIs and sync_manifest for runtime checks"
 
 [files."docker/systemd/tier0-multi-runtime-convergence.service"]
 how = "integrate"
 upstream = "systemd"
 adr = "ADR-0012"
-secondary_upstreams = ["orca", "omniroute", "uv"]
+secondary_upstreams = ["orca", "uv"]
 feature = "WSL2 native oneshot systemd unit executing tracked scripts/run_multi_runtime_convergence.py under CPU/Memory bounds with passive live-port and immutable risk.py SHA-256 pre-checks"
 why = "Replaces off-repo ad-hoc convergence loops with tracked native OS systemd supervision"
 
@@ -884,7 +884,7 @@ how = "integrate"
 upstream = "nautilus_trader"
 adr = "ADR-0016"
 secondary_upstreams = ["polars", "pandera", "mlflow", "exchange_calendars"]
-feature = "Native NautilusTrader v2 ParquetDataCatalog population (<=2026-10-15), multi-session empirical BacktestEngine execution and unmodified create_tearsheet HTML + MLflow 3 logging"
+feature = "Native NautilusTrader v2 ParquetDataCatalog population (<=2026-10-15), multi-session empirical BacktestNode execution and unmodified create_tearsheet HTML + MLflow 3 logging"
 why = "Populates native NautilusTrader v2 ParquetDataCatalog and generates unmodified official tearsheets with zero hand-written HTML/JS"
 
 [files."scripts/generate_ml4t_and_shap_tearsheets.py"]
@@ -1042,15 +1042,6 @@ secondary_upstreams = ["fnox", "omniroute"]
 feature = "Canonical file-locked exact-Decimal monthly/daily spend ledger for shared banked-API credit pools"
 why = "Single authoritative local Decimal spend-reservation ledger (stdlib decimal/fcntl) needed because upstream LLM APIs lack programmatic local prepaid-balance endpoints; all duplicate meters must collapse into this SSOT."
 
-[files."evals/banked_api_sota/planner.py"]
-how = "integrate"
-upstream = "pydantic"
-adr = "ADR-0057"
-secondary_upstreams = ["dagster", "decimal"]
-disposition = "frozen_self_invention_debt"
-feature = "Legacy custom banked-API workload catalog & admission planner (frozen in debt register)"
-why = "Custom workload catalog/admission planning engine duplicating Dagster asset/schedule declarations, Pydantic schema loading, and OmniRoute/Bifrost pool routing."
-
 [files."evals/catalyst_research_eval.py"]
 how = "integrate"
 upstream = "inspect-ai"
@@ -1098,15 +1089,6 @@ adr = "ADR-0054"
 secondary_upstreams = ["prometheus-client"]
 feature = "Atomic versioned GenAI OTel meter receipt producer read by paper-farm performance telemetry"
 why = "Thin 535-LOC off-hot-path bridge emitting OTel gen_ai.* attributes (opentelemetry-sdk==1.46.2, prometheus-client==0.27.0) into genai_otel_meter_receipt.v1.json."
-
-[files."evals/jev_decision_engine.py"]
-how = "integrate"
-upstream = "mapie"
-adr = "ADR-0056"
-secondary_upstreams = ["pydantic", "numpy"]
-disposition = "frozen_self_invention_debt"
-feature = "Frozen JEV engine with MAPIE split-conformal reporting and sealed Decimal receipts"
-why = "MAPIE 1.6.0 supplies absolute scores, corrected regression quantiles and interval bounds. SplitConformalRegressor confirms eligible samples. JEV retains Decimal precision, PIT checks and v1 receipt attestations."
 
 [files."evals/lane_upstream_wiring/verify_lane_wiring.py"]
 how = "integrate"
@@ -1281,7 +1263,7 @@ upstream = "uv"
 adr = "ADR-0033"
 secondary_upstreams = ["mise", "shellcheck"]
 feature = "Deterministic WSL2/Linux uv + mise virtual environment bootstrap helper"
-why = "Thin 172-LOC wrapper resolving pinned uv==0.13 and mise toolchains for isolated worktrees."
+why = "Uses the uv 0.14 minor pin from mise.toml to sync isolated worktree environments."
 
 [files."scripts/build_decision_quality_and_24x5_preset_manifest.py"]
 how = "integrate"
@@ -1491,20 +1473,11 @@ why = "Paper-only E2E verification proof harness invoked via justfile and tested
 
 [files."scripts/run_compounding_reflection.py"]
 how = "integrate"
-upstream = "dspy"
+upstream = "optuna"
 adr = "ADR-0018"
-secondary_upstreams = ["inspect-ai", "optuna", "mlflow", "polars"]
+secondary_upstreams = ["inspect-ai", "mlflow", "polars"]
 feature = "Dual-Flywheel compounding self-reflection & empirical PBO optimization CLI"
-why = "Active CLI integrating pinned dspy==3.5.1, inspect-ai==0.3.298, optuna==5.1.0, and mlflow==3.19.0 (invoked by justfile and 10 test suites)."
-
-[files."scripts/run_grand_reversal_playback_study.py"]
-how = "integrate"
-upstream = "polars"
-adr = "ADR-0044"
-secondary_upstreams = ["ml4t-diagnostic", "river", "ruptures", "stumpy", "numpy"]
-disposition = "deprecated_historical_study_archive"
-feature = "Historical ADR-0044 grand pre-wall reversal & NVDA observational playback study (0 test refs, 0 CI/justfile refs)"
-why = "Completed historical pre-wall reversal playback study with zero active tests, zero justfile recipes, and zero workflow consumers (2,084 LOC)."
+why = "Active CLI integrating pinned inspect-ai==0.3.298, optuna==5.1.0, and mlflow==3.19.0 (invoked by justfile and 10 test suites)."
 
 [files."scripts/run_h110_prewall_study.py"]
 how = "integrate"
@@ -1690,28 +1663,12 @@ feature = "Display-only TradingView operator CLI (macOS/WSL2/Linux) for Pine v6 
 why = "Delegates ticket validation and local display contracts to tier0_sota.tv.tickets and Pydantic (zero CDP, semi_auto_confirmed=false)."
 
 [self_invention_debt_register]
-ratchet_cap = 6
+ratchet_cap = 4
 policy = "ratchet_only_delete_to_add"
 primary_upstream_replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo"]
 e3_verified_primary_target = "alibaba/open-code-review@v1.14.11 (3e206f47fdebbd38ad1e71b674eb3ba103e53764, Apache-2.0)"
 dropped_pilot_target_note = "Wave 136 PR-5 dropped laude-institute/rev-engine (37 stars, 0 releases) in favor of alibaba/open-code-review (59.8k stars, Apache-2.0)."
-note = "Ratchet-only freeze of 6 remaining legacy custom runners (line counts only in max_loc) scheduled for Delete-to-Add retirement into verified OSI upstreams. Count, ratchet_cap, and per-runner max_loc ceilings may only decrease, never increase, and no new unmapped runner may be admitted."
-
-[[self_invention_debt_register.runners]]
-path = "evals/banked_api_sota/planner.py"
-adr = "ADR-0057"
-status = "frozen_delete_to_add"
-max_loc = 2164
-replacement_targets = ["dagster", "pydantic", "cheaper-inference/OmniRoute"]
-retirement_plan = "Freeze in [self_invention_debt_register]; shrink into <=250-LOC Pydantic v2 schema loader over workloads.json delegating scheduling to Dagster 1.13.31 and spend guards strictly to evals/decimal_meter.py + evals/banked_api_pool_ledger.py."
-
-[[self_invention_debt_register.runners]]
-path = "evals/jev_decision_engine.py"
-adr = "ADR-0056"
-status = "frozen_delete_to_add"
-max_loc = 6084
-replacement_targets = ["mapie", "inspect-ai", "pydantic"]
-retirement_plan = "Freeze at max_loc (zero growth) after MAPIE delegation. Retire remaining prior-shift, serialization, audit and card logic into scikit-learn, native inspect-ai tasks, evals/advisory_contract.py and src/tier0_sota/paper_jev_shadow_advisor.py."
+note = "Ratchet-only freeze of 4 remaining legacy custom runners (line counts only in max_loc) scheduled for Delete-to-Add retirement into verified OSI upstreams. Count, ratchet_cap, and per-runner max_loc ceilings may only decrease, never increase, and no new unmapped runner may be admitted."
 
 [[self_invention_debt_register.runners]]
 path = "evals/pr_review_eval_v2/ast_diff_context.py"
@@ -1725,7 +1682,7 @@ retirement_plan = "Keep frozen in [self_invention_debt_register]; alibaba/open-c
 path = "evals/pr_review_eval_v2/meter_and_grade.py"
 adr = "ADR-0057"
 status = "frozen_delete_to_add"
-max_loc = 823
+max_loc = 818
 replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo"]
 retirement_plan = "Keep frozen in [self_invention_debt_register]; promote E3_VERIFIED alibaba/open-code-review@v1.14.11 as primary local/CI PR reviewer, migrate 20 blinded cases into native inspect_ai.Task + offline Promptfoo schema gate, and retire module."
 
@@ -1774,6 +1731,26 @@ retired_date = "2026-12-20"
 retired_loc = 572
 replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine"]
 retirement_note = "W120 Delete-to-Add retirement: deleted 572-LOC legacy opposite-family seat-planning engine (declarative REVIEW.md holds the review policy; alibaba/open-code-review v1.14.11 is the planned replacement, not in use) and relocated only the tiny shared model-token floor and strict-bool helpers called by dspy_self_reflect.py and meter_and_grade.py into evals/decimal_meter.py; ratcheted ratchet_cap 7 -> 6."
+
+[[self_invention_debt_register.retired_runners]]
+path = "evals/banked_api_sota/planner.py"
+adr = "ADR-0057"
+status = "retired_deleted"
+retired_from_lane = "eval_and_durable_agent"
+retired_date = "2026-12-31"
+retired_loc = 2164
+replacement_targets = ["dagster", "pydantic", "cheaper-inference/OmniRoute"]
+retirement_note = "Deleted without the planned schema loader: no job, recipe, workflow or unit ever called the planner or its catalog. The EDGAR job reserves each paid call in evals/banked_api_pool_ledger.py. Last version: commit 0a263283; ratcheted ratchet_cap 6 -> 5."
+
+[[self_invention_debt_register.retired_runners]]
+path = "evals/jev_decision_engine.py"
+adr = "ADR-0056"
+status = "retired_deleted"
+retired_from_lane = "eval_and_durable_agent"
+retired_date = "2026-12-31"
+retired_loc = 6084
+replacement_targets = ["mapie", "inspect-ai", "pydantic"]
+retirement_note = "Deleted without the planned migration: no job, recipe, workflow or unit ever called the engine. src/tier0_sota/paper_jev_shadow_advisor.py keeps the prior shift. ADR-0056 lists the controls that no longer have code. Last version: commit 0a263283; ratcheted ratchet_cap 5 -> 4."
 
 [official_upstream_org_audit]
 verified_date = "2026-11-27"

@@ -1,8 +1,8 @@
 """Comprehensive offline test suite for paper_jev_shadow_advisor.py (Wave 45 / ADR-0048).
 
 Covers every safety lock, ADR-0048 provenance rule, Track-1/Track-2 isolation, CPCV PBO / DSR
-promotion lock, causal PIT clock, exact Decimal calibration/Brier/ECE/entropy math, live PR #465
-``evals.jev_decision_engine.HistoricalPriorShiftCalibrator`` duck-typed interoperability,
+promotion lock, causal PIT clock, exact Decimal calibration/Brier/ECE/entropy math,
+duck-typed calibrator interoperability,
 concurrent descriptor-pinned atomic JSONL persistence, secret scrubbing, ``python -O`` parity,
 and regression tests for every P0/P1/P2 finding from OpenAI ``gpt-6.3-astra`` Round 1 review.
 """
@@ -18,10 +18,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from evals import jev_decision_engine as jde
 
 from tier0_sota import paper_jev_shadow_advisor as mod
 
@@ -231,7 +231,7 @@ def test_causal_lookahead_and_track_isolation() -> None:
         adv.evaluate_signal(mod.PaperJevSignalInput("sx", "TSLA", T2, T_SIG, D("0.85")), env=ENV)
 
 
-def test_exact_decimal_math_precision_p1_4_and_real_pr465_interop_p2_1() -> None:
+def test_exact_decimal_math_precision_p1_4_and_calibrator_interop_p2_1() -> None:
     # Exact Decimal entropy, Brier, ECE
     assert mod.compute_binary_entropy(D("0")) == D("0")
     assert mod.compute_binary_entropy(D("0.5")) == D("1")
@@ -243,6 +243,9 @@ def test_exact_decimal_math_precision_p1_4_and_real_pr465_interop_p2_1() -> None
     ]
     rep = mod.compute_calibration_metrics(obs, num_bins=10, expected_track_id=T1)
     assert rep.brier_score == D("0.04") and rep.ece == D("0.2") and rep.mean_entropy_bits == h80
+    # One bin with 100 forecasts of 0.48 and 38 hits
+    full = [mod.CalibrationObservation(f"f{i}", T1, T_CAL, D("0.48"), i < 38) for i in range(100)]
+    assert mod.compute_calibration_metrics(full).ece == D("0.1")
 
     # Built-in calibrators (prior shift, temperature, Platt extreme clamping, isotonic)
     assert mod.PlattCalibrator.from_prior_shift(D("0.38"), D("0.48")).calibrate(D("0.48")) == D(
@@ -258,45 +261,32 @@ def test_exact_decimal_math_precision_p1_4_and_real_pr465_interop_p2_1() -> None
     assert mod.format_exact_decimal(hi_prec) == "0.12345678901234567890123456789012345"
     assert mod.format_exact_decimal(D("0.500000000000000000000000000000")) == "0.5"
     assert mod.format_exact_decimal(D("-0.000")) == "0"
+    assert mod.format_exact_decimal(D("100")) == "100"
 
-    # Astra P2-1: Exercise REAL PR #465 HistoricalPriorShiftCalibrator end-to-end
-    w_start = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
-    w_end = datetime(2025, 6, 30, 20, 0, tzinfo=UTC)
-    hist_ev = jde.build_historical_base_rate_evidence(
-        track="TRACK_1_TECH_MID_LARGE",
-        window_start_utc=w_start,
-        window_end_utc=w_end,
-        n_observations=100,
-        n_positives=38,
-        dataset_sha256="a" * 64,
-    )
-    model_ev = jde.build_model_base_rate_evidence(
-        track="TRACK_1_TECH_MID_LARGE",
-        model_id="test-jev-tdm",
-        window_start_utc=w_start,
-        window_end_utc=w_end,
-        unlabelled_raw_predictions=[D("0.48")] * 20,
-    )
-    real_cal = jde.HistoricalPriorShiftCalibrator(
-        base_rate_evidence=hist_ev, model_base_rate_evidence=model_ev
-    )
-    assert isinstance(real_cal, mod.JevCalibratorProtocol)
-    decision_ts = w_end + timedelta(days=2)
-    shifted = mod.invoke_jev_calibrator(real_cal, D("0.48"), as_of_utc=decision_ts)
-    assert abs(shifted - D("0.38")) < D("1e-12")
-    adv_real = mod.PaperJevShadowAdvisor(
+    # Astra P2-1: a calibrator may take decision_ts_utc and return an object instead of a Decimal
+    seen: list[datetime | None] = []
+    shift = mod.PlattCalibrator.from_prior_shift(D("0.38"), D("0.48"))
+
+    class _ObjectCalibrator:
+        def calibrate(self, p_raw: D, *, decision_ts_utc: datetime | None = None) -> Any:
+            seen.append(decision_ts_utc)
+            return SimpleNamespace(calibrated_p=shift.calibrate(p_raw), prior_shifted=True)
+
+    assert mod.invoke_jev_calibrator(_ObjectCalibrator(), D("0.48"), as_of_utc=T_SIG) == D("0.38")
+    assert seen == [T_SIG]
+    adv = mod.PaperJevShadowAdvisor(
         track_id=T1,
-        calibrator=real_cal,
-        last_calibration_utc=w_end,
+        calibrator=_ObjectCalibrator(),
+        last_calibration_utc=T_CAL,
         promotion_evidence=_pass_ev(T1),
         min_confidence=D("0.30"),
         max_entropy_bits=D("1.0"),
         env=ENV,
     )
-    dec_real = adv_real.evaluate_signal(
-        mod.PaperJevSignalInput("real-pr465", "NVDA", T1, decision_ts, hi_prec), env=ENV
+    dec = adv.evaluate_signal(
+        mod.PaperJevSignalInput("hi-prec", "NVDA", T1, T_SIG, hi_prec), env=ENV
     )
-    assert dec_real.to_receipt_dict()["raw_prob"] == "0.12345678901234567890123456789012345"
+    assert dec.to_receipt_dict()["raw_prob"] == "0.12345678901234567890123456789012345"
 
     # Malformed calibrator return rejection (float, bool, unshifted, out-of-range)
     for bad_ret in (
@@ -307,6 +297,7 @@ def test_exact_decimal_math_precision_p1_4_and_real_pr465_interop_p2_1() -> None
         D("NaN"),
         {"calibrated_prob": D("0.7"), "prior_shifted": False},
         {"calibrated_prob": 0.7, "prior_shifted": True},
+        SimpleNamespace(calibrated_prob=D("0.7"), prior_shifted=False),
     ):
         bad_cal = type("_Bad", (), {"calibrate": lambda _s, _p, r=bad_ret: r})()
         with pytest.raises(ValueError):

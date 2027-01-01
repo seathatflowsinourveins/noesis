@@ -32,12 +32,12 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from tier0_sota.definitions import (
     EXPECTED_RISK_SHA256,
+    PromptfooRegressionScheduleConfig,
     daily_compounding_reflection_schedule,
     daily_frontier_and_parity_schedule,
     defs,
-    promptfoo_regression_job,
+    promptfoo_regression_op,
     pydantic_dbos_edgar_catalyst_job,
-    weekday_promptfoo_regression_schedule,
     weekday_pydantic_dbos_edgar_catalyst_schedule,
 )
 
@@ -294,47 +294,29 @@ def test_otel_genai_token_and_cost_counters_both_frameworks(
 
 
 def test_dagster_weekday_schedules_registered_and_non_regressing() -> None:
-    """Verify both weekday schedules are registered with safe crons & STOPPED default."""
+    """EDGAR keeps its safe, stopped schedule. Promptfoo has none: a systemd timer starts it."""
     schedules_by_name = {s.name: s for s in (defs.schedules or [])}
     jobs_by_name = {j.name: j for j in defs.resolve_all_job_defs()}
 
-    # Existing schedules and exact 14 assets preserved intact.
+    # Existing schedules and exact 12 assets preserved intact.
     assert daily_compounding_reflection_schedule.default_status == DefaultScheduleStatus.RUNNING
     assert daily_compounding_reflection_schedule.cron_schedule == "0 21 * * 1-5"
     assert daily_frontier_and_parity_schedule.default_status == DefaultScheduleStatus.STOPPED
     asset_names = [
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     ]
-    assert len(asset_names) == 14
+    assert len(asset_names) == 12
 
-    # New Item 736 schedules & jobs registered.
     assert "weekday_pydantic_dbos_edgar_catalyst_schedule" in schedules_by_name
-    assert "weekday_promptfoo_regression_schedule" in schedules_by_name
     assert "pydantic_dbos_edgar_catalyst_job" in jobs_by_name
-    assert "promptfoo_regression_job" in jobs_by_name
+    assert not [name for name in (*schedules_by_name, *jobs_by_name) if "promptfoo" in name]
 
-    for sched, expected_cron, expected_job in (
-        (
-            weekday_pydantic_dbos_edgar_catalyst_schedule,
-            "15 17 * * 1-5",
-            "pydantic_dbos_edgar_catalyst_job",
-        ),
-        (
-            weekday_promptfoo_regression_schedule,
-            "30 17 * * 1-5",
-            "promptfoo_regression_job",
-        ),
-    ):
-        assert sched.default_status == DefaultScheduleStatus.STOPPED
-        assert sched.cron_schedule == expected_cron
-        assert sched.execution_timezone == "America/New_York"
-        assert sched.job_name == expected_job
-        minute_s, hour_s, dom, month, dow = str(sched.cron_schedule).split()
-        assert (dom, month, dow) == ("*", "*", "1-5")
-        cron_minutes = int(hour_s) * 60 + int(minute_s)
-        # Strictly after RTH close (16:00 ET) and outside 18:00-20:30 ET live exclusion window.
-        assert cron_minutes >= 16 * 60
-        assert not (18 * 60 <= cron_minutes <= 20 * 60 + 30)
+    sched = weekday_pydantic_dbos_edgar_catalyst_schedule
+    assert sched.default_status == DefaultScheduleStatus.STOPPED
+    # After RTH close (16:00 ET) and outside the 18:00-20:30 ET live exclusion window.
+    assert sched.cron_schedule == "15 17 * * 1-5"
+    assert sched.execution_timezone == "America/New_York"
+    assert sched.job_name == "pydantic_dbos_edgar_catalyst_job"
 
 
 def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
@@ -353,13 +335,13 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
     # selects it in the run config where it used to rely on the default.
     anthropic = {"config": {"provider": "anthropic", "model": "claude-opus-5-6"}}
     edgar_config = {"ops": {"pydantic_dbos_edgar_catalyst_op": anthropic}}
-    promptfoo_config = {"ops": {"promptfoo_regression_op": anthropic}}
+    promptfoo_config = PromptfooRegressionScheduleConfig.model_validate(anthropic["config"])
 
     # 1. Fail-closed on missing daily budget cap.
     with pytest.raises(DailyBudgetExceededError):
         pydantic_dbos_edgar_catalyst_job.execute_in_process(run_config=edgar_config)
     with pytest.raises(DailyBudgetExceededError):
-        promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
+        promptfoo_regression_op(promptfoo_config)
 
     # 2. Fail-closed on zero/negative budget cap.
     monkeypatch.setenv("TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD", "0")
@@ -367,7 +349,7 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
         pydantic_dbos_edgar_catalyst_job.execute_in_process(run_config=edgar_config)
     monkeypatch.setenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", "-1.00")
     with pytest.raises(DailyBudgetExceededError):
-        promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
+        promptfoo_regression_op(promptfoo_config)
 
     # 3. Fail-closed on missing banked-API credential (zero paid-card fallback / silent fake-green).
     monkeypatch.setenv("TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD", "1.00")
@@ -375,7 +357,7 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
     with pytest.raises(PermissionError, match="ANTHROPIC_API_KEY"):
         pydantic_dbos_edgar_catalyst_job.execute_in_process(run_config=edgar_config)
     with pytest.raises(PermissionError, match="ANTHROPIC_API_KEY"):
-        promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
+        promptfoo_regression_op(promptfoo_config)
 
     # 4. Fail-closed on LIVE_EXECUTION_ENABLED=true.
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-banked-key-not-real")
@@ -383,7 +365,7 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
     with pytest.raises(PermissionError, match="LIVE_EXECUTION_ENABLED"):
         pydantic_dbos_edgar_catalyst_job.execute_in_process(run_config=edgar_config)
     with pytest.raises(PermissionError, match="LIVE_EXECUTION_ENABLED"):
-        promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
+        promptfoo_regression_op(promptfoo_config)
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
 
     # 5. Fail-closed on $25 pool floor breach (headroom <= 0).
@@ -391,7 +373,7 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
     with pytest.raises(DailyBudgetExceededError, match="USD 25.00"):
         pydantic_dbos_edgar_catalyst_job.execute_in_process(run_config=edgar_config)
     with pytest.raises(DailyBudgetExceededError, match="USD 25.00"):
-        promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
+        promptfoo_regression_op(promptfoo_config)
     monkeypatch.setenv("TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD", "10.00")
 
     from tests.test_item827_google_meter_and_jobs import _write_test_filing
@@ -448,7 +430,7 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
     assert edgar_receipt["card_liability_usd"] == "0.00"
     assert edgar_receipt["order_eligible"] is False
 
-    # 7. Passing execution + fail-closed status gate for promptfoo_regression_job.
+    # 7. Passing execution + fail-closed status gate for promptfoo_regression_op.
     captured_pf: dict[str, Any] = {}
 
     def _fake_promptfoo_ok(**kwargs: Any) -> dict[str, Any]:
@@ -461,8 +443,7 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
         }
 
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", _fake_promptfoo_ok)
-    pf_res = promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
-    assert pf_res.success is True
+    assert promptfoo_regression_op(promptfoo_config)["status"] == "OK"
     assert captured_pf["offline"] is False
     assert captured_pf["emit_live_telemetry"] is True
     assert captured_pf["mlflow_uri"] == "http://127.0.0.1:15000"
@@ -472,6 +453,7 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
     assert pf_receipt_file.is_file()
     pf_receipt = json.loads(pf_receipt_file.read_text(encoding="utf-8"))
     assert pf_receipt["status"] == "OK"
+    assert pf_receipt["schedule_name"] == "tier0-sota-promptfoo-regression.timer"
     assert pf_receipt["promptfoo_disable_telemetry"] == "1"
     assert pf_receipt["promptfoo_disable_update"] == "1"
 
@@ -482,7 +464,7 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
         lambda **_kw: {"status": "REGRESSION_FAILED", "summary": {"failed_cases": 2}},
     )
     with pytest.raises(RuntimeError, match="REGRESSION_FAILED"):
-        promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
+        promptfoo_regression_op(promptfoo_config)
 
 
 def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
@@ -610,6 +592,13 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     rss = rules_by_alert["Tier0OtelCollectorHighMemoryRss"]
     assert rss["expr"].endswith(f" > {container_mib * 1024**2 * 3 // 4}")
     assert f"{container_mib} MiB" in rss["annotations"]["summary"]
+    # The workstation memory alert reads a metric that the collector leaves off by default.
+    memory_metrics = otel_cfg["receivers"]["host_metrics"]["scrapers"]["memory"]["metrics"]
+    assert memory_metrics["system.memory.utilization"]["enabled"] is True
+    # Compare the whole rule: without `100 *`, for example, it could never fire.
+    assert rules_by_alert["Tier0WorkstationHighMemoryUsed"]["expr"] == (
+        '100 * max(system_memory_utilization_ratio{state="used"}) > 85'
+    )
     refusal_expr = str(rules_by_alert["Tier0OtelCollectorMemoryRefusingData"]["expr"])
     assert "absent(" not in refusal_expr
     assert "otelcol_processor_memory_limiter_refused_log_records_total" in refusal_expr

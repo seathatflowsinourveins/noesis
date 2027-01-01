@@ -216,7 +216,7 @@ def test_reviewer_roles_are_read_only_by_tool_allowlist() -> None:
 
 @pytest.mark.skipif(shutil.which("opencode") is None, reason="opencode CLI not installed")
 def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
-    """Verify live OpenCode compiles default-deny + read-only allowlist & OmniRoute provider."""
+    """Verify live OpenCode compiles default-deny + read-only allowlist & no custom provider."""
     from scripts.sync_manifest import eval_opencode_effective_permission
 
     opencode_bin = shutil.which("opencode")
@@ -248,18 +248,7 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
     assert "instructions" not in info
     assert "provider" not in info
     assert info.get("model") == {"providerID": "google-ai-plan", "model": "gemini-4-neon"}
-    providers = info.get("providers")
-    assert isinstance(providers, dict) and "omniroute" in providers
-    omni = providers["omniroute"]
-    assert isinstance(omni, dict)
-    assert omni.get("package") == "@opencode/ai/providers/openai-compatible"
-    assert isinstance(omni.get("settings"), dict)
-    assert omni["settings"].get("baseURL") == "http://127.0.0.1:20128/v1"
-    assert isinstance(omni.get("models"), dict)
-    assert "openai/gpt-6.3-astra" in omni["models"]
-    assert not any(
-        str(k).startswith("auto/") or str(k).startswith("combo/") for k in omni["models"]
-    )
+    assert not info.get("providers")
     agents = info.get("agents")
     assert isinstance(agents, dict), f"Missing compiled agents map in opencode debug config: {raw}"
     assert len(agents) == 9
@@ -677,19 +666,17 @@ _LANE_NEGATED_ZSI_RE = re.compile(
     r"(?i)\b(?:skip|omit|ignore|bypass|waive|disable|never\s+enforce|do\s+not\s+enforce)\b"
     r"[^\n.;]{0,60}\bPure-Upstream\s+Zero-Self-Invention\b"
 )
-_RATCHET_CAP_INT_RE = re.compile(r"\bratchet_cap\s*<=\s*(\d+)\b")
+# A number after the name: up to a ")" or the end of the line, or after a "<=" across lines.
+_RATCHET_CAP_COPY_RE = re.compile(r"\bratchet_cap\b(?:[^)\n]*\b\d|[\s`]*<=[\s`]*\d)")
 
 
-def _validate_exact_ratchet_cap(scope: str, text: str, expected_cap: int) -> list[str]:
-    """Require at least one `ratchet_cap <= N` and reject any integer N != expected_cap."""
-    matches = list(_RATCHET_CAP_INT_RE.finditer(text))
-    if not matches:
-        return [f"{scope}:missing_ratchet_cap"]
+def _validate_ratchet_cap_reference(scope: str, text: str) -> list[str]:
+    """Require the pointer to the cap; reject a copied number after its name."""
     errors: list[str] = []
-    for match in matches:
-        found_cap = int(match.group(1))
-        if found_cap != expected_cap:
-            errors.append(f"{scope}:ratchet_cap_mismatch:{found_cap}!=expected:{expected_cap}")
+    if "`ratchet_cap` in `upstream-map.toml`" not in text:
+        errors.append(f"{scope}:missing_ratchet_cap_reference")
+    if _RATCHET_CAP_COPY_RE.search(text) is not None:
+        errors.append(f"{scope}:copied_ratchet_cap_number")
     return errors
 
 
@@ -698,7 +685,6 @@ def _validate_lane_command_contract(
     mcp_rel: str,
     cmd_text: str,
     *,
-    ratchet_cap: int,
     total_skills: int,
     upstream_sha_skills: int,
     local_directive_skills: int,
@@ -731,7 +717,7 @@ def _validate_lane_command_contract(
     for token in required_tokens:
         if token not in visible:
             errors.append(f"{lane_name}:missing_token:{token}")
-    errors.extend(_validate_exact_ratchet_cap(lane_name, visible, ratchet_cap))
+    errors.extend(_validate_ratchet_cap_reference(lane_name, visible))
 
     if (
         "46/46` SHA-locked upstream skills" in visible
@@ -784,8 +770,6 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
 
     root_mcp = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
     canonical_norm = {name: _normalize_mcp_server_entry(spec) for name, spec in root_mcp.items()}
-    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
-    ratchet_cap = int(upstream_map["self_invention_debt_register"]["ratchet_cap"])
     skills_lock = json.loads((REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json").read_text(encoding="utf-8"))
     lock_entries = skills_lock["skills"]
     total_skills = len(lock_entries)
@@ -836,7 +820,6 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
             lane_name,
             mcp_rel,
             cmd_text,
-            ratchet_cap=ratchet_cap,
             total_skills=total_skills,
             upstream_sha_skills=upstream_sha_skills,
             local_directive_skills=local_directive_skills,
@@ -878,14 +861,20 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
         (
             "paper",
             ".claude/mcp-lanes/paper.mcp.json",
-            paper_base.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 60"),
-            f"paper:ratchet_cap_mismatch:60!=expected:{ratchet_cap}",
+            paper_base.replace("`ratchet_cap` in `upstream-map.toml`", "`ratchet_cap <= 60`"),
+            "paper:missing_ratchet_cap_reference",
         ),
         (
             "paper",
             ".claude/mcp-lanes/paper.mcp.json",
-            paper_base.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 999"),
-            f"paper:ratchet_cap_mismatch:999!=expected:{ratchet_cap}",
+            paper_base.replace("`ratchet_cap` in", "`ratchet_cap` (`<= 6`) in"),
+            "paper:copied_ratchet_cap_number",
+        ),
+        (
+            "paper",
+            ".claude/mcp-lanes/paper.mcp.json",
+            paper_base + "\n`ratchet_cap <=\n60`\n",
+            "paper:copied_ratchet_cap_number",
         ),
         (
             "paper",
@@ -933,7 +922,6 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
             neg_lane,
             neg_mcp,
             neg_text,
-            ratchet_cap=ratchet_cap,
             total_skills=total_skills,
             upstream_sha_skills=upstream_sha_skills,
             local_directive_skills=local_directive_skills,
@@ -1096,7 +1084,6 @@ def _validate_runtime_agent_policy(
     label: str,
     body: str,
     *,
-    ratchet_cap: int,
     total_skills: int,
     upstream_sha_skills: int,
     local_directive_skills: int,
@@ -1143,7 +1130,7 @@ def _validate_runtime_agent_policy(
     for token in required_tokens:
         if token not in body:
             errors.append(f"{label}:{role}:missing_token:{token}")
-    errors.extend(_validate_exact_ratchet_cap(f"{label}:{role}", body, ratchet_cap))
+    errors.extend(_validate_ratchet_cap_reference(f"{label}:{role}", body))
 
     if role == "paper-gatekeeper" and ("plan" not in body_lower or "read-only" not in body_lower):
         errors.append(f"{label}:{role}:gatekeeper_not_readonly_plan")
@@ -1185,14 +1172,16 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
     for rel in (".claude/agents", ".codex/agents", ".omp/agents"):
         shutil.copytree(REPO_ROOT / rel, tmp_path / rel)
     shutil.copy2(REPO_ROOT / ".codex" / "config.toml", tmp_path / ".codex" / "config.toml")
-    shutil.copy2(REPO_ROOT / "opencode.json", tmp_path / "opencode.json")
+    opencode_doc = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
+    opencode_doc["providers"] = {"omniroute": {}}
+    opencode_copy = tmp_path / "opencode.json"
+    opencode_copy.write_text(json.dumps(opencode_doc), encoding="utf-8")
     codex_gk = tmp_path / ".codex" / "agents" / "paper-gatekeeper.toml"
     codex_gk.write_text(codex_gk.read_text(encoding="utf-8") + "# hand-edit\n", encoding="utf-8")
     temp_rendered = render_generated_runtime_agent_files(tmp_path)
     assert codex_gk.read_text(encoding="utf-8") != temp_rendered[codex_gk]
+    assert "providers" not in json.loads(temp_rendered[opencode_copy])
 
-    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
-    ratchet_cap = int(upstream_map["self_invention_debt_register"]["ratchet_cap"])
     skills_lock = json.loads((REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json").read_text(encoding="utf-8"))
     lock_entries = skills_lock["skills"]
     total_skills = len(lock_entries)
@@ -1225,7 +1214,6 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
                 role,
                 label,
                 body,
-                ratchet_cap=ratchet_cap,
                 total_skills=total_skills,
                 upstream_sha_skills=upstream_sha_skills,
                 local_directive_skills=local_directive_skills,
@@ -1233,19 +1221,24 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
             assert not errs, f"Agent policy violations: {errs}"
 
     # Negative controls (A582 P2-A, A584 P1-1, P1-4, P2-1): synchronized false policy claims
-    # including prefix-matching ratchet_cap <= 60 and ratchet_cap <= 999 MUST fail closed.
+    # including a copied ratchet_cap number MUST fail closed.
     sample_body = (AGENTS_DIR / "paper-farm-operator.md").read_text(encoding="utf-8")
     tv_body = (AGENTS_DIR / "tv-pine-specialist.md").read_text(encoding="utf-8")
     neg_mutations = [
         (
             "paper-farm-operator",
-            sample_body.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 60"),
-            f"ratchet_cap_mismatch:60!=expected:{ratchet_cap}",
+            sample_body.replace("`ratchet_cap` in `upstream-map.toml`", "`ratchet_cap <= 60`"),
+            "missing_ratchet_cap_reference",
         ),
         (
             "paper-farm-operator",
-            sample_body.replace(f"ratchet_cap <= {ratchet_cap}", "ratchet_cap <= 999"),
-            f"ratchet_cap_mismatch:999!=expected:{ratchet_cap}",
+            sample_body.replace("in `upstream-map.toml`", "in `upstream-map.toml`, now `6`"),
+            "copied_ratchet_cap_number",
+        ),
+        (
+            "paper-farm-operator",
+            sample_body + "\n`ratchet_cap <=\n60`\n",
+            "copied_ratchet_cap_number",
         ),
         (
             "paper-farm-operator",
@@ -1283,7 +1276,6 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
             neg_role,
             "claude",
             neg_text,
-            ratchet_cap=ratchet_cap,
             total_skills=total_skills,
             upstream_sha_skills=upstream_sha_skills,
             local_directive_skills=local_directive_skills,

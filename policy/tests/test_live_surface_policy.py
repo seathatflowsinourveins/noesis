@@ -1,7 +1,7 @@
 """Exercise the base workflow's jq/OPA boundary with real launcher files as inert data.
 
 The policy-gate workflow runs this module explicitly. It lives outside `testpaths`, so the
-required pytest jobs, which have no OPA, never collect it. It imports nothing from pytest
+required pytest jobs never collect it. It imports nothing from pytest
 (deptry reads pytest as a dev dependency outside `tests/`): `pytest_generate_tests` below
 parametrises the tests from PARAMETERS.
 

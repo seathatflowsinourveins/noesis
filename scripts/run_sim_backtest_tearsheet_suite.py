@@ -3,7 +3,7 @@
 
 Populates `/mnt/z/sota-data/nautilus-catalog` from strictly causal pre-wall
 (`<= 2026-10-15`) 1-minute Alpaca SIP Parquet bars, runs a multi-symbol,
-multi-session `NautilusTrader v2` `BacktestEngine` directly from catalog read-back
+multi-session `NautilusTrader v2` `BacktestNode` directly on the catalog
 with `RiskEngineConfig(bypass=False)` and `SignalExecutionStrategy`, emits the
 unmodified official `nautilus_trader.analysis.tearsheet.create_tearsheet` HTML
 (dark theme + SPY benchmark), logs to MLflow 3, and writes
@@ -30,13 +30,6 @@ from zoneinfo import ZoneInfo
 
 import nautilus_trader.model as nm
 import polars as pl
-from nautilus_trader.analysis.tearsheet import (
-    TearsheetConfig,
-    create_bars_with_fills,
-    create_tearsheet,
-)
-from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
-from nautilus_trader.common import LoggerConfig, LogLevel
 from nautilus_trader.persistence import ParquetDataCatalog
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -441,7 +434,6 @@ def run_empirical_backtest_from_catalog(
     cost_bps_per_side: Decimal = eng.TCA_CALIBRATED_COST_BPS_1X,
     venue_profile: str = "ALPACA_PAPER_1000",
     benchmark_symbols: Sequence[str] = PREWALL_BASKET_BENCHMARKS,
-    use_backtest_node: bool = True,
     rth_entry_mode: Literal["MARKET", "COLLARED_LIMIT_OTO"] = "COLLARED_LIMIT_OTO",
     emulate_oto_stop: bool = False,
     r_lock_preset: str | None = "breathing_compound",
@@ -451,7 +443,7 @@ def run_empirical_backtest_from_catalog(
     enable_default_sim_modules: bool = False,
     sim_modules: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
-    """Read catalog bars, run `BacktestNode` (default) or `BacktestEngine`, and emit tearsheet."""
+    """Run `BacktestNode` on the catalog and emit the tearsheet."""
     t0 = time.monotonic()
     if sim_modules is None and enable_default_sim_modules:
         # Without the LULD module: it guesses halts from the bars, but a halted stock has no bars.
@@ -460,480 +452,117 @@ def run_empirical_backtest_from_catalog(
         f"{str(catalog_meta.get('first_bar_utc', ''))[:10]} to "
         f"{str(catalog_meta.get('last_bar_utc', ''))[:10]}"
     )
-    if use_backtest_node:
-        primary_ts = tearsheet_paths[0] if tearsheet_paths else None
-        node_syms = sorted(
-            {s.upper() for s in signals_by_symbol} | {s.upper() for s in benchmark_symbols}
-        )
-        title = (
-            "Tier-0 SOTA Pre-Wall BacktestNode Empirical Backtest "
-            f"({date_range_lbl}, "
-            f"{rth_entry_mode}, {r_lock_preset or 'default_tight'}, {cost_bps_per_side} bps/side)"
-        )
-        node_rep = eng.run_nautilus_catalog_backtest_node(
-            catalog_dir,
-            symbols=node_syms or None,
-            benchmark_symbols=benchmark_symbols,
-            signals_by_symbol=signals_by_symbol,
-            venue_profile=venue_profile,
-            starting_cash=starting_cash,
-            cost_bps_per_side=cost_bps_per_side,
-            rth_entry_mode=rth_entry_mode,
-            emulate_oto_stop=emulate_oto_stop,
-            r_lock_preset=r_lock_preset,
-            strategy_kwargs={
-                "enable_24x5_trailing": True,
-                "session_protection_24x5": eng.SESSION_PROTECTION_24X5,
-                "auto_reverse": bool(auto_reverse),
-                "auto_reentry": bool(auto_reentry),
-                "reentry_cooldown_secs": int(reentry_cooldown_secs),
-                "semi_auto_confirmed": True,
-                "shortable": True,
-                "enable_native_5m_bars": True,
-                "enable_adaptive_lossless_be": True,
-            },
-            tearsheet_output_path=primary_ts,
-            tearsheet_title=title,
-            bars_with_fills_dir=primary_ts.parent if primary_ts is not None else None,
-            bars_with_fills_date_range=date_range_lbl,
-            benchmark_returns=spy_benchmark_returns,
-            benchmark_name="SPY (Pre-Wall)",
-            bar_adaptive_high_low_ordering=True,
-            liquidity_consumption=True,
-            modules=sim_modules,
-            enable_default_sim_modules=enable_default_sim_modules,
-        )
-        node_tearsheets: list[dict[str, Any]] = []
-        if primary_ts is not None and primary_ts.is_file():
-            for target_p in tearsheet_paths[1:]:
-                _copy_atomic(primary_ts, target_p)
-            for tp in tearsheet_paths:
-                node_tearsheets.append(
-                    {
-                        "path": str(tp),
-                        "size_bytes": tp.stat().st_size,
-                        "sha256": _sha256_file(tp),
-                        "generator": "nautilus_trader.analysis.tearsheet.create_tearsheet",
-                        "theme": "nautilus_dark",
-                    }
-                )
-        node_tearsheets.extend(node_rep.get("bars_with_fills_receipts") or [])
-        return {
-            "engine": node_rep["engine"],
-            "venue": str(eng.VENUE_XNAS),
-            "venue_profile": venue_profile,
-            "venue_fidelity": node_rep.get("venue_fidelity"),
-            "rth_entry_mode": rth_entry_mode,
-            "emulate_oto_stop": bool(emulate_oto_stop),
-            "r_lock_preset": r_lock_preset or "default_tight",
-            "auto_reverse_enabled": bool(auto_reverse),
-            "auto_reentry_enabled": bool(auto_reentry),
-            "risk_engine_bypass": bool(node_rep["risk_engine_bypass"]),
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "starting_equity_usd": node_rep["starting_equity_usd"],
-            "ending_equity_usd": node_rep["ending_equity_usd"],
-            "total_return_pct": node_rep["total_return_pct"],
-            "cost_bps_per_side": float(cost_bps_per_side),
-            "tca_calibrated_cost_bps_1x": float(eng.TCA_CALIBRATED_COST_BPS_1X),
-            "tca_calibrated_cost_bps_2x": float(eng.TCA_CALIBRATED_COST_BPS_2X),
-            "bars_fed_total": int(catalog_meta.get("bars_read_back_total") or 0),
-            "strategies_active": sorted(node_rep["per_strategy"]),
-            "total_orders": node_rep["orders_total"],
-            "total_fills": node_rep["fills_total"],
-            "round_trip_trades_count": node_rep["round_trip_trades_count"],
-            "winning_round_trips": node_rep["winning_round_trips"],
-            "losing_round_trips": node_rep["losing_round_trips"],
-            "closed_positions_count": node_rep["closed_positions_count"],
-            "open_positions_at_eof": node_rep["open_positions_at_eof"],
-            "unprotected_shares_count": int(node_rep.get("unprotected_shares_count", 0)),
-            "stops_attached_total": node_rep["stops_attached_total"],
-            "trailing_ratchets_total": node_rep["trailing_ratchets_total"],
-            "auto_reverses_total": int(node_rep.get("auto_reverses_total", 0)),
-            "auto_reentries_total": int(node_rep.get("auto_reentries_total", 0)),
-            "rth_limit_oto_entries_total": node_rep["rth_limit_oto_entries"],
-            "oto_emulated_stops_total": node_rep["oto_emulated_stops"],
-            "win_rate": node_rep["win_rate"],
-            "avg_winner_usd": node_rep["avg_winner_usd"],
-            "avg_loser_usd": node_rep["avg_loser_usd"],
-            "payoff_ratio": node_rep["payoff_ratio"],
-            "max_drawdown_pct": node_rep["max_drawdown_pct"],
-            "sharpe_ratio_252": node_rep["sharpe_ratio_252"],
-            "sortino_ratio_252": node_rep["sortino_ratio_252"],
-            "profit_factor": node_rep["profit_factor"],
-            "expectancy_usd": node_rep["expectancy_usd"],
-            "pnl_total_usd": node_rep["pnl_total_usd"],
-            "stats_returns": _sanitize_json_numbers(node_rep["stats_returns"]),
-            "stats_general": _sanitize_json_numbers(node_rep["stats_general"]),
-            "stats_pnls_usd": _sanitize_json_numbers(node_rep["stats_pnls_usd"]),
-            "per_strategy": node_rep["per_strategy"],
-            "tearsheets": node_tearsheets,
-            "bars_with_fills_by_symbol": node_rep.get("bars_with_fills_by_symbol") or {},
-            "elapsed_secs": round(time.monotonic() - t0, 2),
-        }
-
-    usd = nm.Currency.from_str("USD")
-    catalog = ParquetDataCatalog(str(catalog_dir))
-    instruments = list(catalog.instruments())
-    if not instruments:
-        raise RuntimeError(f"ParquetDataCatalog at {catalog_dir} has zero instruments")
-
-    bar_types_map: Mapping[str, str] = catalog_meta["bar_types"]
-    prec_map: Mapping[str, int] = catalog_meta["price_precisions"]
-    expected_bars_by_sym: Mapping[str, int] = catalog_meta.get("bars_by_symbol", {})
-
-    all_bars: list[nm.Bar] = []
-    parsed_bar_types: dict[str, nm.BarType] = {}
-    read_bars_by_symbol: dict[str, int] = {}
-    for sym, bt_str in sorted(bar_types_map.items()):
-        bars = list(catalog.query_bars(identifiers=[bt_str]))
-        read_bars_by_symbol[sym] = len(bars)
-        if sym in expected_bars_by_sym and len(bars) != int(expected_bars_by_sym[sym]):
-            raise RuntimeError(
-                f"ParquetDataCatalog read-back mismatch for {sym}: "
-                f"expected {expected_bars_by_sym[sym]}, got {len(bars)}"
-            )
-        if bars:
-            parsed_bar_types[sym] = bars[0].bar_type
-            all_bars.extend(bars)
-    if isinstance(catalog_meta, dict):
-        catalog_meta["instruments_count"] = len(instruments)
-        catalog_meta["instrument_ids"] = sorted(str(i.id) for i in instruments)
-        catalog_meta["bars_read_back_total"] = sum(read_bars_by_symbol.values())
-        catalog_meta["round_trip_parity_ok"] = len(instruments) == len(bar_types_map) and sum(
-            read_bars_by_symbol.values()
-        ) == int(catalog_meta["bars_written_total"])
-    all_bars.sort(key=lambda b: (b.ts_event, str(b.bar_type)))
-    if not all_bars:
-        raise RuntimeError(f"ParquetDataCatalog at {catalog_dir} returned zero bars")
-
-    re_cfg = eng.build_venue_risk_engine_config(venue_profile)
-    quiet_log = LoggerConfig(stdout_level=LogLevel.OFF, bypass_logging=True)
-    engine = BacktestEngine(
-        BacktestEngineConfig(logging=quiet_log, risk_engine=re_cfg, run_analysis=True)
+    primary_ts = tearsheet_paths[0] if tearsheet_paths else None
+    node_syms = sorted(
+        {s.upper() for s in signals_by_symbol} | {s.upper() for s in benchmark_symbols}
     )
-    tearsheet_receipts: list[dict[str, Any]] = []
-    try:
-        v_cfg = eng.build_sota_venue_config(
-            venue=eng.VENUE_XNAS,
-            starting_cash=starting_cash,
-            cost_bps_per_side=cost_bps_per_side,
-            venue_profile=venue_profile,
-            bar_adaptive_high_low_ordering=True,
-            liquidity_consumption=True,
-            modules=sim_modules,
-            enable_default_sim_modules=enable_default_sim_modules,
-            oto_trigger_mode=nm.OtoTriggerMode.PARTIAL,
-        )
-        c0 = float(starting_cash)
-        engine.add_venue(
-            eng.VENUE_XNAS,
-            nm.OmsType.NETTING,
-            nm.AccountType.MARGIN,
-            [nm.Money(c0, usd)],
-            usd,
-            fill_model=v_cfg.fill_model,
-            fee_model=v_cfg.fee_model,
-            latency_model=v_cfg.latency_model,
-            modules=v_cfg.modules or None,
-            bar_adaptive_high_low_ordering=v_cfg.bar_adaptive_high_low_ordering,
-            liquidity_consumption=v_cfg.liquidity_consumption,
-            use_reduce_only=False,
-            support_contingent_orders=True,
-            oto_trigger_mode=nm.OtoTriggerMode.PARTIAL,
-        )
-        for inst in instruments:
-            engine.add_instrument(inst)
-        engine.add_data(all_bars, client_id=nm.ClientId("CATALOG_PREWALL"))
-
-        bm_bar_types = tuple(
-            parsed_bar_types[s] for s in benchmark_symbols if s in parsed_bar_types
-        )
-        if bm_bar_types:
-            engine.add_actor(
-                eng.MarketRegimeActor(eng.MarketRegimeActorConfig(bar_types=bm_bar_types))
-            )
-
-        strategies: dict[str, eng.SignalExecutionStrategy] = {}
-        for idx, (sym, sig_map) in enumerate(sorted(signals_by_symbol.items()), start=1):
-            if sym not in parsed_bar_types or not sig_map:
-                continue
-            scfg = eng.SignalExecutionConfig(
-                parsed_bar_types[sym],
-                sig_map,
-                starting_cash,
-                int(prec_map.get(sym, 2)),
-                cost_bps_per_side,
-                enable_24x5_trailing=True,
-                strategy_id=nm.StrategyId(f"TIER0-{sym}"),
-                order_id_tag=f"{idx:03d}",
-                session_protection_24x5=eng.SESSION_PROTECTION_24X5,
-                market_bar_types=bm_bar_types,
-                venue_profile=venue_profile,
-                auto_reverse=bool(auto_reverse),
-                auto_reentry=bool(auto_reentry),
-                reentry_cooldown_secs=int(reentry_cooldown_secs),
-                semi_auto_confirmed=True,
-                shortable=True,
-                enable_native_5m_bars=True,
-                enable_adaptive_lossless_be=True,
-                rth_entry_mode=rth_entry_mode,
-                emulate_oto_stop=emulate_oto_stop,
-                r_lock_preset=r_lock_preset,
-            )
-            strat = eng.SignalExecutionStrategy(scfg)
-            engine.add_strategy(strat)
-            strategies[sym] = strat
-
-        engine.run()
-
-        result = engine.get_result()
-        acct = engine.cache.account_for_venue(eng.VENUE_XNAS)
-        bal = acct.balance_total(usd) if acct is not None else None
-        ending_eq = float(bal.as_double()) if bal is not None else c0
-        orders = list(engine.cache.orders())
-        fills = sum(1 for o in orders if int(o.filled_qty.as_double()) > 0)
-        closed_positions = list(engine.cache.positions_closed())
-        open_positions = list(engine.cache.positions_open())
-
-        # Extract official NautilusTrader v2 analyzer statistics verbatim.
-        stats_returns = dict(result.stats_returns)
-        stats_general = dict(result.stats_general)
-        stats_pnls_raw = dict(result.stats_pnls)
-        usd_pnls = (
-            dict(stats_pnls_raw.get("USD") or {})
-            if isinstance(stats_pnls_raw.get("USD"), Mapping)
-            else {}
-        )
-
-        # Compute max drawdown cleanly from account balance report if not directly in stats_returns.
-        acct_report = engine.generate_account_report(venue=eng.VENUE_XNAS)
-        max_dd_pct: float | None = None
-        if acct_report is not None and len(acct_report) > 0 and "total" in acct_report.columns:
-            totals = [float(x) for x in acct_report["total"].tolist() if math.isfinite(float(x))]
-            if totals:
-                peak = totals[0]
-                worst = 0.0
-                for eq in totals:
-                    peak = max(peak, eq)
-                    if peak > 0.0:
-                        dd = (eq - peak) / peak
-                        worst = min(worst, dd)
-                max_dd_pct = round(worst * 100.0, 4)
-
-        all_trade_rets = [r for st in strategies.values() for r in st._trade_returns]
-        winning_round_trips = sum(1 for r in all_trade_rets if r > 0.0)
-        losing_round_trips = sum(1 for r in all_trade_rets if r <= 0.0)
-        win_rate = _clean_float(usd_pnls.get("Win Rate"))
-        if win_rate is None:
-            win_rate = _clean_float(stats_general.get("Win Rate"))
-        if win_rate is None and all_trade_rets:
-            win_rate = round(winning_round_trips / len(all_trade_rets), 6)
-        elif win_rate is None and closed_positions:
-            wins = sum(1 for p in closed_positions if float(p.realized_pnl.as_double()) > 0.0)
-            win_rate = round(wins / len(closed_positions), 6)
-
-        # Emit unmodified official NautilusTrader v2 dark tearsheet with SPY benchmark overlay.
-        bars_with_fills_by_symbol: dict[str, dict[str, Any]] = {}
-        if tearsheet_paths:
-            primary_ts = tearsheet_paths[0]
-            primary_ts.parent.mkdir(parents=True, exist_ok=True)
-            title = (
-                "Tier-0 SOTA Pre-Wall Empirical Backtest "
-                f"({catalog_meta['first_bar_utc'][:10]} to {catalog_meta['last_bar_utc'][:10]}, "
-                f"{len(strategies)} Symbols, {cost_bps_per_side} bps/side, "
-                f"RiskEngine={'bypassed' if re_cfg.bypass else 'ON'})"
-            )
-            ts_cfg = TearsheetConfig(
-                theme="nautilus_dark",
-                title=title,
-                include_benchmark=spy_benchmark_returns is not None,
-                benchmark_name="SPY (Pre-Wall)",
-                height=1600,
-                show_logo=True,
-            )
-            create_tearsheet(
-                engine,
-                output_path=str(primary_ts),
-                title=title,
-                currency=usd,
-                config=ts_cfg,
-                benchmark_returns=spy_benchmark_returns,
-                benchmark_name="SPY (Pre-Wall)",
-            )
-            for target_p in tearsheet_paths[1:]:
-                _copy_atomic(primary_ts, target_p)
-            for tp in tearsheet_paths:
-                tearsheet_receipts.append(
-                    {
-                        "path": str(tp),
-                        "size_bytes": tp.stat().st_size,
-                        "sha256": _sha256_file(tp),
-                        "generator": "nautilus_trader.analysis.tearsheet.create_tearsheet",
-                        "theme": "nautilus_dark",
-                    }
-                )
-            for sym in sorted(parsed_bar_types):
-                sym_bwf_path = primary_ts.parent / f"nautilus_prewall_bars_with_fills_{sym}.html"
-                sym_bwf_fig = create_bars_with_fills(
-                    engine,
-                    bar_type=parsed_bar_types[sym],
-                    title=(
-                        f"NautilusTrader v2 Native Bars & Execution Fills — {sym} "
-                        f"({catalog_meta['first_bar_utc'][:10]} to "
-                        f"{catalog_meta['last_bar_utc'][:10]})"
-                    ),
-                    theme="nautilus_dark",
-                    output_path=str(sym_bwf_path),
-                )
-                sym_plotly_path = sym_bwf_path.with_suffix(".plotly.json")
-                sym_plotly_tmp = sym_plotly_path.with_name(
-                    f".{sym_plotly_path.name}.{os.getpid()}.tmp"
-                )
-                sym_plotly_tmp.write_text(str(sym_bwf_fig.to_json()), encoding="utf-8")
-                os.replace(sym_plotly_tmp, sym_plotly_path)
-                sym_receipt = {
-                    "path": str(sym_bwf_path),
-                    "plotly_json_path": str(sym_plotly_path),
-                    "plotly_json_size_bytes": sym_plotly_path.stat().st_size,
-                    "symbol": sym,
-                    "size_bytes": sym_bwf_path.stat().st_size,
-                    "sha256": _sha256_file(sym_bwf_path),
-                    "generator": ("nautilus_trader.analysis.tearsheet.create_bars_with_fills"),
+    title = (
+        "Tier-0 SOTA Pre-Wall BacktestNode Empirical Backtest "
+        f"({date_range_lbl}, "
+        f"{rth_entry_mode}, {r_lock_preset or 'default_tight'}, {cost_bps_per_side} bps/side)"
+    )
+    node_rep = eng.run_nautilus_catalog_backtest_node(
+        catalog_dir,
+        symbols=node_syms or None,
+        benchmark_symbols=benchmark_symbols,
+        signals_by_symbol=signals_by_symbol,
+        venue_profile=venue_profile,
+        starting_cash=starting_cash,
+        cost_bps_per_side=cost_bps_per_side,
+        rth_entry_mode=rth_entry_mode,
+        emulate_oto_stop=emulate_oto_stop,
+        r_lock_preset=r_lock_preset,
+        strategy_kwargs={
+            "enable_24x5_trailing": True,
+            "session_protection_24x5": eng.SESSION_PROTECTION_24X5,
+            "auto_reverse": bool(auto_reverse),
+            "auto_reentry": bool(auto_reentry),
+            "reentry_cooldown_secs": int(reentry_cooldown_secs),
+            "semi_auto_confirmed": True,
+            "shortable": True,
+            "enable_native_5m_bars": True,
+            "enable_adaptive_lossless_be": True,
+        },
+        tearsheet_output_path=primary_ts,
+        tearsheet_title=title,
+        bars_with_fills_dir=primary_ts.parent if primary_ts is not None else None,
+        bars_with_fills_date_range=date_range_lbl,
+        benchmark_returns=spy_benchmark_returns,
+        benchmark_name="SPY (Pre-Wall)",
+        bar_adaptive_high_low_ordering=True,
+        liquidity_consumption=True,
+        stops_at_market_price=True,
+        modules=sim_modules,
+        enable_default_sim_modules=enable_default_sim_modules,
+    )
+    node_tearsheets: list[dict[str, Any]] = []
+    if primary_ts is not None and primary_ts.is_file():
+        for target_p in tearsheet_paths[1:]:
+            _copy_atomic(primary_ts, target_p)
+        for tp in tearsheet_paths:
+            node_tearsheets.append(
+                {
+                    "path": str(tp),
+                    "size_bytes": tp.stat().st_size,
+                    "sha256": _sha256_file(tp),
+                    "generator": "nautilus_trader.analysis.tearsheet.create_tearsheet",
                     "theme": "nautilus_dark",
                 }
-                tearsheet_receipts.append(sym_receipt)
-                bars_with_fills_by_symbol[sym] = sym_receipt
-            if strategies:
-                top_sym = max(
-                    strategies,
-                    key=lambda s: (
-                        len(strategies[s]._trade_returns),
-                        strategies[s].signals_received,
-                    ),
-                )
-                if top_sym in bars_with_fills_by_symbol:
-                    bwf_path = primary_ts.parent / "nautilus_prewall_bars_with_fills.html"
-                    top_sym_path = Path(str(bars_with_fills_by_symbol[top_sym]["path"]))
-                    _copy_atomic(top_sym_path, bwf_path)
-                    bwf_plotly_path = bwf_path.with_suffix(".plotly.json")
-                    top_sym_plotly = Path(
-                        str(bars_with_fills_by_symbol[top_sym]["plotly_json_path"])
-                    )
-                    _copy_atomic(top_sym_plotly, bwf_plotly_path)
-                    tearsheet_receipts.append(
-                        {
-                            "path": str(bwf_path),
-                            "plotly_json_path": str(bwf_plotly_path),
-                            "plotly_json_size_bytes": bwf_plotly_path.stat().st_size,
-                            "symbol": top_sym,
-                            "size_bytes": bwf_path.stat().st_size,
-                            "sha256": _sha256_file(bwf_path),
-                            "generator": (
-                                "nautilus_trader.analysis.tearsheet.create_bars_with_fills"
-                            ),
-                            "theme": "nautilus_dark",
-                        }
-                    )
-
-        closed_pnls_by_symbol: dict[str, list[float]] = {}
-        seen_closed_keys: set[tuple[str, int, int]] = set()
-        for pos in (*closed_positions, *engine.cache.position_snapshots()):
-            if not pos.is_closed or pos.realized_pnl is None:
-                continue
-            pos_key = (str(pos.id), int(pos.ts_opened), int(pos.ts_closed))
-            if pos_key in seen_closed_keys:
-                continue
-            seen_closed_keys.add(pos_key)
-            pos_sym = str(pos.instrument_id.symbol).upper()
-            pnl_val = float(pos.realized_pnl.as_double())
-            if math.isfinite(pnl_val):
-                closed_pnls_by_symbol.setdefault(pos_sym, []).append(pnl_val)
-
-        per_strategy: dict[str, dict[str, Any]] = {}
-        for sym, st in sorted(strategies.items()):
-            sym_pnls = closed_pnls_by_symbol.get(sym.upper(), [])
-            sym_wins = [v for v in sym_pnls if v > 0.0]
-            sym_losses = [v for v in sym_pnls if v <= 0.0]
-            sym_avg_w = round(sum(sym_wins) / len(sym_wins), 4) if sym_wins else None
-            sym_avg_l = round(sum(sym_losses) / len(sym_losses), 4) if sym_losses else None
-            sym_sum_w = sum(sym_wins)
-            sym_sum_l = abs(sum(sym_losses))
-            sym_payoff = (
-                round(sym_avg_w / abs(sym_avg_l), 4)
-                if sym_avg_w is not None and sym_avg_l is not None and abs(sym_avg_l) > 1e-9
-                else None
             )
-            sym_pf = (
-                round(sym_sum_w / sym_sum_l, 4) if sym_sum_w > 0.0 and sym_sum_l > 1e-9 else None
-            )
-            per_strategy[sym] = {
-                "bars_processed": st.bars_processed,
-                "bars_5m_processed": st.bars_5m_processed,
-                "signals_received": st.signals_received,
-                "stops_attached": st.stops_attached,
-                "trailing_ratchets": st.trailing_ratchets,
-                "max_lock_tier": st.max_lock_tier,
-                "trade_returns_count": len(st._trade_returns),
-                "closed_positions_count": len(sym_pnls),
-                "winning_positions": len(sym_wins),
-                "losing_positions": len(sym_losses),
-                "win_rate": round(len(sym_wins) / len(sym_pnls), 6) if sym_pnls else None,
-                "pnl_total_usd": round(sum(sym_pnls), 4) if sym_pnls else None,
-                "avg_winner_usd": sym_avg_w,
-                "avg_loser_usd": sym_avg_l,
-                "payoff_ratio": sym_payoff,
-                "profit_factor": sym_pf,
-                "expectancy_usd": round(sum(sym_pnls) / len(sym_pnls), 4) if sym_pnls else None,
-                "halt_triggered": bool(st._halt_triggered),
-            }
-
-        return {
-            "engine": "NautilusTrader v2 BacktestEngine (ParquetDataCatalog read-back)",
-            "venue": str(eng.VENUE_XNAS),
-            "venue_profile": venue_profile,
-            "rth_entry_mode": rth_entry_mode,
-            "emulate_oto_stop": bool(emulate_oto_stop),
-            "r_lock_preset": r_lock_preset or "default_tight",
-            "risk_engine_bypass": bool(re_cfg.bypass),
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "starting_equity_usd": c0,
-            "ending_equity_usd": round(ending_eq, 2),
-            "total_return_pct": round(((ending_eq - c0) / c0) * 100.0, 4),
-            "cost_bps_per_side": float(cost_bps_per_side),
-            "bars_fed_total": len(all_bars),
-            "strategies_active": sorted(strategies),
-            "total_orders": len(orders),
-            "total_fills": fills,
-            "round_trip_trades_count": len(all_trade_rets),
-            "winning_round_trips": winning_round_trips,
-            "losing_round_trips": losing_round_trips,
-            "closed_positions_count": len(closed_positions),
-            "open_positions_at_eof": len(open_positions),
-            "stops_attached_total": sum(st.stops_attached for st in strategies.values()),
-            "trailing_ratchets_total": sum(st.trailing_ratchets for st in strategies.values()),
-            "rth_limit_oto_entries_total": sum(
-                st.rth_limit_oto_entries for st in strategies.values()
-            ),
-            "oto_emulated_stops_total": sum(st.oto_emulated_stops for st in strategies.values()),
-            "win_rate": win_rate,
-            "max_drawdown_pct": max_dd_pct,
-            "sharpe_ratio_252": _clean_float(stats_returns.get("Sharpe Ratio (252 days)")),
-            "sortino_ratio_252": _clean_float(stats_returns.get("Sortino Ratio (252 days)")),
-            "profit_factor": _clean_float(stats_returns.get("Profit Factor")),
-            "expectancy_usd": _clean_float(usd_pnls.get("Expectancy")),
-            "pnl_total_usd": _clean_float(usd_pnls.get("PnL (total)")),
-            "stats_returns": _sanitize_json_numbers(stats_returns),
-            "stats_general": _sanitize_json_numbers(stats_general),
-            "stats_pnls_usd": _sanitize_json_numbers(usd_pnls),
-            "per_strategy": per_strategy,
-            "tearsheets": tearsheet_receipts,
-            "bars_with_fills_by_symbol": bars_with_fills_by_symbol,
-            "elapsed_secs": round(time.monotonic() - t0, 2),
-        }
-    finally:
-        engine.dispose()
+    node_tearsheets.extend(node_rep.get("bars_with_fills_receipts") or [])
+    return {
+        "engine": node_rep["engine"],
+        "venue": str(eng.VENUE_XNAS),
+        "venue_profile": venue_profile,
+        "venue_fidelity": node_rep.get("venue_fidelity"),
+        "rth_entry_mode": rth_entry_mode,
+        "emulate_oto_stop": bool(emulate_oto_stop),
+        "r_lock_preset": r_lock_preset or "default_tight",
+        "auto_reverse_enabled": bool(auto_reverse),
+        "auto_reentry_enabled": bool(auto_reentry),
+        "risk_engine_bypass": bool(node_rep["risk_engine_bypass"]),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "starting_equity_usd": node_rep["starting_equity_usd"],
+        "ending_equity_usd": node_rep["ending_equity_usd"],
+        "total_return_pct": node_rep["total_return_pct"],
+        "cost_bps_per_side": float(cost_bps_per_side),
+        "tca_calibrated_cost_bps_1x": float(eng.TCA_CALIBRATED_COST_BPS_1X),
+        "tca_calibrated_cost_bps_2x": float(eng.TCA_CALIBRATED_COST_BPS_2X),
+        "bars_fed_total": int(catalog_meta.get("bars_read_back_total") or 0),
+        "strategies_active": sorted(node_rep["per_strategy"]),
+        "total_orders": node_rep["orders_total"],
+        "total_fills": node_rep["fills_total"],
+        "round_trip_trades_count": node_rep["round_trip_trades_count"],
+        "winning_round_trips": node_rep["winning_round_trips"],
+        "losing_round_trips": node_rep["losing_round_trips"],
+        "closed_positions_count": node_rep["closed_positions_count"],
+        "open_positions_at_eof": node_rep["open_positions_at_eof"],
+        "unprotected_shares_count": int(node_rep.get("unprotected_shares_count", 0)),
+        "stops_attached_total": node_rep["stops_attached_total"],
+        "trailing_ratchets_total": node_rep["trailing_ratchets_total"],
+        "auto_reverses_total": int(node_rep.get("auto_reverses_total", 0)),
+        "auto_reentries_total": int(node_rep.get("auto_reentries_total", 0)),
+        "rth_limit_oto_entries_total": node_rep["rth_limit_oto_entries"],
+        "oto_emulated_stops_total": node_rep["oto_emulated_stops"],
+        "win_rate": node_rep["win_rate"],
+        "avg_winner_usd": node_rep["avg_winner_usd"],
+        "avg_loser_usd": node_rep["avg_loser_usd"],
+        "payoff_ratio": node_rep["payoff_ratio"],
+        "max_drawdown_pct": node_rep["max_drawdown_pct"],
+        "sharpe_ratio_252": node_rep["sharpe_ratio_252"],
+        "sortino_ratio_252": node_rep["sortino_ratio_252"],
+        "profit_factor": node_rep["profit_factor"],
+        "expectancy_usd": node_rep["expectancy_usd"],
+        "pnl_total_usd": node_rep["pnl_total_usd"],
+        "stats_returns": _sanitize_json_numbers(node_rep["stats_returns"]),
+        "stats_general": _sanitize_json_numbers(node_rep["stats_general"]),
+        "stats_pnls_usd": _sanitize_json_numbers(node_rep["stats_pnls_usd"]),
+        "per_strategy": node_rep["per_strategy"],
+        "tearsheets": node_tearsheets,
+        "bars_with_fills_by_symbol": node_rep.get("bars_with_fills_by_symbol") or {},
+        "elapsed_secs": round(time.monotonic() - t0, 2),
+    }
 
 
 def _log_to_mlflow(
@@ -1069,7 +698,6 @@ def run_sim_backtest_tearsheet_suite(
     cost_bps_per_side: Decimal = eng.TCA_CALIBRATED_COST_BPS_1X,
     log_mlflow: bool = True,
     mlflow_uri: str = DEFAULT_MLFLOW_URI,
-    use_backtest_node: bool = True,
     rth_entry_mode: Literal["MARKET", "COLLARED_LIMIT_OTO"] = "COLLARED_LIMIT_OTO",
     emulate_oto_stop: bool = False,
     r_lock_preset: str | None = "breathing_compound",
@@ -1143,7 +771,6 @@ def run_sim_backtest_tearsheet_suite(
         starting_cash=starting_cash,
         cost_bps_per_side=cost_bps_per_side,
         benchmark_symbols=benchmarks,
-        use_backtest_node=use_backtest_node,
         rth_entry_mode=rth_entry_mode,
         emulate_oto_stop=emulate_oto_stop,
         r_lock_preset=r_lock_preset,
@@ -1238,11 +865,6 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--catalog-dir", type=Path, default=None)
     p.add_argument("--reuse-catalog", action="store_true", default=False)
     p.add_argument(
-        "--use-backtest-node",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-    )
-    p.add_argument(
         "--rth-entry-mode",
         choices=("MARKET", "COLLARED_LIMIT_OTO"),
         default="COLLARED_LIMIT_OTO",
@@ -1268,7 +890,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     rep = run_sim_backtest_tearsheet_suite(
         catalog_dir=args.catalog_dir,
         reuse_existing_catalog=args.reuse_catalog,
-        use_backtest_node=args.use_backtest_node,
         rth_entry_mode=args.rth_entry_mode,
         emulate_oto_stop=args.emulate_oto_stop,
         r_lock_preset=args.r_lock_preset,
