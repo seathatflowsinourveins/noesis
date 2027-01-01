@@ -929,6 +929,7 @@ _CLI_MCP_PORTAL_PACKAGE_ANCHORS: dict[str, str] = {
     "dagster-webserver": "docker/compose.sota.yml",
     "deptry": "justfile",
     "edgartools": ".mcp.json",
+    "import-linter": "justfile",
     "optuna-dashboard": "docker/compose.sota.yml",
     "pyarrow": "src/tier0_sota/discovery.py",
     "pytest": "justfile",
