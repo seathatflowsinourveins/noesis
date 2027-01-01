@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "3c83ee12a9bb30728ade90ea5cc60f3ea4b347d00dfbc76a218a050bc66b5796"
+    "corpus_sha256": "8aa70594fd205b237b22c29bd7c40bec6779f2d6d4a8d87684a3fdeeb3f5b6a7"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -526,13 +526,14 @@
     "src_files_mapped_ratio": "63/63",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 59,
+      "checked_default_packages": 60,
       "imported_packages_count": 47,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
         "dagster-webserver",
         "deptry",
         "edgartools",
+        "import-linter",
         "optuna-dashboard",
         "pyarrow",
         "pytest",
@@ -851,6 +852,7 @@
         "crosshair",
         "mutmut",
         "deptry",
+        "import-linter",
         "trivy",
         "syft",
         "shellcheck",
@@ -1739,6 +1741,7 @@
     "tests/test_h124_h126_study.py",
     "tests/test_hypothesis_stateful_invariants.py",
     "tests/test_ibkr_paper_native_submitter.py",
+    "tests/test_import_contracts.py",
     "tests/test_item1027_observer_feed_boundary.py",
     "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py",
     "tests/test_item1030_paper_sizing.py",

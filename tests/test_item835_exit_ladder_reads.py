@@ -3835,6 +3835,9 @@ def _session_open(
         lane.rate_budget = risk.ProtectiveExitRateBudget(180)
     monkeypatch.setattr(execution, "EXIT_WAITING_RUN_CLASS", waiting_class)
     monkeypatch.setattr(execution, "EXIT_WAITING_UNREAD_MAX_SECS", unread_secs)
+    # Before the first order: its age must not depend on how fast the machine is.
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
     # The waiting guards: breached, and either the cancel of each stop accepted and not
     # applied, or each exit order submitted and not accepted.
     unaccepted: set[str] = set()
@@ -3873,8 +3876,6 @@ def _session_open(
         _run(closing)
         (closing_rung,) = _exit_orders(sim, "DDD")
         in_exit.append(closing)
-    clock = _Clock()
-    monkeypatch.setattr(execution, "time", clock)
     if waiting_on == "exit accept" or widened:
         # The ladder's own time for an order not accepted, and the age of an order due for
         # its re-peg, run by the order's age.
@@ -8071,3 +8072,45 @@ def test_supervise_rest_keepalive_fallback_opt_in_drives_guard_deterministically
     assert guard.last_price_source == "REST_QUOTE"
     assert guard.last_price == Decimal("50.50")
     assert tiers._stop_cover_qty(sim_opt_in, "AMD") == 10
+
+
+def test_the_code_from_a_print_at_the_stop_to_the_exit_order_stays_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two prints at the stop, timed from the stream's callback until the exit order is sent.
+
+    In the time: our own code. Most of it is one write to the ledger on disk. Not in the time:
+    the network, the broker, the wait for the supervisor's lock while other work holds it, and
+    the one-second pause between two runs of the ladder.
+    """
+    symbols = ("AMD", "MU", "NVDA", "PLTR", "TSLA")
+    sim = tiers._live_sim(session=_SESSION)
+    for symbol in symbols:
+        sim.open_position(symbol, 10, "100.00")
+    submit = sim.submit_order
+    sent: dict[str, float] = {}
+    took: list[float] = []
+
+    def note_and_submit(request: Any) -> Any:
+        sent[request.client_order_id] = time.perf_counter()
+        return submit(request)
+
+    monkeypatch.setattr(sim, "submit_order", note_and_submit)
+
+    def fall_to_the_stop(ctx: SimpleNamespace) -> None:
+        for symbol in symbols:
+            (resting,) = tiers._resting_stops(sim, symbol)
+            stop = Decimal(str(resting.stop_price))
+            sim.set_price(symbol, str(stop))
+            started = time.perf_counter()
+            for _ in range(2):  # the first run cancels the resting stop, the second sells
+                ctx.guards[symbol].last_exit_check = 0.0
+                ctx.sip.deliver(symbol, stop)
+            (exit_order,) = _exit_orders(sim, symbol)
+            took.append(sent[exit_order.client_order_id] - started)
+
+    tiers._run_p3_supervisor(
+        tmp_path, sim, session=_SESSION, cadence=3600.0, ticks=2, script={2: fall_to_the_stop}
+    )
+    # Usually 0.02 s. Load on the machine only adds time, so the fastest of the five counts.
+    assert min(took) < 0.2, took
