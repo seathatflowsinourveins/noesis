@@ -40,7 +40,6 @@ def station(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "probe_pi_project_trust",
         "probe_omp_mcp_portability",
         "probe_agy_cli_parity",
-        "probe_omniroute_health",
         "_probe_cli_version",
         "_probe_user_scope_harnesses",
     ):
@@ -740,6 +739,16 @@ def stage_pair(station, monkeypatch, case="execution") -> tuple[Path, Path]:
     assert b["mode"] == ("offline" if case == "tracking_offline" else "live")
     assert b["tab_enforced"] is False
     return audit_path, tracking_path
+
+
+@pytest.mark.parametrize("options", [[], ["--json"], ["--offline"]])
+def test_audit_output_names_its_run(station, monkeypatch, capsys, options):
+    monkeypatch.setenv("INVOCATION_ID", CYCLE)
+    path = station.repo / "audit.json"
+    assert audit.main(["--repo-root", str(station.repo), "--output", str(path), *options]) == 0
+    shown, report = capsys.readouterr().out, json.loads(path.read_bytes())
+    assert CYCLE in shown and report["generated_at_utc"] in shown
+    assert "omniroute" not in shown and "omniroute" not in report["host_probes"]
 
 
 @pytest.mark.parametrize(

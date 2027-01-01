@@ -103,7 +103,7 @@ just security                                  # gitleaks, zizmor --offline, tri
 just license-audit                             # trivy fs --license-full + trivy rootfs (only LGPL-3.0-only ignored per ADR-0016)
 just preflight                                 # 13/13 workstation & 15/15 baseline (+3 extended = 18) portal preflight
 just reflect                                   # Dual-Flywheel Optuna/Inspect/DSPy/MLflow compounding reflection loop
-just convergence-audit                         # tracked multi-runtime parity & OmniRoute combo audit (replaces off-repo Bash loop)
+just convergence-audit                         # tracked multi-runtime parity, egress & drift audit (replaces off-repo Bash loop)
 just prod-sync                                 # fast-forward main and refresh changed display services after release approval
 just pr-governance-audit                       # live GitHub protect-main ruleset & repo merge-settings parity check
 just pr-ship "<title>" ["<body>"]              # fail-closed gh CLI PR create/reuse + auto-merge + CI watch (links Orca worktree if active)
