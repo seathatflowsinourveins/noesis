@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,34 @@ def _extract_just_unix_recipe(just_text: str, name: str) -> str:
     raise AssertionError(f"missing [unix] recipe {name!r} in justfile")
 
 
+def _assert_no_retired_claude(harness: dict[str, Any], model_policy: dict[str, Any]) -> None:
+    # Exempt only the AGY compatibility value and its single mention in the routing note.
+    harness = deepcopy(harness)
+    usage = (
+        harness.get("sota_model_and_framework_policy", {})
+        .get("multi_model_workhorse_routing", {})
+        .get("targeted_selective_usage", {})
+    )
+    if usage.get("agy_hosted_compat_model") == "claude-opus-5-5":
+        del usage["agy_hosted_compat_model"]
+    note = usage.get("headroom_policy")
+    if isinstance(note, str):
+        usage["headroom_policy"] = note.replace(
+            "(plus claude-opus-5-5 for AGY-hosted compatibility)", "", 1
+        )
+
+    retired = re.compile(r"claude-(opus|sonnet)-5-5")
+    tables = json.dumps([harness, model_policy], indent=1).splitlines()
+    violations = [row for row in tables if retired.search(row)]
+    assert not violations, violations
+
+
+def test_claude_retirement_rejects_agy_prefixed_fallback() -> None:
+    payload = {"fallback_model": "agy/claude-opus-5-5"}
+    with pytest.raises(AssertionError, match="claude-opus-5-5"):
+        _assert_no_retired_claude({}, payload)
+
+
 def test_sota_tracking_manifest_offline_strict_passes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -88,10 +117,7 @@ def test_sota_tracking_manifest_offline_strict_passes(
     claude_policy = payload["sota_model_policy"]["claude_code"]
     assert claude_policy["canonical_model"] == claude_default["model"] == "claude-opus-5-6"
     assert f"claude-code@{claude_policy['framework_version']}" == claude_default["framework"]
-    # AGY hosts no newer Claude, so only lines about AGY may still name 5.5.
-    tables = json.dumps([harness, payload["sota_model_policy"]], indent=1).splitlines()
-    retired = re.compile(r"claude-(opus|sonnet)-5-5")
-    assert [row for row in tables if retired.search(row) and "agy" not in row.lower()] == []
+    _assert_no_retired_claude(harness, payload["sota_model_policy"])
     assert payload["sota_model_policy"]["codex"]["framework"] == "codex"
     assert payload["sota_model_policy"]["codex"]["framework_version"] == "0.177.3"
     assert set(payload["sota_model_policy"]) == {

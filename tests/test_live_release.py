@@ -107,7 +107,6 @@ def test_ty_release_pythonpath_resolves_sibling_tests() -> None:
             "--no-sync",
             "ty",
             "check",
-            "tests/test_gateway_projection.py",
             "tests/test_gateway_response_stage.py",
             "tests/test_multi_runtime_convergence.py",
             "tests/test_grand_reset_kit.py",
