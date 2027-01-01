@@ -3013,7 +3013,7 @@ omp-review prompt *args:
         ).returncode
     )
 
-# Run Dual-Flywheel compounding self-reflection & strategy Optuna/Inspect/DSPy/MLflow loop
+# Run Dual-Flywheel compounding self-reflection & strategy Optuna/Inspect/MLflow loop
 reflect *args:
     {{uv_run}} python scripts/run_compounding_reflection.py {{args}}
 

@@ -45,7 +45,7 @@ With the configured 45-second WSL2 `tier0-paper-farm-observe.timer` or on demand
 4. `staged_scan_presets.json` — Scanner-owned `tier0.staged-tv-presets.v1` snapshot (isolated from manual history).
 5. `staged_tv_presets.json` — Manual/Pine alert bridge history (`alert_id`-deduplicated, `semi_auto_confirmed = false`, `qty = 1`).
 6. Keep [five-pillar research](adr/ADR-0052.md) offline. No sector, peer, classification or composite display or rank-derived action is authorized.
-7. `tv_compounding_manifest.json` — Deterministic counts, Paper Farm lane mapping, and canonical pure-upstream SHA-256 digest feeding `paper_farm_live_performance_manifest.json`, Dagster (`:13000`), Grafana (`:13001`), `nautilus-engine` MCP, and `just reflect` (MLflow/Optuna/DSPy/XERJ).
+7. `tv_compounding_manifest.json` — Deterministic counts, Paper Farm lane mapping, and canonical pure-upstream SHA-256 digest feeding `paper_farm_live_performance_manifest.json`, Dagster (`:13000`), Grafana (`:13001`), `nautilus-engine` MCP, and `just reflect` (MLflow/Optuna/XERJ).
 8. `tv_half_auto_audit.duckdb` + `tv_staged_presets.parquet` — 30-column DuckDB audit log (incl. `venue_profile` and `status`) + atomic read-only Parquet mirror for DuckDB SQL UI (`http://127.0.0.1:4213/`).
 9. `tier0_pure_upstream_sota_24x5.pine` — Local pack copy synced from `pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine`. The Bash sync checks the canonical file against the committed Git tree and refuses redirected, incomplete or unexpected Pine sets. A local hash cannot prove cloud parity.
 10. `finos_tv_cockpit.json` contains the local cockpit summary.
