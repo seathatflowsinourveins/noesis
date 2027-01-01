@@ -28,9 +28,11 @@ POSIX = pytest.mark.skipif(os.name == "nt" or not BASH, reason="requires a POSIX
 _PYTEST = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["pytest"]["ini_options"]
 assert _PYTEST["testpaths"] == ["tests"]
 assert _PYTEST.keys() == {"testpaths", "pythonpath", "strict_parametrization_ids", "markers"}
-# Pytest would read one of these files instead of pyproject.toml.
-for _name in ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini"):
-    assert not (ROOT / _name).exists(), _name
+# Pytest would read one of these files instead of pyproject.toml, in tests/ also the last three.
+_NAMES = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini")
+assert not [name for name in _NAMES if (ROOT / name).exists()]
+for _name in (*_NAMES, "pyproject.toml", "tox.ini", "setup.cfg"):
+    assert not list((ROOT / "tests").rglob(_name)), _name
 
 
 def _jobs(workflow: str) -> dict[str, Any]:
