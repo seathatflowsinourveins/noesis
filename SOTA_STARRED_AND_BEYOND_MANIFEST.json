@@ -518,6 +518,7 @@
         "ast-grep/ast-grep",
         "gitleaks/gitleaks",
         "HypothesisWorks/hypothesis",
+        "schemathesis/schemathesis",
         "pytest-dev/pytest",
         "pytest-dev/pytest-xdist",
         "reviewdog/reviewdog",
@@ -1136,10 +1137,10 @@
         "mlflow/mlflow",
         "https://mcp.tradingview.com/mcp",
         "pytest-dev/pytest-xdist",
+        "schemathesis/schemathesis",
         "open-policy-agent/opa"
       ],
       "unadmitted_watch_candidates": [
-        "schemathesis/schemathesis",
         "microsoft/playwright",
         "ctrf-io/ctrf",
         "nextest-rs/nextest",
@@ -1218,8 +1219,10 @@
         {
           "slug": "schemathesis/schemathesis",
           "spdx": "MIT",
-          "status": "earned_trigger_watch",
-          "trigger": "OpenAPI schema property fuzzing when repo exposes an owned HTTP/OpenAPI server (currently 0 owned HTTP servers; fuzzing upstream OpenBB excluded)"
+          "status": "admitted_dev_dependency",
+          "pyproject_group": "api-fuzz",
+          "trigger": "Random requests to the HTTP routes of the workspace API (tests/test_openbb_backend_fuzz.py)",
+          "adr": "ADR-0018 / ADR-0024"
         },
         {
           "slug": "microsoft/playwright",
@@ -2241,6 +2244,11 @@
           "proof_kind": "isolated_wsl_mktemp_report_only",
           "recipe": "just mutate-risk",
           "never_mutates_tracked_risk_py": true
+        },
+        {
+          "tool": "Schemathesis==4.36.5",
+          "spdx": "MIT",
+          "note": "Random requests to the HTTP routes of the workspace API"
         }
       ],
       "s3_llm_and_agent_evals": [
@@ -2292,11 +2300,6 @@
         "tool": "promptfoo/promptfoo",
         "spdx": "MIT",
         "note": "Retained MIT post-OpenAI acquisition; mechanized 90d check via frontier_trigger_telemetry.upstream_watch_triggers.promptfoo_quarterly_license_audit"
-      },
-      {
-        "tool": "schemathesis/schemathesis",
-        "spdx": "MIT",
-        "trigger": "Repo owns an HTTP/OpenAPI service (0 owned servers today)"
       },
       {
         "tool": "microsoft/playwright",

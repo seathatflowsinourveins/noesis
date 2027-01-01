@@ -510,7 +510,6 @@ def adr_governance_and_graph_sync() -> dict[str, object]:
         "counts_by_status": adr_graph["counts_by_status"],
         "fitness_bound_accepted_ratio": adr_graph["fitness_bound_accepted_ratio"],
         "catalog_and_zensical_in_sync": adr_graph["catalog_and_zensical_in_sync"],
-        "corpus_sha256": adr_graph["corpus_sha256"],
         "clean_sota_harness_ok": bool(harness["ok"]),
         "spdx_firewall_count": int(harness["spdx_firewall_count"]),
     }

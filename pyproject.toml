@@ -82,6 +82,11 @@ coverage = [
 diff-coverage = [
     "diff-cover==12.0.0",
 ]
+# 2026-12-31: not a default group. Schemathesis changes Hypothesis for the whole process, and other
+# property tests in that process find less. CI runs tests/test_openbb_backend_fuzz.py on its own.
+api-fuzz = [
+    "schemathesis==4.36.5",
+]
 evals = [
     "dspy>=3.0.0",
     "inspect-ai>=0.3.297",
