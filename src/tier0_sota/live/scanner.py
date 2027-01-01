@@ -7602,6 +7602,10 @@ class ExtremeMoverScanner:
                 "on",
             }
         data_cli = ad.StockHistoricalDataClient(key, sec)
+        # The execution process keeps this client for days. The observer's own limits are tighter.
+        from tier0_sota.live.paper_farm import _bind_default_request_timeout
+
+        _bind_default_request_timeout(data_cli, name="paper market-data client")
         budgeter.attach_to_client(data_cli)
         budgeter.attach_to_client(ca_cli)
         budgeter.attach_to_client(opt_cli)

@@ -704,7 +704,7 @@ _LIVE_HTTP_DEFAULT_TIMEOUT: tuple[float, float] = (
 
 
 def _clamp_timeout(raw: Any) -> tuple[float, float]:
-    """Clamp a requests ``timeout`` to the live (connect, read) caps; refuse unusable values."""
+    """Clamp a requests ``timeout`` to the (connect, read) caps; refuse unusable values."""
     if raw is None:
         return _LIVE_HTTP_DEFAULT_TIMEOUT
     if isinstance(raw, tuple) and len(raw) == 2:
@@ -11717,6 +11717,7 @@ class PaperFarmCoordinator:
                     # alpaca-py 0.45.0 TradingClient omits retry options, and RESTClient
                     # ignores retry_attempts=0. Only the budgeted supervisor may retry.
                     client._retry = 0
+                    _bind_default_request_timeout(client, name="paper trading client")
                     if self.data_client is None:
                         self.data_client = ad.StockHistoricalDataClient(k, s)
             if client is not None:

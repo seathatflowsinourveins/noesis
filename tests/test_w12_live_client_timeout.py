@@ -1,10 +1,12 @@
-"""W12. Every live Alpaca REST call is time-bounded and is sent at most once by the SDK."""
+"""W12. Every Alpaca REST call of live and paper supervision ends."""
 
 from __future__ import annotations
 
 import socket
 import threading
 import time
+from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -13,9 +15,11 @@ import pytest
 import requests
 from alpaca.common.enums import BaseURL
 from alpaca.common.exceptions import APIError
-from tests.test_live_tiers import _FAKE_KEY_VALUE, _FAKE_LIVE_KEY_ID
+from requests.adapters import HTTPAdapter
+from tests.test_live_tiers import _FAKE_KEY_VALUE, _FAKE_LIVE_KEY_ID, _FAKE_PAPER_KEY_ID
 
 from tier0_sota.live import paper_farm as pf
+from tier0_sota.live import scanner
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 
@@ -168,3 +172,51 @@ def test_live_clients_silent_loopback_server_times_out_within_10s() -> None:
         for conn in accepted:
             conn.close()
         server.close()
+
+
+@pytest.fixture
+def paper_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        scanner, "resolve_alpaca_env_creds", lambda *_: (_FAKE_PAPER_KEY_ID, _FAKE_KEY_VALUE)
+    )
+
+
+@pytest.mark.usefixtures("paper_credentials")
+def test_paper_supervision_never_waits_forever_for_an_answer(tmp_path: Path) -> None:
+    """``run_execution`` keeps these clients for days, and systemd only restarts ended programs."""
+    with patch.object(
+        requests.Session,
+        "request",
+        autospec=True,
+        side_effect=requests.exceptions.ReadTimeout("stalled"),
+    ) as sent:
+        farm = pf.PaperFarmCoordinator(tmp_path)
+        data = scanner.ExtremeMoverScanner.from_env().data_client
+        assert data is not None
+        calls = {name: lane.trading_client.get_clock for name, lane in farm.lanes.items()}
+        assert set(calls) == set(pf.ALPACA_LANE_PROFILES)
+        calls["data"] = lambda: data._request("GET", "/stocks/quotes/latest")
+        for name, call in calls.items():
+            sent.reset_mock()
+            with pytest.raises(requests.exceptions.ReadTimeout):
+                call()
+            assert sent.call_count == 1, name
+            _assert_bounded(sent.call_args.kwargs["timeout"])
+
+
+@pytest.mark.usefixtures("paper_credentials")
+@pytest.mark.parametrize("remaining", [0.4, 6.0, 90.0])
+def test_the_observer_keeps_its_own_tighter_limits(remaining: float) -> None:
+    cycle = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    data = scanner.ExtremeMoverScanner.from_env(observer=cycle).data_client
+    assert data is not None
+    with (
+        patch.object(cycle, "remaining", return_value=remaining),
+        patch.object(
+            HTTPAdapter, "send", autospec=True, side_effect=requests.exceptions.ReadTimeout
+        ) as sent,
+        pytest.raises(requests.exceptions.ReadTimeout),
+    ):
+        data._request("GET", "/stocks/quotes/latest")
+    connect = min(2.0, remaining / 4)
+    assert sent.call_args.args[3] == (connect, min(5.0, remaining - connect))
