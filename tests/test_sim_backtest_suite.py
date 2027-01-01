@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
 import pytest
+from nautilus_trader.analysis import tearsheet
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -101,7 +104,13 @@ def test_populate_catalog_enforces_strict_prewall_pit(tmp_path: Path) -> None:
         populate_nautilus_parquet_catalog(bad_df, tmp_path / "catalog")
 
 
-def test_parquet_catalog_roundtrip_and_official_nautilus_tearsheet(tmp_path: Path) -> None:
+def _sha256(path: str) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def test_parquet_catalog_roundtrip_and_official_nautilus_tearsheet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     bars_df = _synthetic_prewall_bars_df()
     catalog_dir = tmp_path / "nautilus-catalog"
     cat_meta = populate_nautilus_parquet_catalog(bars_df, catalog_dir, clear_existing=True)
@@ -122,6 +131,20 @@ def test_parquet_catalog_roundtrip_and_official_nautilus_tearsheet(tmp_path: Pat
     assert sig_meta["total_long_signals"] >= 2
     assert spy_bench is not None
 
+    pages: dict[str, str] = {}  # checksum of each page that NautilusTrader wrote: its function
+
+    def watch(name: str) -> None:
+        upstream = getattr(tearsheet, name)
+
+        def call(*args: Any, **options: Any) -> Any:
+            figure = upstream(*args, **options)
+            pages[_sha256(options["output_path"])] = f"nautilus_trader.analysis.tearsheet.{name}"
+            return figure
+
+        monkeypatch.setattr(tearsheet, name, call)
+
+    watch("create_tearsheet")
+    watch("create_bars_with_fills")
     ts_empirical = tmp_path / "tearsheets" / "nautilus_prewall_empirical_tearsheet.html"
     ts_canonical = tmp_path / "tearsheets" / "nautilus_prewall_tearsheet.html"
     bt_meta = run_empirical_backtest_from_catalog(
@@ -134,6 +157,10 @@ def test_parquet_catalog_roundtrip_and_official_nautilus_tearsheet(tmp_path: Pat
         cost_bps_per_side=Decimal("4.0"),
         benchmark_symbols=("SPY", "QQQ", "SOXX"),
     )
+    # Each report page is a file that NautilusTrader's own function wrote, or a copy of one.
+    assert len(pages) == 5  # the tearsheet and one page for each of the four stocks
+    assert {page["sha256"]: page["generator"] for page in bt_meta["tearsheets"]} == pages
+    assert all(_sha256(page["path"]) == page["sha256"] for page in bt_meta["tearsheets"])
     assert bt_meta["risk_engine_bypass"] is False
     assert bt_meta["paper_only"] is True
     assert bt_meta["live_execution_enabled"] is False

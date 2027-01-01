@@ -21,9 +21,9 @@ bash scripts/bootstrap_env.sh                      # Linux / WSL2 Noesis-SOTA
 ```bash
 just check           # ruff, ty, deptry, import-linter, ast-grep, sync_manifest, Z3, MCP smoke, pytest, gitleaks
 just docs-build      # uv run --no-sync zensical build --clean --strict
-just preflight       # 13-gate workstation/portal/OmniRoute/Orca preflight -> manifest
-just resume          # Reconcile WSL2 systemd + Docker + OmniRoute + preflight post-restart
-just reflect         # Dual-Flywheel self-reflection (Nautilus+Optuna+MLflow+Inspect+DSPy+XERJ)
+just preflight       # Workstation/portal/Orca preflight -> manifest
+just resume          # Reconcile WSL2 systemd + Docker + preflight post-restart
+just reflect         # Dual-Flywheel self-reflection (Nautilus+Optuna+MLflow+Inspect+XERJ)
 just account-status  # Read-only Orca native Claude/Codex OAuth headroom check
 ```
 
@@ -59,7 +59,7 @@ permission. The separate `e2e-paper` recipe places orders with a paper broker.
 - [`docs/ARCHITECTURE_LAYER_MANIFEST.md`](docs/ARCHITECTURE_LAYER_MANIFEST.md) maps layers `L0`–`L10`, data flows, runtime limits and local endpoints. The [source register](SOTA_STARRED_AND_BEYOND_MANIFEST.json) lists license exclusions and candidates for `L11`–`L15`.
 - [`docs/COMPOUNDING_SELF_REFLECTION_LOOP.md`](docs/COMPOUNDING_SELF_REFLECTION_LOOP.md) — Upstream Dual-Flywheel strategy & harness self-reflection loop (`NautilusTrader v2` + `Optuna` + `MLflow 3` + `Inspect AI` + `DSPy` + `Dagster` + `XERJ`).
 - [`docs/EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md`](docs/EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md) — Multi-timeframe extreme-mover early-second entry (`1s..1D`), Algo Trader Plus `10k` RPM sync, PIT quality/confidence auto-leverage, lossless trailing, and TV watchlist ranking ([`ADR-0042`](docs/adr/ADR-0042.md)).
-- [`docs/POST_RESTART_RESUME_PLAYBOOK.md`](docs/POST_RESTART_RESUME_PLAYBOOK.md) — Logon auto-resume, OmniRoute + Orca multi-account OAuth routing, canonical `15/15` + `3` extended portals table, and one-command workstation recovery.
+- [`docs/POST_RESTART_RESUME_PLAYBOOK.md`](docs/POST_RESTART_RESUME_PLAYBOOK.md) — Logon auto-resume, Orca multi-account OAuth routing, canonical `15/15` + `3` extended portals table, and one-command workstation recovery.
 - [`docs/adr/CATALOG.md`](docs/adr/CATALOG.md) & [`zensical.toml`](zensical.toml) — Living, evolvable MADR 4.0 ADRs (`ADR-0001+`) rendered via Zensical (`:8010`).
 - [`docs/CLEAN_ECOSYSTEM_MANIFEST.md`](docs/CLEAN_ECOSYSTEM_MANIFEST.md), [`docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md`](docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md), & [`docs/TV_AUTOMATION_PLAYBOOK.md`](docs/TV_AUTOMATION_PLAYBOOK.md).
 

@@ -850,15 +850,13 @@ tv_confirm_paper() {
   )
 }
 
+# Always a dry run. The order needs the ticket digest and a price limit: just tv-confirm-live.
 tv_confirm_live() {
   _tier0_confirm_parse_and_resolve "tv-confirm-live" "$@" || return $?
-  local confirm_args=(--tv-qty "$_CONF_QTY")
-  if [[ "$_CONF_DRY_RUN" == "1" ]]; then
-    confirm_args+=(--dry-run)
-  fi
   (
     cd "${TIER0_REPO_ROOT}"
-    TIER0_DATA_ROOT="${TIER0_DATA_ROOT}" just tv-confirm-live "$_CONF_ALERT_ID" "${confirm_args[@]}"
+    TIER0_DATA_ROOT="${TIER0_DATA_ROOT}" \
+      just tv-confirm-live "$_CONF_ALERT_ID" --tv-qty "$_CONF_QTY" --dry-run
   )
 }
 

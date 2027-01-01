@@ -1,6 +1,7 @@
 # Upstream directives:
 #   - https://github.com/astral-sh/setup-uv | https://github.com/astral-sh/ruff | https://github.com/astral-sh/ty
 #   - https://github.com/fpgmaas/deptry | https://github.com/ast-grep/ast-grep | https://github.com/Z3Prover/z3 | https://github.com/pytest-dev/pytest
+#   - https://github.com/Bachmann1234/diff_cover
 
 name: noesis — Tier-0 SOTA CI
 
@@ -461,12 +462,18 @@ jobs:
       - name: Sync locked environment
         run: uv sync --frozen --no-progress
 
-      - name: Install Just, Quint and Gitleaks for offline checks
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - name: Install Just, Quint, Gitleaks, OPA and Pint for offline checks
+        uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
-          version: 2026.12.17
-          install_args: --locked just github:quint-co/quint gitleaks
+          version: 2026.12.18
+          install_args: --locked just github:quint-co/quint gitleaks opa pint
           cache: false
+
+      # policy-gate.yml tests only the policy of the base branch.
+      - name: Test the live-surface policy of this change
+        run: |
+          opa check --strict policy
+          opa test --fail-on-empty --strict-builtin-errors policy
 
       - name: Inspect AI deterministic safety & clean-harness suite (7/7)
         run: >-
@@ -481,6 +488,10 @@ jobs:
 
       - name: Sample Tier-3 promotion and entry-hold specifications
         run: time just spec
+
+      # pint rates an alert that can never fire as a warning. Its default, `bug`, would let it pass.
+      - name: Lint the Prometheus rules
+        run: pint --offline lint --fail-on=warning docker/prometheus_rules.yml
 
       - name: Validate Caddyfile
         run: |
@@ -569,9 +580,9 @@ jobs:
         run: uv sync --frozen --no-progress
 
       - name: Install Just for recipe tests
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
-          version: 2026.12.17
+          version: 2026.12.18
           install_args: --locked just
           cache: false
 
@@ -761,6 +772,62 @@ jobs:
           fi
           echo "CI_GATE_OK=1 mode=full_suite changed=${CHANGED_COUNT}"
 
+  # Report only: the required gate does not wait for this job. No figure blocks a merge, but a shard
+  # that cannot write its report fails.
+  diff-coverage:
+    name: Coverage of Changed Lines (Report Only)
+    needs:
+      [
+        pytest-shard-1,
+        pytest-shard-2,
+        pytest-shard-3,
+        pytest-shard-4,
+        pytest-shard-5,
+        pytest-shard-6,
+        pytest-shard-7,
+        pytest-shard-8,
+        pytest-shard-9,
+        pytest-shard-10,
+      ]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Include the proposed merge's parents without fetching the entire history.
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+
+      - name: Download the ten shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-shard-*
+          path: ${{ runner.temp }}/coverage
+          merge-multiple: true
+
+      - name: Show the changed lines no test runs
+        env:
+          REPORTS: ${{ runner.temp }}/coverage
+        run: >-
+          uv run --frozen --only-group diff-coverage
+          diff-cover "$REPORTS"/coverage-shard-{1..10}.xml
+          --compare-branch HEAD^1 --format "markdown:$GITHUB_STEP_SUMMARY"
+
   # protect-main requires this check and the aggregate quality gate on PRs and merge groups. uv lock --check
   # is a step here. Dependency Review (pull_request) and Live Surface Policy (base-anchored)
   # (pull_request_target) remain separate advisory workflows without merge-group contexts.
@@ -800,6 +867,13 @@ jobs:
           docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull loki -config.file=/etc/loki/local-config.yaml -verify-config
           docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull --entrypoint promtool prometheus check config /etc/prometheus/prometheus.yml
           docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull --entrypoint amtool alertmanager check-config /etc/alertmanager/alertmanager.yml
+
+      # `check config` only reads the rules. This runs them on sample data and compares the results.
+      - name: Run the unit tests of the Prometheus rules
+        run: >-
+          docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull
+          --volume "${PWD}/docker:/rules:ro" --entrypoint promtool prometheus
+          test rules /rules/prometheus_genai.test.yml
 
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2

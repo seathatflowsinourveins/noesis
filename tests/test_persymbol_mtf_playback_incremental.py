@@ -9,7 +9,9 @@ holding disjoint sorted symbol ranges.
 
 from __future__ import annotations
 
+import itertools
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -119,6 +121,29 @@ def _profiles_without_build_meta(doc: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in doc.items() if k not in {"generated_at_utc"}}
 
 
+# Each published rate and R multiple of a stock, and the playback's own name for it.
+RESULT_SOURCES = {
+    "early_extreme_volume_win_1r": "ignition_1r_hit_rate",
+    "early_extreme_volume_mfe_r": "median_ignition_mfe_r",
+    "ignition_2r_hit_rate": "ignition_2r_hit_rate",
+    "ignition_3r_hit_rate": "ignition_3r_hit_rate",
+    "ignition_stop_survival_rate": "ignition_stop_survival_rate",
+    "climax_reverse_win_1r": "reconcile_reversal_hit_rate",
+    "climax_reverse_median_mfe_r": "median_reconcile_mfe_r",
+}
+
+
+def _published_results(node: Any, path: str = "") -> dict[str, float]:
+    """Every field named as a rate or an R multiple, at any depth of the manifest, by its path."""
+    found: dict[str, float] = {}
+    for key, value in node.items() if isinstance(node, dict) else enumerate(node):
+        if isinstance(value, dict | list):
+            found |= _published_results(value, f"{path}/{key}")
+        elif re.search(r"_(\d*r|rate)$", str(key)):
+            found[f"{path}/{key}"] = value
+    return found
+
+
 def test_budgeted_lake_build_resumes_without_profiling_any_symbol_twice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -171,7 +196,6 @@ def test_budgeted_lake_build_resumes_without_profiling_any_symbol_twice(
     assert final_doc["symbols_pending_count"] == 0
     assert sorted(final_doc["per_symbol_profiles"]) == sorted(ALL_SYMBOLS)
     assert final_doc["bear_regime_2022_2023_crosscheck"]["symbols"] == ["NVDA"]
-    assert final_doc["nvda_premarket_early_breakpoint_and_climax_audit"]["symbol"] == "NVDA"
 
     # Run 3: same inputs. Nothing is opened or profiled, even with the age check off.
     calls.reset()
@@ -331,3 +355,67 @@ def test_changed_lake_restarts_the_build_but_never_publishes_less_than_before(
     )
     assert resumed.complete is True and resumed.skipped is False
     assert sorted(calls.profiled) == sorted(ALL_SYMBOLS)
+
+
+def test_every_published_result_is_the_one_the_playback_measured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_root = tmp_path / "sota-data"
+    _make_lake(data_root)
+    measured: dict[tuple[str, str], dict[str, float]] = {}
+    step = itertools.count(1)
+    real_playback = pb_builder.disc.evaluate_symbol_mtf_volume_playback
+
+    def _playback(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        playback = real_playback(*args, **kwargs)
+        # No two results are equal, so one from another field, stock or period shows.
+        results = {
+            name: round(playback[name] + 0.0001 * next(step), 4) for name in RESULT_SOURCES.values()
+        }
+        measured[kwargs["symbol"], kwargs["prewall_cutoff_date"]] = results
+        return playback | results
+
+    monkeypatch.setattr(pb_builder.disc, "evaluate_symbol_mtf_volume_playback", _playback)
+    out_path = tmp_path / MANIFEST_NAME
+    pb_builder.run_persymbol_mtf_playback_build(data_root=data_root, output_path=out_path)
+    results = _published_results(json.loads(out_path.read_text(encoding="utf-8")))
+    expected = {
+        f"/per_symbol_profiles/{symbol}/{name}": measured[symbol, "2026-10-15"][source]
+        for symbol in ALL_SYMBOLS
+        for name, source in RESULT_SOURCES.items()
+    }
+    # The 2022-2023 part holds NVDA alone, with some of the results under the playback's own names.
+    for place in (
+        "/per_symbol_profiles/NVDA/bear_2022_2023_crosscheck/",
+        "/bear_regime_2022_2023_crosscheck/per_symbol/NVDA/",
+        "/bear_regime_2022_2023_crosscheck/aggregate/mean_",
+    ):
+        for name, value in measured["NVDA", "2023-12-31"].items():
+            if place + name in results:
+                expected[place + name] = value
+    assert results == expected
+
+
+@pytest.mark.parametrize(
+    ("edited", "restarts"),
+    [
+        ("build_persymbol_mtf_playback_manifest.py", True),
+        ("discovery.py", True),
+        ("conviction.py", True),
+        ("engine.py", False),
+    ],
+)
+def test_only_an_edit_of_the_profile_logic_restarts_the_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: str, restarts: bool
+) -> None:
+    data_root = tmp_path / "sota-data"
+    _make_lake(data_root, sessions=2)
+    out_path = data_root / "manifests" / MANIFEST_NAME
+    pb_builder.run_persymbol_mtf_playback_build(data_root=data_root, output_path=out_path)
+
+    real_sha = pb_builder._sha256_file
+    monkeypatch.setattr(
+        pb_builder, "_sha256_file", lambda path: "0" * 64 if path.name == edited else real_sha(path)
+    )
+    again = pb_builder.run_persymbol_mtf_playback_build(data_root=data_root, output_path=out_path)
+    assert again.skipped is (not restarts)

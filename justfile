@@ -2426,13 +2426,16 @@ claude-lane-research *args:
     finally:
         tmp_path.unlink(missing_ok=True)
 
-# Review the tracked diff since the merge base; keep one private artifact directory per run.
+# Review the commits since the merge base; keep one private artifact directory per run.
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
 pr-review-parallel base="origin/main":
     target="$(git rev-parse --verify --end-of-options "$1^{commit}")"
-    base_sha="$(git merge-base HEAD "$target")"
+    head_sha="$(git rev-parse --verify HEAD)"
+    base_sha="$(git merge-base "$head_sha" "$target")"
+    status="$(git status --porcelain --untracked-files=no)"
+    [[ -z "$status" ]] || { echo "Commit your changes first: this review covers commits" >&2; exit 2; }
     umask 077
     root="${TMPDIR:-/tmp}/pr-review-parallel"
     mkdir -p "$root"
@@ -2440,8 +2443,8 @@ pr-review-parallel base="origin/main":
     chmod 700 "$root"
     out="$(mktemp -d "$root/run.XXXXXXXX")"
     echo "Review artifacts: $out"
-    if git diff --name-only "$base_sha" -- | grep -Eq '(^|/)\.env(\.|$)|(^|/)auth\.json$|\.(pem|key)$|(^|/)(live-)?age\.txt$'; then echo "Refusing protected credential path in review diff" >&2; exit 1; fi
-    git diff --no-ext-diff --no-textconv --output="$out/changes.patch" "$base_sha" -- . ':!uv.lock' ':!mise.lock' ':!ARCHITECTURE_MANIFEST.json'
+    just _review-guard "$base_sha" "$head_sha"
+    git diff --no-ext-diff --no-textconv --output="$out/changes.patch" "$base_sha" "$head_sha" -- . ':!uv.lock' ':!mise.lock' ':!ARCHITECTURE_MANIFEST.json'
     PR_REVIEW_DIR="$out" PR_REVIEW_BASE="$base_sha" just --jobs 4 _pr-reviews
 
 # Native Windows equivalent: pass the base as data, not interpolated PowerShell source.
@@ -2450,16 +2453,23 @@ pr-review-parallel base="origin/main":
 [extension(".ps1")]
 [windows]
 pr-review-parallel base="origin/main":
+    #Requires -Version 7.4
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $true
     $target = git rev-parse --verify --end-of-options "$($args[0])^{commit}"
-    $env:PR_REVIEW_BASE = git merge-base HEAD $target
+    $head = git rev-parse --verify HEAD
+    $env:PR_REVIEW_BASE = git merge-base $head $target
+    if (git status --porcelain --untracked-files=no) { throw 'Commit your changes first: this review covers commits' }
     $root = Join-Path ([IO.Path]::GetTempPath()) 'pr-review-parallel'
     $env:PR_REVIEW_DIR = (New-Item -ItemType Directory -Path (Join-Path $root ([guid]::NewGuid())) -Force).FullName
     Write-Host "Review artifacts: $env:PR_REVIEW_DIR"
-    $secretHits = @(git diff --name-only $env:PR_REVIEW_BASE -- | Where-Object { $_ -match '(^|/)\.env(\.|$)|(^|/)auth\.json$|\.(pem|key)$|(^|/)(live-)?age\.txt$' })
+    $secretHits = @(git diff --name-only --no-renames $env:PR_REVIEW_BASE $head -- `
+      ':(glob,icase)**/.env*' ':(glob,icase)**/.env*/**' ':(glob,icase)**/age.txt' ':(glob,icase)**/live-age.txt' `
+      ':(glob,icase)**/config.json' ':(glob,icase)**/token' ':(glob,icase)**/tokens' `
+      ':(glob,icase)**/auth.json' ':(glob,icase)**/*.pem' ':(glob,icase)**/*.key')
     if ($secretHits.Count -gt 0) { throw "Refusing protected credential path in review diff: $($secretHits -join ', ')" }
-    git diff --no-ext-diff --no-textconv "--output=$env:PR_REVIEW_DIR/changes.patch" $env:PR_REVIEW_BASE -- . ':!uv.lock' ':!mise.lock' ':!ARCHITECTURE_MANIFEST.json'
+    git diff --no-ext-diff --no-textconv "--output=$env:PR_REVIEW_DIR/changes.patch" $env:PR_REVIEW_BASE $head -- . ':!uv.lock' ':!mise.lock' ':!ARCHITECTURE_MANIFEST.json'
+    Get-Content -Raw -LiteralPath "$env:PR_REVIEW_DIR/changes.patch" | gitleaks stdin --redact --no-banner
     just --jobs 4 _pr-reviews
     exit $LASTEXITCODE
 
@@ -2467,18 +2477,18 @@ pr-review-parallel base="origin/main":
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
-_review-guard base:
+_review-guard base head="HEAD":
     [[ -n "$1" && "$1" != -* ]] || { echo "Expected a non-option review base" >&2; exit 2; }
     git rev-parse --verify --end-of-options "$1^{commit}" >/dev/null || { echo "Invalid review base" >&2; exit 2; }
-    merge_base="$(git merge-base "$1" HEAD)" || { echo "No common ancestor for review base and HEAD" >&2; exit 2; }
-    git diff --quiet --no-renames --no-ext-diff --no-textconv "$merge_base" HEAD -- \
-      ':(glob,icase)**/.env*' ':(glob,icase)**/age.txt' ':(glob,icase)**/live-age.txt' \
+    merge_base="$(git merge-base "$1" "$2")" || { echo "No common ancestor for review base and $2" >&2; exit 2; }
+    git diff --quiet --no-renames --no-ext-diff --no-textconv "$merge_base" "$2" -- \
+      ':(glob,icase)**/.env*' ':(glob,icase)**/.env*/**' ':(glob,icase)**/age.txt' ':(glob,icase)**/live-age.txt' \
       ':(glob,icase)**/config.json' ':(glob,icase)**/token' ':(glob,icase)**/tokens' \
       ':(glob,icase)**/auth.json' ':(glob,icase)**/*.pem' ':(glob,icase)**/*.key' || {
         echo "Refusing protected credential path or invalid review diff" >&2
         exit 2
       }
-    { git show "$merge_base":REVIEW.md && git diff --no-ext-diff --no-textconv "$merge_base" HEAD --; } |
+    { git show "$merge_base":REVIEW.md && git diff --no-renames --no-ext-diff --no-textconv "$merge_base" "$2" --; } |
       gitleaks stdin --redact --no-banner || { echo "Cannot read or pass the merge-base REVIEW.md and diff through Gitleaks" >&2; exit 2; }
 
 # Review a committed branch with Opus and no tools or MCP servers.
@@ -2534,7 +2544,7 @@ _pr-pi:
 
 _pr-reviewdog:
     {{uv_run}} ruff check --output-format=rdjson . --no-fix --exit-zero --output-file "{{review_dir}}/ruff.rdjson" 2> "{{review_dir}}/ruff.log"
-    {{if os_family() == "windows" { "Get-Content -Raw -LiteralPath" } else { "cat" }}} "{{review_dir}}/ruff.rdjson" | reviewdog -f=rdjson -reporter=local -filter-mode=added -fail-level=any "-diff=git diff --no-ext-diff {{review_base}} --" > "{{review_dir}}/reviewdog.log" 2>&1
+    {{if os_family() == "windows" { "Get-Content -Raw -LiteralPath" } else { "cat" }}} "{{review_dir}}/ruff.rdjson" | reviewdog -f=rdjson -reporter=local -filter-mode=added -fail-level=any "-diff=git diff --no-ext-diff {{review_base}} HEAD --" > "{{review_dir}}/reviewdog.log" 2>&1
 
 # Run tracked multi-runtime convergence & parity audit (retires off-repo Bash loop, ADR-0033 R5)
 convergence-audit *args:
@@ -3013,7 +3023,7 @@ omp-review prompt *args:
         ).returncode
     )
 
-# Run Dual-Flywheel compounding self-reflection & strategy Optuna/Inspect/DSPy/MLflow loop
+# Run Dual-Flywheel compounding self-reflection & strategy Optuna/Inspect/MLflow loop
 reflect *args:
     {{uv_run}} python scripts/run_compounding_reflection.py {{args}}
 
@@ -3165,18 +3175,7 @@ pr-review-full base="origin/main":
     chmod 700 "$root"
     out="$(mktemp -d "$root/run.XXXXXXXX")"
     echo "Full review artifacts: $out"
-    changed_files="$(git diff --name-only "$base_sha" "$head_sha" --)"
-    set +e
-    grep -Eq '(^|/)(\.env(\.|$)|\.envrc$|auth\.json$|(live-)?age\.txt$)|\.(pem|key)$' <<<"$changed_files"
-    sec_rc=$?
-    set -e
-    if [[ "$sec_rc" -eq 0 ]]; then
-      echo "Refusing protected credential path in review diff" >&2
-      exit 1
-    elif [[ "$sec_rc" -gt 1 ]]; then
-      echo "pr-review-full FAIL: protected-path grep failed (rc=$sec_rc)" >&2
-      exit 1
-    fi
+    just _review-guard "$base_sha" "$head_sha"
     git diff --no-ext-diff --no-textconv --output="$out/changes.patch" "$base_sha" "$head_sha" -- . ':!uv.lock' ':!mise.lock'
     dirty_status="$(git status --porcelain)"
     excluded_lock_stat="$(git diff --stat "$base_sha" "$head_sha" -- uv.lock mise.lock)"

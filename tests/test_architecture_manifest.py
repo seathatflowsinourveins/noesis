@@ -1013,9 +1013,8 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
     for leg in ("long", "short", "combined"):
         assert {f"leg_{leg}_dsr", f"leg_{leg}_hac_t", f"leg_{leg}_spa_p"} <= set(run.data.metrics)
 
-    # Nothing left the process: XERJ got no write and the DSPy step found the endpoint down.
+    # Nothing left the process: XERJ got no write.
     assert rep["xerj"]["pushed"] is False
-    assert rep["dspy"]["live_reflection"]["status"] == "skipped_offline"
     assert ("GET", health_url) in calls
     assert {method for method, _url in calls} == {"GET"}
 
@@ -1200,7 +1199,7 @@ def test_workstation_lazy_imports_and_thread_bounds_fitness(
     probe = (
         "import json, sys; "
         "import tier0_sota.discovery, tier0_sota.engine, "
-        "tier0_sota.research, tier0_sota.definitions; "
+        "tier0_sota.research, tier0_sota.definitions, scripts.run_compounding_reflection; "
         "heavy = ['lightgbm', 'catboost', 'shap', 'stumpy', 'mlflow', "
         "'skfolio', 'dspy', 'inspect_ai', 'optuna']; "
         "loaded = [m for m in heavy if m in sys.modules]; "
@@ -1920,7 +1919,6 @@ def _load_justfile_and_mise_companion_pins() -> tuple[dict[str, set[str]], dict[
 def _audit_adr0005_osi_risk_matrix(
     lines: list[str],
     lock_vers: dict[str, set[str]],
-    upstream_map_files_count: int,
     quantlib_manifest_ver: str,
     just_vers: dict[str, set[str]] | None = None,
     mise_vers: dict[str, set[str]] | None = None,
@@ -1930,13 +1928,6 @@ def _audit_adr0005_osi_risk_matrix(
         just_vers, mise_vers = _load_justfile_and_mise_companion_pins()
 
     errors: list[str] = []
-    full_text = "\n".join(lines)
-    if f"`1/{upstream_map_files_count}` total `upstream-map.toml` entries" not in full_text:
-        errors.append(
-            f"ADR-0005.md: expected `1/{upstream_map_files_count}` total "
-            "`upstream-map.toml` entries"
-        )
-
     header_idx: int | None = None
     for idx, line in enumerate(lines):
         if line.strip() == _ADR0005_OSI_MATRIX_HEADER:
@@ -2106,7 +2097,6 @@ def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
         checked_versions += vers_n
         mismatches.extend(row_mismatches)
 
-    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
     adr0005_lines = (
         (REPO_ROOT / "docs" / "adr" / "ADR-0005.md").read_text(encoding="utf-8").splitlines()
     )
@@ -2114,7 +2104,6 @@ def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
         _audit_adr0005_osi_risk_matrix(
             adr0005_lines,
             lock_vers,
-            len(upstream_map["files"]),
             _load_quantlib_manifest_version(),
         )
     )
@@ -2302,15 +2291,9 @@ def test_adr_pinned_upstream_tables_negative_controls_and_preservations() -> Non
     assert any("mcp adr=9.9.9" in m for m in bad_mcp), bad_mcp
 
     # 5. ADR-0005 OSI risk matrix negative controls (A582 P2-E): bogus/unverified pins MUST fail.
-    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
     ql_ver = _load_quantlib_manifest_version()
     adr0005_text = (REPO_ROOT / "docs" / "adr" / "ADR-0005.md").read_text(encoding="utf-8")
-    assert (
-        _audit_adr0005_osi_risk_matrix(
-            adr0005_text.splitlines(), lock_vers, len(upstream_map["files"]), ql_ver
-        )
-        == []
-    )
+    assert _audit_adr0005_osi_risk_matrix(adr0005_text.splitlines(), lock_vers, ql_ver) == []
     for bad_text, expected_substr in (
         (
             adr0005_text.replace(
@@ -2354,9 +2337,7 @@ def test_adr_pinned_upstream_tables_negative_controls_and_preservations() -> Non
             "crosshair-tool adr=99.99.99",
         ),
     ):
-        matrix_errs = _audit_adr0005_osi_risk_matrix(
-            bad_text.splitlines(), lock_vers, len(upstream_map["files"]), ql_ver
-        )
+        matrix_errs = _audit_adr0005_osi_risk_matrix(bad_text.splitlines(), lock_vers, ql_ver)
         assert any(expected_substr in err for err in matrix_errs), (expected_substr, matrix_errs)
 
 

@@ -3631,20 +3631,9 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
         encoding="utf-8",
     )
 
-    from tier0_sota.openbb_backend import build_native_dashboard_manifest as dashboard
+    from tier0_sota.openbb_backend import main as page
 
     with monkeypatch.context() as patch:
-        patch.setattr(dashboard, "MANIFEST_DIR", manifests_dir)
-        patch.setattr(dashboard, "TEARSHEETS_DIR", tmp_path / "absent")
-        patch.setattr(dashboard, "_http_probe", lambda *a, **kw: (503, "DOWN", b""))
-        for name in ("_probe_grafana", "_probe_mlflow", "_probe_optuna"):
-            patch.setattr(dashboard, name, lambda: (503, "DOWN", 0, 0))
-        patch.setattr(dashboard, "_probe_dagster", lambda: (503, "DOWN", 0))
-        surface = dashboard.build_manifest(openbb_widgets_count=1)["surfaces"][-1]
-        assert surface["counts_summary"] is None and surface["reason"]
-
-        from tier0_sota.openbb_backend import main as page
-
         patch.setattr(page, "TV_PACK_DIR", pack_dir)
         patch.setattr(page, "_raw_telemetry", lambda: ({}, {}))
         stale = {
@@ -3672,11 +3661,11 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     assert missing["tickets_count"] is None and missing["reason"]
     complete_pack(pack_dir)
 
-    # Exact 14 Dagster assets preserved + TV compounding telemetry surfaced.
+    # Exact 12 Dagster assets preserved + TV compounding telemetry surfaced.
     asset_names = sorted(
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     )
-    assert len(asset_names) == 14
+    assert len(asset_names) == 12
     snap = paper_farm_performance_snapshot()
     assert isinstance(snap, dict)
     assert snap["present"] is True

@@ -38,7 +38,7 @@ def test_adr0026_lazy_imports_on_h109_module() -> None:
         f"spec = importlib.util.spec_from_file_location('h109_probe', {str(SCRIPT_PATH)!r}); "
         "mod = importlib.util.module_from_spec(spec); "
         "sys.modules[spec.name] = mod; spec.loader.exec_module(mod); "
-        "heavy = ['mapie', 'skchange', 'shapiq', 'sqlglot', 'edgar', 'lightgbm']; "
+        "heavy = ['mapie', 'skchange', 'shap', 'sqlglot', 'edgar', 'lightgbm']; "
         "loaded = [m for m in heavy if m in sys.modules]; "
         "assert not loaded, f'Eagerly imported heavy modules: {loaded}'"
     )

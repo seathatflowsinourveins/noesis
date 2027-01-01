@@ -451,26 +451,6 @@ class AdrFrontmatter(BaseModel):
         return items
 
 
-def extract_adr_frontmatter(path: Path) -> tuple[dict[str, Any], str]:
-    """Extract and parse leading YAML frontmatter (`---`) and body from an ADR Markdown file."""
-    raw = path.read_text(encoding="utf-8")
-    normalized = raw.replace("\r\n", "\n")
-    if not normalized.startswith("---\n"):
-        raise ValueError(f"{path.name}: missing leading MADR 4.0 YAML frontmatter (`---`)")
-    end_idx = normalized.find("\n---\n", 4)
-    if end_idx == -1:
-        if normalized.endswith("\n---"):
-            end_idx = len(normalized) - 4
-        else:
-            raise ValueError(f"{path.name}: unterminated YAML frontmatter block")
-    yaml_text = normalized[4:end_idx]
-    body = normalized[end_idx + 5 :] if normalized[end_idx : end_idx + 5] == "\n---\n" else ""
-    parsed = yaml.safe_load(yaml_text)
-    if not isinstance(parsed, dict):
-        raise ValueError(f"{path.name}: YAML frontmatter must be a mapping")
-    return parsed, body
-
-
 def _build_forbidden_upstream_tokens(upstream_cfg: dict[str, Any]) -> set[str]:
     rules = upstream_cfg.get("rules", {})
     tokens: set[str] = set()
@@ -1342,12 +1322,6 @@ def _compute_skill_digests(skill_dir: Path) -> tuple[str, str | None]:
             skill_md_sha = file_sha
         digest.update(f"{rel_posix}\0{file_sha}\n".encode())
     return digest.hexdigest(), skill_md_sha
-
-
-def compute_skill_dir_sha256(skill_dir: Path) -> str:
-    """Compute deterministic SHA-256 over all files in `skill_dir` sorted by POSIX path."""
-    dir_sha, _ = _compute_skill_digests(skill_dir)
-    return dir_sha
 
 
 def compute_skills_lock_sha256(skills: list[dict[str, Any]]) -> str:
@@ -3351,9 +3325,6 @@ def build_llm_harness_manifest(
                     "direct <-> omniroute-direct switching. Lane-1 interactive consumer OAuth "
                     "remains 100% native login (interactive_oauth_admitted=false, fail-closed "
                     "exit=3)."
-                ),
-                "windows_autostart": (
-                    "omniroute autostart enable --no-tray (Startup OmniRoute.vbs) + Keep-Up"
                 ),
             },
             "claude_code_interactive_auth": {

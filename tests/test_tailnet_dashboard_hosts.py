@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import http.client
 import importlib.util
-import inspect
 import json
 import os
 import re
@@ -948,7 +947,6 @@ def test_shared_agent_mcp_configs_host_neutral_xerj(tmp_path: Path) -> None:
 def test_study_scripts_and_sync_manifest_endpoint_defaults_and_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify H109..H126 study scripts & sync_manifest resolve reconciled endpoints + env."""
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
 
@@ -960,13 +958,6 @@ def test_study_scripts_and_sync_manifest_endpoint_defaults_and_overrides(
         "scripts/run_h113_prewall_study.py",
         "scripts/run_h114_prewall_study.py",
         "scripts/run_h115_prewall_study.py",
-        "scripts/run_h117_prewall_study.py",
-        "scripts/run_h119_prewall_study.py",
-        "scripts/run_h120_prewall_study.py",
-        "scripts/run_h121_prewall_study.py",
-        "scripts/run_h122_prewall_study.py",
-        "scripts/run_h123_upstream_tv_parity_study.py",
-        "scripts/run_h124_h126_positive_skew_study.py",
     )
     stale_re = re.compile(r"127\.0\.0\.1:(?:5000|9200|8793)")
     for rel_path in study_files:
@@ -1056,30 +1047,6 @@ def test_study_scripts_and_sync_manifest_endpoint_defaults_and_overrides(
         res_override = h109.push_h109_to_xerj(minimal_h109_dossier)
         assert res_override["url"] == "http://127.0.0.1:29205"
         assert captured_conn[-1] == ("127.0.0.1", 29205)
-
-    # H117 & H119 standalone host_upload source and H120..H126 upload_host signatures.
-    for standalone_name in ("scripts.run_h117_prewall_study", "scripts.run_h119_prewall_study"):
-        mod = importlib.import_module(standalone_name)
-        src = inspect.getsource(mod.host_upload)
-        assert "resolve_mlflow_tracking_uri" in src, standalone_name
-        assert "http://127.0.0.1:15000" in src, standalone_name
-        assert "http://127.0.0.1:5000" not in src, standalone_name
-
-    for upload_name, has_xerj in (
-        ("scripts.run_h120_prewall_study", False),
-        ("scripts.run_h121_prewall_study", True),
-        ("scripts.run_h122_prewall_study", True),
-        ("scripts.run_h123_upstream_tv_parity_study", True),
-        ("scripts.run_h124_h126_positive_skew_study", True),
-    ):
-        mod = importlib.import_module(upload_name)
-        sig = inspect.signature(mod.upload_host)
-        assert sig.parameters["mlflow_tracking_uri"].default is None, upload_name
-        src = inspect.getsource(mod.upload_host)
-        assert "resolve_mlflow_tracking_uri(explicit=mlflow_tracking_uri)" in src, upload_name
-        if has_xerj:
-            assert sig.parameters["xerj_url"].default is None, upload_name
-            assert "resolve_xerj_url(explicit=xerj_url)" in src, upload_name
 
 
 def test_caddy_tearsheets_forwarded_host_loopback_allow_deny_invariants() -> None:

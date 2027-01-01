@@ -190,7 +190,7 @@
     "causal_pit_and_features": {
       "primary": ["polars", "duckdb", "pandera", "exchange_calendars", "sqlglot", "ml4t-engineer", "river", "ruptures", "skchange", "stumpy"],
       "fundamentals_and_macro": ["edgartools", "fredapi"],
-      "ml_and_explainability": ["lightgbm", "catboost", "shap", "shapiq", "optuna"],
+      "ml_and_explainability": ["lightgbm", "catboost", "shap", "optuna"],
       "modules": ["src/tier0_sota/discovery.py", "src/tier0_sota/definitions.py", "src/tier0_sota/live/scanner.py"]
     },
     "statistical_falsification": {
@@ -299,7 +299,6 @@
         "lightgbm",
         "catboost",
         "shap",
-        "shapiq",
         "optuna",
         "skfolio",
         "clarabel",
@@ -327,17 +326,12 @@
         "Z:\\sota-data\\manifests\\persymbol_e2e_2020_2026_manifest.json",
         "Z:\\sota-data\\manifests\\tca_parity_reconciliation_manifest.json",
         "Z:\\sota-data\\manifests\\1000rpm_lossless_workflow_manifest.json",
-        "Z:\\sota-data\\manifests\\nonstop_compounding_loop_status.json",
-        "Z:\\sota-data\\manifests\\grand_reversal_playback_study.json",
-        "Z:\\sota-data\\manifests\\nvda_premarket_observational_diagnostic.json"
+        "Z:\\sota-data\\manifests\\nonstop_compounding_loop_status.json"
       ],
       "e2e_verification_gates": [
         "just test tests/test_core_engine.py",
         "just test tests/test_starred_frontier_landscape.py",
         "just test tests/test_prewall_h109.py",
-        "just test tests/test_h120_study.py",
-        "just test tests/test_h121_study.py",
-        "just test tests/test_h122_study.py",
         "just test tests/test_extreme_mover_calibration.py",
         "just test tests/test_nonstop_compounding_loop.py",
         "just test tests/test_grand_market_ranking.py",

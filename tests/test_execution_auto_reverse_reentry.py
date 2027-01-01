@@ -5,8 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-import time
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +14,7 @@ from unittest.mock import DEFAULT, Mock
 from uuid import uuid4
 
 import pytest
+import time_machine
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.trading.requests import LimitOrderRequest
@@ -39,32 +39,6 @@ def _utc_ns(moment: datetime) -> int:
         int((utc - datetime(1970, 1, 1, tzinfo=UTC)).total_seconds()) * 1_000_000_000
         + utc.microsecond * 1_000
     )
-
-
-class _AnchoredDateTimeMeta(type):
-    def __instancecheck__(cls, obj: object) -> bool:
-        return isinstance(obj, datetime)
-
-
-def _anchor_execution_clock(monkeypatch: pytest.MonkeyPatch, fixed_now: datetime) -> None:
-    """Anchor ``execution`` wall-clock reads to ``fixed_now`` without stubbing feed selection."""
-    utc_now = fixed_now.astimezone(UTC)
-    fixed_ns = _utc_ns(utc_now)
-    fixed_s = utc_now.timestamp()
-
-    class _AnchoredDateTime(datetime, metaclass=_AnchoredDateTimeMeta):
-        @classmethod
-        def now(cls, tz: tzinfo | None = None) -> Any:
-            return utc_now.astimezone(tz) if tz is not None else utc_now.replace(tzinfo=None)
-
-    clock = SimpleNamespace(
-        time_ns=lambda: fixed_ns,
-        time=lambda: fixed_s,
-        monotonic=time.monotonic,
-        sleep=time.sleep,
-    )
-    monkeypatch.setattr(execution, "time", clock)
-    monkeypatch.setattr(execution, "datetime", _AnchoredDateTime)
 
 
 def _write_clean_tca_manifest(manifest_dir: Path, *, allow: bool = True) -> None:
@@ -1138,8 +1112,7 @@ def test_run_execution_e2e_a_position_gone_before_the_flatten_order_queues_no_re
             futures, timeout=0 if polls <= 6 else timeout, return_when=return_when
         )
 
-    with monkeypatch.context() as reverse:
-        _anchor_execution_clock(reverse, fixed_now)
+    with monkeypatch.context() as reverse, time_machine.travel(fixed_now, tick=False):
         reverse.setattr(execution, "wait", poll_streams)
         reverse.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0.0)
         execution.run_execution(rev_dir, stop=stop_evt, valkey_publisher=publisher)
@@ -1292,8 +1265,7 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
             futures, timeout=0 if polls <= 2 else timeout, return_when=return_when
         )
 
-    with monkeypatch.context() as reverse:
-        _anchor_execution_clock(reverse, fixed_now)
+    with monkeypatch.context() as reverse, time_machine.travel(fixed_now, tick=False):
         reverse.setattr(execution, "wait", poll_streams)
         # Inject a Rule 201 hold at the dispatch boundary, then run real dispatch on retry.
         admit = execution.admit_pending_reverse_on_tick
@@ -1309,6 +1281,8 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     status_doc = json.loads(
         (rev_dir / "paper_farm_execution_status.json").read_text(encoding="utf-8")
     )
+    # The fixed clock holds for all Python code, not only for the supervisor's module.
+    assert status_doc["account_equity_snapshots"]["ALPACA_PA1"]["synced_at_utc"] == now_iso
     assert status_doc["auto_reverses_dispatched_total"] == 1
     assert status_doc["shared_ranking_gate_source_reason"] == "UNAVAILABLE_INVALID"
     assert status_doc["entry_hold_changes_total"]["REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"] == 1

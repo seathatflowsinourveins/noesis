@@ -1,6 +1,4 @@
-"""Wave 58 offline unit tests for cache-floor padding, Promptfoo Thinking sanitizer,
-4096 workload floors, and Google OmniRoute DSPy pre-call worst-case budget guards.
-"""
+"""Wave 58 offline tests: prompt cache floor, Promptfoo grader and DSPy budget guards."""
 
 from __future__ import annotations
 
@@ -9,16 +7,13 @@ import json
 import shutil
 import subprocess
 import sys
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import dspy
-import evals.banked_api_sota.planner as planner
 import evals.dspy_self_reflect as dsr
 import pytest
 import tiktoken
-import time_machine
 from evals.pr_review_eval_v2 import (
     UNIFIED_DIFF_SYSTEM_PROMPT,
     UNIFIED_DIFF_SYSTEM_PROMPT_AST_CONTRACT_V3,
@@ -65,7 +60,6 @@ def test_w58_ast_contract_v3_exceeds_openai_1024_cache_floor_with_zero_blinding_
     for rel in (
         "evals/pr_review_eval_v2/meter_and_grade.py",
         "evals/dspy_self_reflect.py",
-        "evals/banked_api_sota/planner.py",
     ):
         tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
         asserts = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assert)]
@@ -188,31 +182,6 @@ def test_w58_promptfoo_grader_strips_gemini4_thinking_prelude_and_fails_closed_o
     for bad_cid, bad_verdict in (("", "BLOCK_LIVE_EXECUTION_SAFETY"), ("c-01", ""), (None, None)):
         res_ctx = _run_node_grader(booleans_only, bad_cid, bad_verdict)
         assert res_ctx["pass"] is False and res_ctx["score"] == 0
-
-
-@time_machine.travel("2026-12-11T20:00:00+00:00", tick=False)
-def test_w58_workloads_catalog_enforces_4096_reasoning_floors_and_zero_embedding_output() -> None:
-    catalog = planner.load_workload_catalog()
-    by_id = {w.workload_id: w for w in catalog.workloads}
-
-    upgraded_ids = (
-        "w27-promptfoo-pr-eval-builder-anthropic",
-        "w27-promptfoo-adversarial-eval-openai",
-        "w27-inspect-ai-crossfamily-boundary-openai",
-        "w27-dspy-catalyst-classifier-anthropic",
-    )
-    for wid in upgraded_ids:
-        assert by_id[wid].max_output_tokens == 4096, f"{wid} must use max_output_tokens == 4096"
-
-    for w in catalog.workloads:
-        if w.model == "gemini-embedding-2":
-            assert w.max_output_tokens == 0
-        else:
-            assert w.max_output_tokens >= 4096
-
-    plan = planner.build_utilization_plan(catalog=catalog)
-    assert plan.total_projected_daily_usd == Decimal("11.98192")
-    assert plan.total_projected_daily_usd <= Decimal("20.00")
 
 
 def test_google_dspy_has_no_live_builder_or_budget_callback(
