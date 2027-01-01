@@ -155,7 +155,7 @@ def test_paper_farm_execution_service_cgroup_v2_protections_and_invariants() -> 
         path
         for unit in PAPER_EXEC_UNIT.parent.glob("*.service")
         for path in (unit, *unit.with_name(f"{unit.name}.d").glob("*.conf"))
-        if re.search(r"(?m)^\s*Memory(Min|Low)\s*=", path.read_text(encoding="utf-8"))
+        if re.search(r"(?m)^\s*Memory(Min|Low)\b", path.read_text(encoding="utf-8"))
     ] == [PAPER_EXEC_UNIT]
     assert "%h" not in text
     assert "/mnt/z" not in text
