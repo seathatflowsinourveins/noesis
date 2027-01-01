@@ -1010,6 +1010,8 @@ def test_confirmed_tv_preset_exact_match_hypothesis_on_both_paths(
                 dry_run=False,
                 farm=farm,
                 data_client=data,
+                expected_preset_sha256=execution._preset_sha256(live_staged),
+                price_limit=Decimal("101"),
             )
     else:
         result = execution.submit_confirmed_tv_preset_paper(
@@ -1021,140 +1023,6 @@ def test_confirmed_tv_preset_exact_match_hypothesis_on_both_paths(
         assert db.execute(
             "SELECT dossier_hypothesis_id, scan_id FROM paper_entry_decisions"
         ).fetchall() == [(expected_hyp, "exact-scan")]
-
-
-def test_mode_b_provenance_rejects_stale_command_and_timestamp_with_matching_digest(
-    tmp_path: Path,
-) -> None:
-    import copy
-
-    from tests import test_github_landing_governance as gov
-
-    fresh_ts = datetime(2026, 12, 16, 3, 30, 0, tzinfo=UTC)
-    stale_ts = datetime(2026, 12, 16, 1, 27, 14, tzinfo=UTC)
-    base_ids = [f"tests/test_base.py::test_b{i}" for i in range(5)]
-    base_durs = {nid: 0.1 for nid in base_ids}
-    added_ids = [
-        "tests/test_item1143_publication.py::test_a",
-        "tests/test_wave24_lineage_clock_tv_parity.py::test_b",
-    ]
-    merged_durs = {**base_durs, added_ids[0]: 0.12, added_ids[1]: 0.34}
-    xml_bytes = (
-        '<?xml version="1.0" encoding="utf-8"?>'
-        f'<testsuites><testsuite name="pytest" tests="2" timestamp="{fresh_ts.isoformat()}">'
-        '<testcase classname="tests.test_item1143_publication" name="test_a" time="0.12"/>'
-        '<testcase classname="tests.test_wave24_lineage_clock_tv_parity" '
-        'name="test_b" time="0.34"/>'
-        "</testsuite></testsuites>"
-    ).encode()
-    xml_rel = ".github/test-durations-delta.xml"
-    (tmp_path / ".github").mkdir(parents=True)
-    (tmp_path / xml_rel).write_bytes(xml_bytes)
-    xml_sha = hashlib.sha256(xml_bytes).hexdigest()
-
-    base_anchor = {
-        "schema_version": gov.TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
-        "source_mode": "main_push_green",
-        "workflow_file": ".github/workflows/ci.yml",
-        "event": "push",
-        "head_branch": "main",
-        "conclusion": "success",
-        "run_id": 49699999999,
-        "run_attempt": 1,
-        "head_sha": "a" * 40,
-        "checkout_sha": "a" * 40,
-        "tree_sha": "b" * 40,
-        "completed_at": stale_ts.isoformat(),
-        "expected_shard_count": 5,
-        "pair_count": len(base_durs),
-        "pairs_sha256": gov._compute_test_durations_pairs_sha256(base_durs),
-        "junit_artifacts": {
-            f"junit-shard-{idx}": {
-                "source_run_id": 49699999999,
-                "shard_index": idx,
-                "job_id": 153000000000 + idx,
-                "job_conclusion": "success",
-                "artifact_id": 16940000000 + idx,
-                "zip_sha256": f"{idx:064x}",
-                "xml_sha256": f"{idx + 100:064x}",
-                "classed_node_count": 1,
-                "shard_pairs_sha256": gov._compute_test_durations_pairs_sha256(
-                    {base_ids[idx - 1]: base_durs[base_ids[idx - 1]]}
-                ),
-            }
-            for idx in range(1, 6)
-        },
-    }
-    base_anchor = gov._seal_provenance_receipt(base_anchor)
-
-    def _build_receipt(cmd: str, measured: str) -> dict[str, Any]:
-        prov = {
-            "schema_version": gov.TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
-            "source_mode": "main_push_green_plus_local_delta",
-            "base_anchor": copy.deepcopy(base_anchor),
-            "local_delta": {
-                "attribution": "local_single_process_pytest_junit",
-                "command": cmd,
-                "conclusion": "success",
-                "measured_at": measured,
-                "base_pair_count": len(base_durs),
-                "base_pairs_sha256": base_anchor["pairs_sha256"],
-                "unchanged_pair_count": len(base_durs),
-                "added_node_ids": list(added_ids),
-                "removed_node_ids": [],
-                "junit_xml_path": xml_rel,
-                "junit_xml_sha256": xml_sha,
-                "delta_pairs_sha256": gov._compute_test_durations_pairs_sha256(
-                    {nid: merged_durs[nid] for nid in added_ids}
-                ),
-            },
-            "pair_count": len(merged_durs),
-            "pairs_sha256": gov._compute_test_durations_pairs_sha256(merged_durs),
-        }
-        return gov._seal_provenance_receipt(prov)
-
-    # Negative fixture 1: stale command omitting added file (with matching XML & pair digests).
-    stale_cmd_prov = _build_receipt(
-        f"pytest -p no:xdist --junitxml={xml_rel} tests/test_item1143_publication.py",
-        fresh_ts.isoformat(),
-    )
-    with pytest.raises(ValueError, match="omits added test files"):
-        gov._validate_test_durations_provenance(
-            merged_durs,
-            stale_cmd_prov,
-            repo_root=tmp_path,
-            now_utc=fresh_ts + timedelta(seconds=5),
-            verified_commit_tree_sha="b" * 40,
-        )
-
-    # Negative fixture 2: stale timestamp predating XML run (with matching XML & pair digests).
-    stale_time_prov = _build_receipt(
-        f"pytest -p no:xdist --junitxml={xml_rel} "
-        "tests/test_item1143_publication.py tests/test_wave24_lineage_clock_tv_parity.py",
-        stale_ts.isoformat(),
-    )
-    with pytest.raises(ValueError, match="predates JUnit XML testsuite timestamp"):
-        gov._validate_test_durations_provenance(
-            merged_durs,
-            stale_time_prov,
-            repo_root=tmp_path,
-            now_utc=fresh_ts + timedelta(seconds=5),
-            verified_commit_tree_sha="b" * 40,
-        )
-
-    # Positive control: genuine fresh command + fresh timestamp >= XML timestamp.
-    fresh_prov = _build_receipt(
-        f"pytest -p no:xdist --junitxml={xml_rel} "
-        "tests/test_item1143_publication.py tests/test_wave24_lineage_clock_tv_parity.py",
-        (fresh_ts + timedelta(seconds=2)).isoformat(),
-    )
-    gov._validate_test_durations_provenance(
-        merged_durs,
-        fresh_prov,
-        repo_root=tmp_path,
-        now_utc=fresh_ts + timedelta(seconds=5),
-        verified_commit_tree_sha="b" * 40,
-    )
 
 
 def test_risk_kernel_unchanged() -> None:

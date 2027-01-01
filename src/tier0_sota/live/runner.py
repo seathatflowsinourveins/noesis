@@ -8203,9 +8203,14 @@ def main() -> None:
         default=None,
         metavar="SHA256",
         help=(
-            "Optional 64-lowercase-hex SHA-256 preset digest enforced on "
-            "--confirm-tv-alert or --confirm-tv-alert-live confirmation"
+            "64-lowercase-hex SHA-256 preset digest enforced on --confirm-tv-alert or "
+            "--confirm-tv-alert-live confirmation; a real live order needs it"
         ),
+    )
+    p.add_argument(
+        "--price-limit",
+        metavar="PRICE",
+        help="Worst limit price you accept; a real --confirm-tv-alert-live order needs it",
     )
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--observe", action="store_true")
@@ -8289,6 +8294,14 @@ def main() -> None:
             "--expected-preset-sha256 is only supported with "
             "--confirm-tv-alert or --confirm-tv-alert-live"
         )
+    price_limit = _positive_decimal(args.price_limit)
+    if args.price_limit is not None and args.confirm_tv_alert_live is None:
+        raise ValueError("--price-limit is only supported with --confirm-tv-alert-live")
+    # Digits and a dot only: Decimal also reads 140_50 as 14050 and 150.e4 as 1500000.
+    if args.price_limit is not None and (
+        price_limit is None or re.search(r"[^0-9.]", args.price_limit)
+    ):
+        p.error(f"--price-limit needs a positive price, got {args.price_limit!r}")
     if args.manifest_dir is None:
         args.manifest_dir = default_manifest_dir()
     if args.resolve_parked_fills is not None:
@@ -8323,14 +8336,14 @@ def main() -> None:
         if args.confirm_tv_alert_live is not None:
             from tier0_sota.live.execution import submit_confirmed_tv_preset_live
 
-            digest = args.expected_preset_sha256
             receipt = submit_confirmed_tv_preset_live(
                 shared_dir,
                 alert_id=args.confirm_tv_alert_live,
                 live_manifest_dir=live_dir,
                 qty=args.tv_qty,
                 dry_run=args.dry_run,
-                **({"expected_preset_sha256": digest} if digest is not None else {}),
+                expected_preset_sha256=args.expected_preset_sha256,
+                price_limit=price_limit,
             )
             print(json.dumps(receipt, indent=2))
             return

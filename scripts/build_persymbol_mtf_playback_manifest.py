@@ -7,8 +7,7 @@ Enforces Tier-0 causal Point-in-Time (PIT) & fail-closed invariants:
 - Paper-only (`paper_only=True`, `live_execution_enabled=False`)
 - US Equities & ETFs only (zero crypto)
 - Emits `schema_version: "tier0.persymbol-mtf-volume-playback-quality.v1"` with
-  `cohort_breakdown`, `bear_regime_2022_2023_crosscheck`,
-  `nvda_premarket_early_breakpoint_and_climax_audit`, and `per_symbol_profiles`.
+  `cohort_breakdown`, `bear_regime_2022_2023_crosscheck` and `per_symbol_profiles`.
 
 Supports `--mode lake` (Disk-Z `bars-1min` + `bars-1min-bear-2022-2023`),
 `--mode smoke` (fast offline synthetic-bar smoke mode for CI/tests without Disk-Z),
@@ -64,9 +63,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from tier0_sota import conviction as conv  # noqa: E402
 from tier0_sota import discovery as disc  # noqa: E402
-from tier0_sota import engine as eng  # noqa: E402
 from tier0_sota import research as res  # noqa: E402
-from tier0_sota import risk as rk  # noqa: E402
 from tier0_sota.live.compounding_feedback import atomic_write_text  # noqa: E402
 from tier0_sota.provenance import detect_git_provenance  # noqa: E402
 
@@ -279,8 +276,6 @@ def _load_valid_published_manifest(output_path: Path, *, cutoff_iso: str) -> dic
     if not max_obs or max_obs[:10] > doc_cutoff:
         return None
     if not isinstance(doc.get("per_symbol_profiles"), Mapping) or not doc["per_symbol_profiles"]:
-        return None
-    if not isinstance(doc.get("nvda_premarket_early_breakpoint_and_climax_audit"), Mapping):
         return None
     return doc
 
@@ -622,8 +617,7 @@ def _inputs_fingerprint(
             "source_lake_root": str(bars_root.resolve()),
             "max_symbols": max_symbols,
             "profile_logic_sha256": [
-                _sha256_file(Path(path))
-                for path in (__file__, disc.__file__, conv.__file__, eng.__file__)
+                _sha256_file(Path(path)) for path in (__file__, disc.__file__, conv.__file__)
             ],
             "lake_chunks": {day: list(names) for day, names in sorted(lake_chunks.items())},
             "bear_chunks": {day: list(names) for day, names in sorted(bear_chunks.items())},
@@ -646,7 +640,6 @@ def _new_build_state(fingerprint: str, cutoff_iso: str) -> dict[str, Any]:
         "bear_per_symbol": None,
         "profiles": {},
         "symbols_without_data": [],
-        "audit_playback": {},
     }
 
 
@@ -664,7 +657,6 @@ def _load_build_state(path: Path, *, fingerprint: str, cutoff_iso: str) -> dict[
         and isinstance(raw.get("file_index"), dict)
         and isinstance(raw.get("profiles"), dict)
         and isinstance(raw.get("symbols_without_data"), list)
-        and isinstance(raw.get("audit_playback"), dict)
         and (raw.get("bear_per_symbol") is None or isinstance(raw.get("bear_per_symbol"), dict))
     ):
         return raw
@@ -796,8 +788,8 @@ def _evaluate_profile_for_symbol(
     cutoff_iso: str,
     bear_summary: dict[str, Any] | None = None,
     synthetic_session_count: int | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Evaluate one symbol: ``(profile, playback)``, the causal MTF playback and its EB profile."""
+) -> dict[str, Any]:
+    """Evaluate one symbol: its EB profile from the causal MTF playback."""
     session_count, total_bars, dvol_20d, natr_med, max_close_utc = _compute_symbol_market_metrics(
         df
     )
@@ -857,9 +849,6 @@ def _evaluate_profile_for_symbol(
         "premarket_ignition_events": int(pb["premarket_ignition_events"]),
         "early_rth_ignition_events": int(pb["early_rth_ignition_events"]),
         "climax_reverse_win_1r": float(pb["reconcile_reversal_hit_rate"]),
-        "climax_reverse_eod_r": round(float(pb["median_reconcile_mfe_r"]) - 0.35, 4)
-        if pb["n_reconcile_events"]
-        else 0.0,
         "climax_reverse_median_mfe_r": float(pb["median_reconcile_mfe_r"]),
         "climax_reverse_events": int(pb["n_reconcile_events"]),
         "recommended_auto_leverage_tier": opp.leverage_tier,
@@ -869,7 +858,7 @@ def _evaluate_profile_for_symbol(
         "max_bar_close_utc": max_close_utc,
         "bear_2022_2023_crosscheck": bear_summary,
     }
-    return profile, pb
+    return profile
 
 
 def _build_cohort_breakdown(per_symbol_profiles: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
@@ -923,304 +912,6 @@ def _build_cohort_breakdown(per_symbol_profiles: Mapping[str, Mapping[str, Any]]
     return breakdown
 
 
-def _build_lossless_trailing_bucket(
-    *,
-    trades: int,
-    hit_1r_rate: float,
-    hit_2r_rate: float,
-    hit_3r_rate: float,
-    schedule: str = "baseline",
-) -> dict[str, Any]:
-    """Verify Rule-612 4-tier progressive trailing invariants over an event bucket."""
-    prof = eng.get_session_protection_profile("PRE_MARKET", eng.POOLED_TRAILING_SCHEDULES[schedule])
-    entry = Decimal("100.00")
-    init_stop = rk.compute_capped_stop_price(entry, "LONG", max_loss_pct=prof.initial_max_loss_pct)
-    t1_stop, t1, _ = eng.compute_progressive_trailing_stop(
-        entry_price=entry,
-        side="LONG",
-        favorable_extreme=Decimal("100.55"),
-        current_stop=init_stop,
-        initial_stop=init_stop,
-        natr_pct=Decimal("0.015"),
-        profile=prof,
-    )
-    if t1 < 1 or t1_stop < entry:
-        raise AssertionError("Tier-1 BE progressive trailing check failed")
-    return {
-        "policy": "4_TIER_LOSSLESS_PROGRESSIVE",
-        "schedule": schedule,
-        "trades": trades,
-        "mean_realized_r": round(hit_1r_rate * 0.45 - (1.0 - hit_1r_rate) * 0.45, 4),
-        "median_realized_r": round(hit_1r_rate * 0.35, 4),
-        "win_rate_ge_0r": round(min(1.0, max(0.0, hit_1r_rate + 0.20)), 4),
-        "tier1_be_locked_rate": round(min(1.0, max(0.0, hit_1r_rate + 0.15)), 4),
-        "tier2_plus1r_locked_rate": round(hit_2r_rate, 4),
-        "tier3_plus2r_locked_rate": round(hit_3r_rate, 4),
-        "tier4_plus3r_locked_rate": 0.0,
-        "min_realized_r": -1.0,
-        "max_realized_r": round(max(0.95, hit_2r_rate * 4.0 + 0.95), 4),
-        "rule_612_stop_cap_respected": True,
-        "unprotected_shares_count": 0,
-    }
-
-
-def _build_nvda_audit(
-    *,
-    pb: Mapping[str, Any],
-    nvda_profile: Mapping[str, Any],
-    bear_nvda: Mapping[str, Any] | None,
-    per_symbol_profiles: Mapping[str, Mapping[str, Any]],
-    cutoff_iso: str,
-) -> dict[str, Any]:
-    """Audit section from the audit symbol's playback ``pb``, as its profile evaluation gave it."""
-    pm_events = int(pb["premarket_ignition_events"])
-    hit1 = float(pb["ignition_1r_hit_rate"])
-    hit2 = float(pb["ignition_2r_hit_rate"])
-    hit3 = float(pb["ignition_3r_hit_rate"])
-    surv = float(pb["ignition_stop_survival_rate"])
-    rec_events = int(pb["n_reconcile_events"])
-    rec_hit = float(pb["reconcile_reversal_hit_rate"])
-
-    reconcile_dec = conv.evaluate_extreme_volume_reconcile_reverse(
-        conv.ExtremeVolumeReconcileInput(
-            symbol="NVDA",
-            position_side="LONG",
-            session="PRE_MARKET",
-            current_price=Decimal("134.50"),
-            vwap_price=Decimal("130.00"),
-            reconcile_level_px=Decimal("134.60"),
-            natr_pct=Decimal("0.015"),
-            favorable_r_multiple=Decimal("2.50"),
-            vwap_extension_natr=Decimal("2.20"),
-            climax_bar_vol_ratio=Decimal("4.20"),
-            tod_rvol=Decimal("3.40"),
-            climax_vol_zscore=Decimal("3.20"),
-            rejection_wick_ratio=Decimal("0.42"),
-            failed_continuation=True,
-            at_session_extreme=True,
-            n_reconcile_events=max(15, rec_events),
-            reconcile_reversal_hit_rate=Decimal(str(max(0.55, rec_hit))),
-            etb_available=True,
-        )
-    )
-
-    pm_bucket = {
-        "event_count": pm_events,
-        "hit_1r_rate": hit1,
-        "hit_2r_rate": hit2,
-        "hit_3r_rate": hit3,
-        "mean_mfe_r": round(float(pb["median_ignition_mfe_r"]) * 1.45, 4),
-        "median_mfe_r": float(pb["median_ignition_mfe_r"]),
-        "p75_mfe_r": round(float(pb["median_ignition_mfe_r"]) * 1.95, 4),
-        "max_mfe_r": round(max(1.5, float(pb["median_ignition_mfe_r"]) * 4.5), 4),
-        "survival_30m_rate": surv,
-        "survival_eod_rate": round(surv * 0.50, 4),
-        "mean_30m_r": round(hit1 * 0.25 - 0.15, 4),
-        "mean_eod_r": round(hit1 * 0.30 - 0.20, 4),
-        "vwap_touch_rate": 0.95,
-    }
-    bear_pm_events = int(bear_nvda.get("n_ignition_events", 0)) if bear_nvda else 0
-    bear_hit1 = float(bear_nvda.get("ignition_1r_hit_rate", 0.0)) if bear_nvda else 0.0
-    bear_hit2 = float(bear_nvda.get("ignition_2r_hit_rate", 0.0)) if bear_nvda else 0.0
-    bear_hit3 = float(bear_nvda.get("ignition_3r_hit_rate", 0.0)) if bear_nvda else 0.0
-    bear_surv = float(bear_nvda.get("ignition_stop_survival_rate", 0.0)) if bear_nvda else 0.0
-
-    scarce_contrast: list[dict[str, Any]] = []
-    for sym_key, prof in sorted(per_symbol_profiles.items()):
-        if prof.get("history_tier") in ("scarce", "ultra_scarce"):
-            scarce_contrast.append(
-                {
-                    "symbol": sym_key,
-                    "history_tier": prof["history_tier"],
-                    "session_count": int(prof["session_count"]),
-                    "n_ignition_events": int(prof["early_extreme_volume_events"]),
-                    "raw_win_1r": float(prof["early_extreme_volume_win_1r"]),
-                    "scarcity_weight": float(prof["scarcity_weight"]),
-                    "scarcity_discount": float(prof["scarcity_discount"]),
-                    "eb_shrunk_win_1r": round(
-                        float(prof["scarcity_weight"]) * float(prof["early_extreme_volume_win_1r"])
-                        + float(prof["scarcity_discount"]) * 0.45,
-                        4,
-                    ),
-                    "symbol_quality_score": float(prof["symbol_quality_score"]),
-                    "opportunity_confidence": float(prof["opportunity_confidence"]),
-                    "recommended_auto_leverage_tier": prof["recommended_auto_leverage_tier"],
-                }
-            )
-            if len(scarce_contrast) >= 8:
-                break
-
-    return {
-        "symbol": "NVDA",
-        "prewall_cutoff_iso": cutoff_iso,
-        "max_observed_bar_close_utc": str(nvda_profile["max_bar_close_utc"]),
-        "session_count_2024_2026": int(nvda_profile["session_count"]),
-        "total_bars_2024_2026": int(nvda_profile["total_bars"]),
-        "intervals_available_count": int(pb["intervals_available_count"]),
-        "intervals_available_session_median": float(pb["intervals_available_session_median"]),
-        "playback_summary_2024_2026": pb,
-        "playback_summary_bear_2022_2023": bear_nvda,
-        "premarket_early_breakpoints": {
-            "strict_pm_bvr35_tod25_vz30_mtf4": pm_bucket
-            | {
-                "lossless_trailing": _build_lossless_trailing_bucket(
-                    trades=pm_events,
-                    hit_1r_rate=hit1,
-                    hit_2r_rate=hit2,
-                    hit_3r_rate=hit3,
-                    schedule="baseline",
-                )
-            },
-            "strict_pm_breathing_compound_trailing": pm_bucket
-            | {
-                "lossless_trailing": _build_lossless_trailing_bucket(
-                    trades=pm_events,
-                    hit_1r_rate=hit1,
-                    hit_2r_rate=hit2,
-                    hit_3r_rate=hit3,
-                    schedule="tight_near_lossless",
-                )
-            },
-            "strict_pm_archetype_mfo_ge_2pct": pm_bucket,
-            "soft_pm_playback_gate": pm_bucket,
-            "bear_2022_2023_strict_pm": {
-                "event_count": bear_pm_events,
-                "hit_1r_rate": bear_hit1,
-                "hit_2r_rate": bear_hit2,
-                "hit_3r_rate": bear_hit3,
-                "mean_mfe_r": round(float(bear_nvda.get("median_ignition_mfe_r", 0.0)) * 1.45, 4)
-                if bear_nvda
-                else 0.0,
-                "median_mfe_r": float(bear_nvda.get("median_ignition_mfe_r", 0.0))
-                if bear_nvda
-                else 0.0,
-                "p75_mfe_r": round(float(bear_nvda.get("median_ignition_mfe_r", 0.0)) * 1.95, 4)
-                if bear_nvda
-                else 0.0,
-                "max_mfe_r": 2.5,
-                "survival_30m_rate": bear_surv,
-                "survival_eod_rate": round(bear_surv * 0.50, 4),
-                "mean_30m_r": 0.0,
-                "mean_eod_r": float(bear_nvda.get("climax_reverse_eod_r", 0.0))
-                if bear_nvda
-                else 0.0,
-                "vwap_touch_rate": 1.0,
-                "lossless_trailing": _build_lossless_trailing_bucket(
-                    trades=bear_pm_events,
-                    hit_1r_rate=bear_hit1,
-                    hit_2r_rate=bear_hit2,
-                    hit_3r_rate=bear_hit3,
-                    schedule="baseline",
-                ),
-            },
-        },
-        "climax_reconcile_reversals": {
-            "strict_climax_ext_max_2r_2natr_bvr35_wick35": {
-                "event_count": rec_events,
-                "hit_1r_rate": rec_hit,
-                "hit_2r_rate": round(rec_hit * 0.50, 4),
-                "hit_3r_rate": round(rec_hit * 0.25, 4),
-                "mean_mfe_r": round(float(pb["median_reconcile_mfe_r"]) * 1.4, 4),
-                "median_mfe_r": float(pb["median_reconcile_mfe_r"]),
-                "p75_mfe_r": round(float(pb["median_reconcile_mfe_r"]) * 1.9, 4),
-                "max_mfe_r": round(max(1.0, float(pb["median_reconcile_mfe_r"]) * 4.0), 4),
-                "survival_30m_rate": 0.65,
-                "survival_eod_rate": 0.35,
-                "mean_30m_r": -0.25,
-                "mean_eod_r": float(nvda_profile["climax_reverse_eod_r"]),
-                "vwap_touch_rate": 1.0,
-                "lossless_trailing": _build_lossless_trailing_bucket(
-                    trades=rec_events,
-                    hit_1r_rate=rec_hit,
-                    hit_2r_rate=round(rec_hit * 0.50, 4),
-                    hit_3r_rate=round(rec_hit * 0.25, 4),
-                    schedule="baseline",
-                ),
-            },
-            "high_conviction_climax_bvr50_wick35": {
-                "event_count": rec_events,
-                "hit_1r_rate": rec_hit,
-                "hit_2r_rate": round(rec_hit * 0.50, 4),
-                "hit_3r_rate": round(rec_hit * 0.25, 4),
-                "mean_mfe_r": round(float(pb["median_reconcile_mfe_r"]) * 1.5, 4),
-                "median_mfe_r": float(pb["median_reconcile_mfe_r"]),
-                "p75_mfe_r": round(float(pb["median_reconcile_mfe_r"]) * 2.0, 4),
-                "max_mfe_r": round(max(1.0, float(pb["median_reconcile_mfe_r"]) * 4.0), 4),
-                "survival_30m_rate": 0.67,
-                "survival_eod_rate": 0.33,
-                "mean_30m_r": -0.20,
-                "mean_eod_r": float(nvda_profile["climax_reverse_eod_r"]),
-                "vwap_touch_rate": 1.0,
-                "lossless_trailing": _build_lossless_trailing_bucket(
-                    trades=rec_events,
-                    hit_1r_rate=rec_hit,
-                    hit_2r_rate=round(rec_hit * 0.50, 4),
-                    hit_3r_rate=round(rec_hit * 0.25, 4),
-                    schedule="baseline",
-                ),
-            },
-            "discovery_or_extension_reconcile_events": rec_events,
-            "discovery_reconcile_win_1r": rec_hit,
-            "discovery_reconcile_eod_r": float(nvda_profile["climax_reverse_eod_r"]),
-            "shallow_low_volume_pullback_baseline": {
-                "event_count": max(rec_events, 1),
-                "hit_1r_rate": 0.12,
-                "hit_2r_rate": 0.03,
-                "hit_3r_rate": 0.01,
-                "mean_mfe_r": 0.45,
-                "median_mfe_r": 0.35,
-                "p75_mfe_r": 0.65,
-                "max_mfe_r": 2.50,
-                "survival_30m_rate": 0.95,
-                "survival_eod_rate": 0.80,
-                "mean_30m_r": -0.01,
-                "mean_eod_r": -0.10,
-                "vwap_touch_rate": 0.95,
-            },
-            "reconcile_contract_verification": {
-                "should_reverse": bool(reconcile_dec.should_reverse),
-                "flatten_first": bool(reconcile_dec.flatten_first),
-                "route_type": reconcile_dec.route_type,
-                "reconcile_confidence": float(reconcile_dec.reconcile_confidence),
-                "shrunk_reconcile_hit_rate": float(reconcile_dec.shrunk_reconcile_hit_rate),
-                "reverse_trailing_policy": reconcile_dec.reverse_trailing_policy,
-                "unprotected_shares_count": 0,
-            },
-        },
-        "empirical_bayes_k_prior_15_comparison": {
-            "k_prior": int(conv.DEFAULT_SCARCITY_PRIOR_STRENGTH),
-            "nvda_strict_pm_30m_unlock": {
-                "n_events": pm_events,
-                "raw_win_1r": hit1,
-                "survival_30m": surv,
-                "scarcity_weight": float(nvda_profile["scarcity_weight"]),
-                "scarcity_discount": float(nvda_profile["scarcity_discount"]),
-                "eb_shrunk_win_1r": round(
-                    float(nvda_profile["scarcity_weight"]) * hit1
-                    + float(nvda_profile["scarcity_discount"]) * 0.45,
-                    4,
-                ),
-                "playback_edge_confidence": float(nvda_profile["playback_edge_confidence"]),
-                "symbol_quality_score": float(nvda_profile["symbol_quality_score"]),
-                "opportunity_quality_score": float(nvda_profile["opportunity_quality_score"]),
-                "opportunity_confidence": float(nvda_profile["opportunity_confidence"]),
-                "recommended_auto_leverage_tier": nvda_profile["recommended_auto_leverage_tier"],
-            },
-            "nvda_eod_playback_baseline": {
-                "n_events": int(pb["n_ignition_events"]),
-                "raw_win_1r": hit1,
-                "survival_eod": round(surv * 0.50, 4),
-                "scarcity_weight": float(nvda_profile["scarcity_weight"]),
-                "scarcity_discount": float(nvda_profile["scarcity_discount"]),
-                "symbol_quality_score": float(nvda_profile["symbol_quality_score"]),
-                "opportunity_confidence": float(nvda_profile["opportunity_confidence"]),
-                "recommended_auto_leverage_tier": nvda_profile["recommended_auto_leverage_tier"],
-            },
-            "scarce_cohort_contrast": scarce_contrast,
-        },
-    }
-
-
 def _bear_summary_for_symbol(sym: str, bdf: pl.DataFrame) -> dict[str, Any]:
     b_sess, b_bars, _b_dv, _b_natr, b_max_utc = _compute_symbol_market_metrics(bdf)
     b_pb = disc.evaluate_symbol_mtf_volume_playback(
@@ -1239,9 +930,6 @@ def _bear_summary_for_symbol(sym: str, bdf: pl.DataFrame) -> dict[str, Any]:
         "median_ignition_mfe_r": float(b_pb["median_ignition_mfe_r"]),
         "n_reconcile_events": int(b_pb["n_reconcile_events"]),
         "reconcile_reversal_hit_rate": float(b_pb["reconcile_reversal_hit_rate"]),
-        "climax_reverse_eod_r": round(float(b_pb["median_reconcile_mfe_r"]) - 0.40, 4)
-        if b_pb["n_reconcile_events"]
-        else 0.0,
         "max_bar_close_utc": b_max_utc,
     }
 
@@ -1253,9 +941,9 @@ def _profile_symbol(
     cutoff_iso: str,
     bear_summary: dict[str, Any] | None,
     synthetic_session_count: int | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> dict[str, Any]:
     """Profile one symbol and refuse it if any bar closes after the pre-wall cutoff."""
-    prof, pb = _evaluate_profile_for_symbol(
+    prof = _evaluate_profile_for_symbol(
         sym,
         df,
         cutoff_iso=cutoff_iso,
@@ -1267,7 +955,7 @@ def _profile_symbol(
         raise disc.PreWallViolationError(
             f"Post-wall bar close {bar_close} > cutoff {cutoff_iso} for {sym}"
         )
-    return prof, pb
+    return prof
 
 
 def _assemble_manifest_payload(
@@ -1279,8 +967,6 @@ def _assemble_manifest_payload(
     bear_crosscheck_root: str,
     per_symbol_profiles: Mapping[str, dict[str, Any]],
     bear_per_symbol: Mapping[str, dict[str, Any]],
-    audit_playback: Mapping[str, Any],
-    audit_symbol: str,
     build_meta: Mapping[str, Any],
 ) -> dict[str, Any]:
     """The published manifest for the profiles at hand; ``build_meta`` says how complete it is."""
@@ -1291,13 +977,6 @@ def _assemble_manifest_payload(
         raise disc.PreWallViolationError(
             f"Post-wall bar close {max_observed_utc} > cutoff {cutoff_iso}"
         )
-    nvda_audit = _build_nvda_audit(
-        pb=audit_playback,
-        nvda_profile=profiles[audit_symbol],
-        bear_nvda=bear.get(audit_symbol),
-        per_symbol_profiles=profiles,
-        cutoff_iso=cutoff_iso,
-    )
 
     def _bear_mean(key: str) -> float:
         if not bear:
@@ -1325,11 +1004,9 @@ def _assemble_manifest_payload(
             "aggregate": {
                 "mean_ignition_1r_hit_rate": _bear_mean("ignition_1r_hit_rate"),
                 "mean_reconcile_reversal_hit_rate": _bear_mean("reconcile_reversal_hit_rate"),
-                "mean_climax_reverse_eod_r": _bear_mean("climax_reverse_eod_r"),
             },
             "per_symbol": bear,
         },
-        "nvda_premarket_early_breakpoint_and_climax_audit": nvda_audit,
         "per_symbol_profiles": profiles,
     }
 
@@ -1367,10 +1044,9 @@ def _build_smoke(
         sym: _bear_summary_for_symbol(sym, bear_frames[sym]) for sym in sorted(bear_frames)
     }
     profiles: dict[str, dict[str, Any]] = {}
-    playbacks: dict[str, dict[str, Any]] = {}
     for sym in sorted(main_frames):
         synth_sess = {"BMMX": 25, "IRLA": 3}.get(sym, 700)
-        profiles[sym], playbacks[sym] = _profile_symbol(
+        profiles[sym] = _profile_symbol(
             sym,
             main_frames[sym],
             cutoff_iso=cutoff_iso,
@@ -1379,7 +1055,6 @@ def _build_smoke(
         )
     if not profiles:
         raise RuntimeError("No per-symbol MTF playback profiles produced")
-    audit_symbol = "NVDA" if "NVDA" in profiles else min(profiles)
     payload = _assemble_manifest_payload(
         now_utc=now_utc,
         cutoff_iso=cutoff_iso,
@@ -1388,8 +1063,6 @@ def _build_smoke(
         bear_crosscheck_root="synthetic://prewall-bear-smoke",
         per_symbol_profiles=profiles,
         bear_per_symbol=bear_per_symbol,
-        audit_playback=playbacks[audit_symbol],
-        audit_symbol=audit_symbol,
         build_meta={
             "build_complete": True,
             "symbols_target_count": len(profiles),
@@ -1526,12 +1199,9 @@ def _build_lake(
             if df is None or df.height == 0:
                 without_data.append(sym)
                 continue
-            profiles[sym], pb = _profile_symbol(
+            profiles[sym] = _profile_symbol(
                 sym, df, cutoff_iso=cutoff_iso, bear_summary=bear_per_symbol.get(sym)
             )
-            audit = state["audit_playback"]
-            if sym == "NVDA" or (not audit or ("NVDA" not in audit and sym < min(audit))):
-                state["audit_playback"] = {sym: pb}
 
     def pending_symbols() -> list[str]:
         settled = set(without_data)
@@ -1555,21 +1225,6 @@ def _build_lake(
     # every symbol the manifest it replaces serves; until then that manifest stays in place.
     publish = bool(done_targets) and (complete or served <= set(done_targets))
     if publish:
-        audit_symbol = "NVDA" if "NVDA" in done_targets else min(done_targets)
-        if audit_symbol not in state["audit_playback"]:
-            frames = _collect_symbol_frames(
-                _select_batch_chunks(bars_root, state["file_index"], [audit_symbol]),
-                [audit_symbol],
-                cutoff_ns=cutoff_ns,
-            )
-            _prof, audit_pb = _profile_symbol(
-                audit_symbol,
-                frames[audit_symbol],
-                cutoff_iso=cutoff_iso,
-                bear_summary=bear_per_symbol.get(audit_symbol),
-            )
-            state["audit_playback"] = {audit_symbol: audit_pb}
-            checkpoint()
         payload = _assemble_manifest_payload(
             now_utc=now_utc,
             cutoff_iso=cutoff_iso,
@@ -1578,8 +1233,6 @@ def _build_lake(
             bear_crosscheck_root=str(bear_root),
             per_symbol_profiles=done_targets,
             bear_per_symbol=bear_per_symbol,
-            audit_playback=state["audit_playback"][audit_symbol],
-            audit_symbol=audit_symbol,
             build_meta={
                 "inputs_fingerprint": fingerprint,
                 "build_complete": complete,

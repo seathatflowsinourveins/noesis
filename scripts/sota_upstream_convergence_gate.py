@@ -62,7 +62,7 @@ SECRET_DIR_PARTS: frozenset[str] = frozenset(
 LEGACY_EXEMPT_PREFIXES: tuple[str, ...] = ("tests/", "policy/testdata/", "docs/adr/")
 LEGACY_EXEMPT_BASENAMES: frozenset[str] = frozenset({"REVIEW.md", ".test_durations"})
 LEGACY_EXEMPT_EXACT_PATHS: frozenset[str] = frozenset({
-    ".github/test-durations-delta.xml", "evals/decimal_meter.py",
+    "evals/decimal_meter.py",
     "src/tier0_sota/live/genai_model_labels.py", "scripts/sota_upstream_convergence_gate.py",
 })  # fmt: skip
 BINARY_EXTENSIONS: frozenset[str] = frozenset({

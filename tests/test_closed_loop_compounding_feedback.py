@@ -29,7 +29,7 @@ from tier0_sota.live.compounding_feedback import (
 )
 from tier0_sota.live.performance import PaperPerformanceAggregator
 from tier0_sota.live.tca_parity import (
-    TcaParityReconciliationManifestV1,
+    TcaParityReconciliationManifestV2,
     run_tca_parity_reconciliation,
 )
 from tier0_sota.live.workflow_manifest import (
@@ -237,7 +237,7 @@ def test_tca_parity_sign_aware_decomposition_and_calibration_sync(tmp_path: Path
         write_manifest=True,
         sync_calibration_manifest=True,
     )
-    validated = TcaParityReconciliationManifestV1.model_validate(payload)
+    validated = TcaParityReconciliationManifestV2.model_validate(payload)
     assert validated.parity_within_2x_envelope is True
     assert validated.calibration_manifest_synced is True
     assert validated.realized_mean_execution_bps == pytest.approx(2.75, abs=0.01)
@@ -711,9 +711,8 @@ def test_performance_workflow_and_definitions_telemetry_fixes(
     assert dqs.active_positions_foundation_distribution["TIER_1_MEGA_FLAGSHIP_LIQUID"] == 1
     assert dqs.active_positions_foundation_distribution["TIER_2_MID_INSTITUTIONAL_LIQUID"] == 1
 
-    # Definitions keeps exact 14 assets (13 baseline + ADR-0043 catalyst_schedule_asset)
-    # and includes be_plus_fee_bps_by_session
-    assert len(list(defs.resolve_asset_graph().get_all_asset_keys())) == 14
+    # Definitions keeps exact 12 assets and includes be_plus_fee_bps_by_session
+    assert len(list(defs.resolve_asset_graph().get_all_asset_keys())) == 12
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
     cal_rep = sim_vs_paper_parity_reconciliation()
     assert isinstance(cal_rep, dict)

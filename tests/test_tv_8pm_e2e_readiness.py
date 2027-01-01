@@ -599,7 +599,7 @@ def test_tv_console_sh_symbol_direct_confirm_and_omni_hud_clarity(tmp_path: Path
         text=True,
     )
     subprocess.run(
-        [bash, str(_CONSOLE), "confirm-live", "soxl", "--dry-run", "--qty", "1"],
+        [bash, str(_CONSOLE), "confirm-live", "soxl", "--qty", "1"],
         env=env,
         check=True,
         capture_output=True,

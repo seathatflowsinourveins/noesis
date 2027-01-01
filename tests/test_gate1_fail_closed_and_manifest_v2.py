@@ -951,31 +951,6 @@ def test_manifest_v2_fail_closed_rejections_pydantic_and_jsonschema() -> None:
         prov.validate_unified_sota_backtest_manifest_v2(m_cap, verify_manifest_sha256=False)
 
 
-def test_dagster_unified_sota_backtest_manifest_asset_validates_against_v2_schema(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Dagster unified_sota_backtest_manifest emits a sealed, v2-schema-valid JSON manifest."""
-    from tier0_sota.definitions import unified_sota_backtest_manifest
-
-    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
-    monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
-    out = unified_sota_backtest_manifest()
-    assert isinstance(out, dict)
-    assert out["schema_version"] == prov.UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA
-
-    manifest_path = tmp_path / "manifests" / "unified_sota_backtest_manifest.json"
-    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-
-    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
-    jsonschema.Draft202012Validator(schema).validate(doc)
-    validated = prov.validate_unified_sota_backtest_manifest_v2(doc, verify_manifest_sha256=True)
-    assert validated.window == "FIT"
-    assert validated.holdout_rows_accessed == 0
-    assert validated.post_wall_rows_accessed == 0
-    assert validated.live_execution_enabled is False
-    assert validated.offline_attestation.network_isolated is True
-
-
 def test_r2_p1_1_unobservable_horizon_book_missing_submission_and_impossible_counts() -> None:
     """P1-1: Zero-depth horizon book, missing submission flag, and impossible counts fail Gate 1."""
     # Real Rust hftbacktest replay: BUY fills at 116.00, then both sides have 0 displayed size.
@@ -1443,43 +1418,6 @@ def test_r2_p1_7_risk_invariants_enforced_to_immutable_kernel_limits() -> None:
     sealed = prov.build_unified_sota_backtest_manifest_v2(m_ok)
     validator.validate(sealed)
     prov.validate_unified_sota_backtest_manifest_v2(sealed, verify_manifest_sha256=True)
-
-
-def test_r2_p2_1_dagster_manifest_records_measured_risk_digest_on_mismatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """P2-1: Fault-injected mismatched risk digest is recorded verbatim, never expected hash."""
-    import tier0_sota.definitions as defs_mod
-
-    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
-    monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
-    zero_sha = "0" * 64
-    monkeypatch.setattr(
-        defs_mod,
-        "risk_kernel_sha256_attestation",
-        lambda: {
-            "sha256": zero_sha,
-            "sha256_match": False,
-            "max_stop_loss_pct": "0.0200",
-            "daily_drawdown_breaker_pct": "0.0150",
-            "min_exit_rate_reserve_fraction": "0.10",
-        },
-    )
-
-    out = defs_mod.unified_sota_backtest_manifest()
-    assert isinstance(out, dict)
-    assert out["risk_kernel_sha256_match"] is False
-
-    manifest_path = tmp_path / "manifests" / "unified_sota_backtest_manifest.json"
-    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert doc["risk_kernel_sha256"] == zero_sha
-    assert doc["risk_kernel_sha256"] != prov.EXPECTED_RISK_SHA256
-    assert doc["risk_kernel_sha256_match"] is False
-    assert doc["promotion_eligible"] is False
-
-    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
-    jsonschema.Draft202012Validator(schema).validate(doc)
-    prov.validate_unified_sota_backtest_manifest_v2(doc, verify_manifest_sha256=True)
 
 
 def _assert_all_four_manifest_interfaces_reject(
@@ -2931,29 +2869,6 @@ def test_r5_p1_10_cumulative_k_above_256_promoted_and_failure_receipts(k_trials:
         prov.UnifiedSotaBacktestManifestV2.model_validate(near)
     with pytest.raises((ValidationError, ValueError)):
         prov.validate_unified_sota_backtest_manifest_v2(near, verify_manifest_sha256=True)
-
-
-def test_r5_p1_10_dagster_asset_records_k_1764_ledger(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """R5 P1-10: the Dagster asset records a cumulative K=1764 ledger instead of raising."""
-    from tier0_sota.definitions import unified_sota_backtest_manifest
-
-    ledger = tmp_path / "manifests" / prov.DEFAULT_TRIAL_LEDGER_FILENAME
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    ledger.write_text(json.dumps({"cumulative_K_after": 1764}) + "\n", encoding="utf-8")
-    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
-    monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
-    unified_sota_backtest_manifest()
-    doc = json.loads(
-        (tmp_path / "manifests" / "unified_sota_backtest_manifest.json").read_text("utf-8")
-    )
-    assert doc["n_trials_cumulative"] == 1764
-    assert doc["thresholds"]["hlz_t_hurdle"] == res.hlz_t_hurdle(1764)
-    jsonschema.Draft202012Validator(prov.load_unified_sota_backtest_manifest_v2_schema()).validate(
-        doc
-    )
-    prov.validate_unified_sota_backtest_manifest_v2(doc, verify_manifest_sha256=True)
 
 
 def test_r5_default_exchange_models_recorded_in_results() -> None:

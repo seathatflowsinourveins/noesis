@@ -526,6 +526,7 @@
         "pschanely/CrossHair (isolated uvx crosshair-tool==0.0.114)",
         "boxed/mutmut (v3.9.0 isolated WSL report-only)",
         "osprey-oss/deptry",
+        "import-linter/import-linter",
         "aquasecurity/trivy (vuln/secret/misconfig + just license-audit fs/rootfs SPDX wired into just security)",
         "anchore/syft",
         "koalaman/shellcheck",
@@ -2707,10 +2708,13 @@
       "profit_lock_high_gain_pct": "0.0150",
       "profit_lock_climax_gain_pct": "0.0300",
       "profit_lock_climax_ratio": "0.82",
-      "fast_sell_reentry_cooldown_secs": [
-        5.0,
-        8.0
-      ],
+      "fast_sell_reentry_cooldown_secs": {
+        "paper": [
+          5.0,
+          8.0
+        ],
+        "live": 60.0
+      },
       "loser_cooldown_secs_preserved": true,
       "adaptive_ratchet_cadence_secs": {
         "paper": 0.35,
