@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "1ad641716680b2e0b3c3e90df422e37dd22896ae013f4c94fcb1cb6c0377bac0"
+    "corpus_sha256": "800f8f250347147e4259e322f3b3ab75b62fc6b1a21e4ef96c13fcd9159f1cd5"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -859,6 +859,7 @@
         "shellcheck",
         "zizmor",
         "open-policy-agent/opa",
+        "cloudflare/pint",
         "codeql",
         "dependabot",
         "snyk/agent-scan"
