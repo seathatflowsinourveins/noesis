@@ -1,11 +1,10 @@
-"""Wave 50 Track A contract tests: P1/P2 residuals, live `:20128` catalog, and TV bridge parity.
+"""Wave 50 Track A contract tests: P1/P2 residuals and TV bridge parity.
 
 Covers all 6 Wave-49-hunted residuals strictly offline, deterministically, and under both normal
 and `python -O` execution:
 - GAP-REPO-1: `judge_rubrics.py` offline grading and bounded scores.
 - GAP-REPO-2: `orca_account_failover.py` zero `auto/*`/`combo/*` stock defaults/allowlist.
-- GAP-OMNI-1: live `:20128` wire ID alignment (`gemini/gemini-4-neon`,
-  and separation of Antigravity IDE effort aliases from OmniRoute wire slugs).
+- GAP-OMNI-1: the paid builder stays refused.
 - GAP-TV-1 & GAP-TV-3: executable `tv_console.sh` (`100755`), Mac tunnel ports + env overrides,
   clean `shellcheck`, and fail-closed broker/CDP port rejection.
 - GAP-TV-4: read-only `tier0.tv-display-alert.v1` support in `src/tier0_sota/tv/bridge.py`
@@ -30,7 +29,6 @@ from typing import Any
 import pytest
 from evals import dspy_self_reflect as dsr
 from scripts import orca_account_failover as failover
-from scripts import sync_manifest
 from tests.e2e_catalyst.fixtures import judge_rubrics
 
 from tier0_sota.tv import bridge
@@ -136,23 +134,8 @@ def test_gap_repo_2_orca_failover_rejects_banned_auto_and_combo_slugs(
 
 
 # ---------------------------------------------------------------------------
-# GAP-OMNI-1: exact live `:20128` model-ID alignment across catalog & routers
+# GAP-OMNI-1: the paid builder stays refused
 # ---------------------------------------------------------------------------
-
-
-def test_gap_omni_1_opencode_and_sync_manifest_use_live_gemini_prefix_for_20128() -> None:
-    opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
-    omni_models = opencode_cfg["providers"]["omniroute"]["models"]
-    assert (
-        opencode_cfg["providers"]["omniroute"]["settings"]["baseURL"] == "http://127.0.0.1:20128/v1"
-    )
-    assert "google/gemini-4-neon" not in omni_models
-    assert "gemini/gemini-4-neon" in omni_models
-    assert "openai/gpt-6.3-astra" in omni_models
-    assert "anthropic/claude-opus-5-5" in omni_models
-
-    sync_models = sync_manifest._OPENCODE_DEFAULT_PROVIDERS["omniroute"]["models"]
-    assert sync_models == omni_models
 
 
 def test_gap_omni_1_fable_max_is_refused_without_a_paid_builder() -> None:

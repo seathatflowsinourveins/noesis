@@ -7,9 +7,8 @@
     Windows, WSL2, or Antigravity (AGY) restart:
       - Fail-closed zero live broker ports (:4001/:7496/:8798/:8796)
       - Default WSL2 distribution == Noesis-SOTA
-      - Optional -Reconcile: starts inactive WSL2 systemd services (tier0-duckdb-ui,
-        tier0-openbb-backend, tier0-ollama-docker-bridge, tier0-openbb-docker-bridge,
-        tier0-paper-farm-execution) & automation timers and runs
+      - Optional -Reconcile: starts the WSL2 systemd services and timers listed below if they are
+        enabled but inactive, leaves disabled ones off, and runs
         docker compose -p docker -f "$HOME/noesis/docker/compose.sota.yml" --profile alerting up -d
       - Optional -CleanLegacyLocked: invokes Z:\workspaces\finish_post_restart_cleanup.ps1 cleanly
       - Probes all 15/15 local portals (including real otelcol_* lines on :9464/metrics and
@@ -57,7 +56,7 @@ $SystemdTimers = @(
     "tier0-workstation-sota-guard.timer"
 )
 # Item 736 Finding #13: tier0-wsl-cache-reclaim.timer is retired from the required timer set
-# (never counted or enable --now'd here); scripts/preflight_resume.sh reports it as optional.
+# (never counted or started here); scripts/preflight_resume.sh reports it as optional.
 $CandidateLanes = @("sim-backtest", "paper", "half-auto-tv", "live")
 $CleanupScriptPath = "Z:\workspaces\finish_post_restart_cleanup.ps1"
 
@@ -555,17 +554,19 @@ if ($Reconcile) {
         Write-InfoLine -Tag "RECONCILE" -Message "Ensuring WSL2 systemd services and timers in $ExpectedWslDistro..."
         $unitList = ($SystemdUnits -join " ")
         $timerList = ($SystemdTimers -join " ")
-        $systemdReconcileScript = "set -eu; for u in $unitList; do systemctl is-active --quiet `$u || systemctl start `$u; done; for t in $timerList; do (systemctl is-enabled --quiet `$t && systemctl is-active --quiet `$t) || systemctl enable --now `$t; done`n"
+        # Start only what is enabled, so a unit that was switched off stays off. The manifest names
+        # it. ${s:?} stops with an error when systemd does not answer.
+        $systemdReconcileScript = "set -eu; for u in $unitList $timerList; do s=`$(systemctl is-enabled `$u) || { echo `$u: `${s:?}, not started; continue; }; systemctl is-active --quiet `$u || systemctl start `$u; done`n"
         $systemdReconcileB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($systemdReconcileScript))
-        $sysRecOut = (& wsl.exe -d $ExpectedWslDistro -u root --exec sh -c "printf '%s' '$systemdReconcileB64' | base64 -d | sh -eu" 2>&1) -join "; "
+        $sysRecOut = @(& wsl.exe -d $ExpectedWslDistro -u root --exec sh -c "printf '%s' '$systemdReconcileB64' | base64 -d | sh -eu" 2>&1)
         $sysRecOk = ($LASTEXITCODE -eq 0)
-        $userUnitsCmd = 'if systemctl --user list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q "tier0-marimo-workbench.service"; then systemctl --user is-active --quiet tier0-marimo-workbench.service || systemctl --user start tier0-marimo-workbench.service || true; fi; if [ -f "$HOME/.config/systemd/user/orca-serve.service" ]; then systemctl --user is-active --quiet orca-serve.service || systemctl --user start orca-serve.service || true; fi'
+        $userUnitsCmd = 'for u in tier0-marimo-workbench.service orca-serve.service; do s=$(systemctl --user is-enabled $u) || { echo $u: ${s:?}, not started; continue; }; systemctl --user is-active --quiet $u || systemctl --user start $u; done'
         $userUnitsB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($userUnitsCmd + "`n"))
-        & wsl.exe -d $ExpectedWslDistro --exec bash -lc "printf '%s' '$userUnitsB64' | base64 -d | bash" *> $null
+        $userRecOut = @(& wsl.exe -d $ExpectedWslDistro --exec bash -lc "printf '%s' '$userUnitsB64' | base64 -d | bash" 2>&1)
         $ReconcileActions.Add([ordered]@{
             action = "wsl_systemd_reconcile"
             ok     = $sysRecOk
-            detail = if ($sysRecOk) { "units/timers ensured active ($unitList; $timerList)" } else { $sysRecOut }
+            detail = (@(if ($sysRecOk) { "enabled units/timers ensured active ($unitList; $timerList)" }) + $sysRecOut + $userRecOut) -join "; "
         })
 
         Write-InfoLine -Tag "RECONCILE" -Message "Running Docker Compose --profile alerting up -d --wait in $ExpectedWslDistro..."

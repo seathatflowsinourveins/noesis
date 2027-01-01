@@ -88,7 +88,7 @@ Describe '425/e7225 Windows workflow provenance' {
         # policy checks every action. Bind each one to its reviewed publisher and release.
         function Assert-ActionProvenance([string]$Path) {
             $pins=@(
-                'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0'
+                'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1'
                 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1'
             )
             try { $source=Get-Content -LiteralPath $Path -ErrorAction Stop }
@@ -119,7 +119,7 @@ Describe '425/e7225 Windows workflow provenance' {
         $needle=switch ($Case) {
             'wrong publisher' { 'actions/checkout' }
             'wrong release' { 'v7.0.1' }
-            'runner branch' { 'a0aec960f8e7f7f2a0335a089fb53d28a4bedeab' }
+            'runner branch' { '2729a7c62761011636927c1fdd6ae297c79cf96c' }
             default { '3d3c42e5aac5ba805825da76410c181273ba90b1' }
         }
         $mutated=$script:originalWorkflow.Replace($needle,$Replacement)

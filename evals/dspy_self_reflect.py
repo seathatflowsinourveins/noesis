@@ -80,10 +80,6 @@ OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER: Mapping[GenAiProvider, frozenset[str]] = 
                 "claude-opus-5-6",
                 "claude-sonnet-5-6",
                 "claude-haiku-5-5",
-                # tier0_sota.catalyst_research passes its own Claude 5.5 IDs through this check.
-                # Drop these two when that module moves to 5.6.
-                "claude-opus-5-5",
-                "claude-sonnet-5-5",
             }
         ),
     }
