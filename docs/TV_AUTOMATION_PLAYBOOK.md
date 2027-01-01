@@ -18,7 +18,7 @@ Display-only single-script pure-upstream Pine v6 companion (`141` LOC, `13/16` p
 | `ALPACA_PAPER_1000` (`PA1..PA3`) | `PAPER` | `1,000 rpm` / `25 rps` / lane (`3,000 rpm` total) | `100 rpm` / lane | Bash launcher default (`TIER0_ALPACA_RPM=1000` / `resolve_alpaca_paper_venue_profile()`, `6,000 rpm` combined Paper Farm, `paper_only = true`, `fnox --profile paper`) |
 | `ALPACA_PAPER_200` (`PA1..PA3`) | `PAPER` | `200 rpm` / lane (`600 rpm` total) | `20 rpm` / lane | Standalone fallback (`TIER0_ALPACA_RPM=200` / `PaperFarmCoordinator(alpaca_rate_budget_max_rpm=None)` backward-compat, `paper_only = true`) |
 | `IBKR_PAPER_4002` (`IBKR_DU_4002`) | `PAPER` | `3,000 rpm` (`50 rps`) | `300 rpm` | Overnight paper profile (`6,000 rpm` combined with `ALPACA_PAPER_1000` / `3,600 rpm` at `ALPACA_PAPER_200`) |
-| `ALPACA_LIVE_PRO_LINE_1000` | `LIVE` ([ADR-0029](adr/ADR-0029.md)) | `1,000 rpm` (`25 rps`) | `100 rpm` | **Tier 1 & Tier 2 standing** (`just live-telemetry`, `just live-up`, `just tv-confirm-live <alert_id>`, `fnox --profile live`); **Tier 3 fail-closed** (`live_execution_enabled = false`, Key A `merit.py` + Key B `LIVE_EXECUTION_ENABLED`). `IBKR_LIVE_3000`, `ALPACA_LIVE_ELITE_SMART_ROUTER`, and `:4001/:7496/:8798/:8796` remain **hard-refused**. |
+| `ALPACA_LIVE_PRO_LINE_1000` | `LIVE` ([ADR-0029](adr/ADR-0029.md)) | `1,000 rpm` (`25 rps`) | `100 rpm` | **Tier 1 & Tier 2 standing** (`just live-telemetry`, `just live-up`, `just tv-confirm-live <alert_id>` as in step 6b, `fnox --profile live`); **Tier 3 fail-closed** (`live_execution_enabled = false`, Key A `merit.py` + Key B `LIVE_EXECUTION_ENABLED`). `IBKR_LIVE_3000`, `ALPACA_LIVE_ELITE_SMART_ROUTER`, and `:4001/:7496/:8798/:8796` remain **hard-refused**. |
 
 ---
 
@@ -130,8 +130,19 @@ bash scripts/tv_console.sh confirm-paper <16-hex-alert-id> --qty 1
 
 # 6b. Explicit operator-confirmed ADR-0029 Tier-2 LIVE handoff on ALPACA_LIVE_PRO_LINE_1000
 #     (frozen release + fnox --profile live; qty=1 default; Tier-3 autonomous remains fail-closed)
-just tv-confirm-live <16-hex-alert-id> --tv-qty 1 --dry-run
-bash scripts/tv_console.sh confirm-live <SYMBOL> --dry-run --qty 1
+#     An order needs --expected-preset-sha256 and --price-limit, but only after the next
+#     `just live-release`. The release before it prints no preset_sha256 and refuses --price-limit,
+#     but still sends an order that names neither value.
+#     First a dry run. It prints preset_sha256 (the ticket) and entry_limit (the limit price now).
+#     The next scan can replace a scanner ticket (the timer runs every 45 seconds). Its old digest
+#     is then refused.
+#     If the current scan holds the symbol and side, --refresh-quote stages a ticket of its own.
+#     That ticket stays valid for this session.
+bash scripts/tv_console.sh confirm-live <SYMBOL> --refresh-quote --dry-run --qty 1
+#     Then the order. --price-limit is the worst limit price you accept: the highest for a buy,
+#     the lowest for a short. If the digest is not the one of the ticket or the price is
+#     worse, nothing is sent.
+just tv-confirm-live <16-hex-alert-id> --tv-qty 1 --expected-preset-sha256 <64-hex> --price-limit <price>
 
 # 7. Audit the local summary, list configured portals, and run the offline TV checks
 bash scripts/tv_console.sh audit
