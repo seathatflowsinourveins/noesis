@@ -704,21 +704,19 @@ def test_live_tca_fill_sync_no_status_file_close_cause_and_scoreboard(
         ),
         encoding="utf-8",
     )
-    (m_dir / "unified_sota_backtest_manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "tier0.unified-sota-backtest-manifest.v1",
-                "generated_at_utc": now_iso,
-                "prewall_cutoff_iso": "2026-10-15",
-                "risk_kernel_sha256_match": True,
-            }
-        ),
+    (m_dir / "sim_backtest_coverage_manifest.json").write_text(
+        json.dumps({"prewall_cutoff_iso": "2026-10-14", "risk_kernel_sha256_match": True}),
         encoding="utf-8",
     )
     (m_dir / "early_mover_tuning_manifest.json").write_text(
         json.dumps(
             {"trials_total": 512, "best_trial_number": 389, "prewall_cutoff_iso": "2026-10-15"}
         ),
+        encoding="utf-8",
+    )
+    # An old summary of the removed Dagster asset can still be there. Nothing reads it any more.
+    (m_dir / "unified_sota_backtest_manifest.json").write_text(
+        json.dumps({"prewall_cutoff_iso": "2026-10-13", "risk_kernel_sha256_match": False}),
         encoding="utf-8",
     )
 
@@ -730,6 +728,9 @@ def test_live_tca_fill_sync_no_status_file_close_cause_and_scoreboard(
     sb = live_perf["unified_performance_scoreboard"]
     assert sb["live"]["rpm_governor_mode"] == "CONSERVATIVE_200"
     assert sb["sim"]["early_mover_trials_total"] == 512
+    # The backtest's own date, not the one of the tuning run.
+    assert sb["sim"]["prewall_cutoff_iso"] == "2026-10-14"
+    assert sb["sim"]["risk_kernel_sha256_match"] is True
 
     wf = build_1000rpm_lossless_workflow_manifest(
         data_root=data_root, manifest_dir=m_dir, live_manifest_dir=live_dir, now_utc=now_dt

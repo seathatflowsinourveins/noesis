@@ -19,7 +19,7 @@ bash scripts/bootstrap_env.sh                      # Linux / WSL2 Noesis-SOTA
 ```
 
 ```bash
-just check           # ruff, ty, deptry, ast-grep, sync_manifest, Z3, MCP smoke, pytest, gitleaks
+just check           # ruff, ty, deptry, import-linter, ast-grep, sync_manifest, Z3, MCP smoke, pytest, gitleaks
 just docs-build      # uv run --no-sync zensical build --clean --strict
 just preflight       # 13-gate workstation/portal/OmniRoute/Orca preflight -> manifest
 just resume          # Reconcile WSL2 systemd + Docker + OmniRoute + preflight post-restart
