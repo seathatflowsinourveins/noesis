@@ -1281,7 +1281,7 @@ upstream = "uv"
 adr = "ADR-0033"
 secondary_upstreams = ["mise", "shellcheck"]
 feature = "Deterministic WSL2/Linux uv + mise virtual environment bootstrap helper"
-why = "Thin 172-LOC wrapper resolving pinned uv==0.13 and mise toolchains for isolated worktrees."
+why = "Uses the uv 0.14 minor pin from mise.toml to sync isolated worktree environments."
 
 [files."scripts/build_decision_quality_and_24x5_preset_manifest.py"]
 how = "integrate"
