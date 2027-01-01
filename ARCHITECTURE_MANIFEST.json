@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "03e26b1d29161f031ee848b96109ce0849d9b2bff31b8848488ae33e3e058790"
+    "corpus_sha256": "3c83ee12a9bb30728ade90ea5cc60f3ea4b347d00dfbc76a218a050bc66b5796"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1835,6 +1835,7 @@
     "tests/test_sizing_calibration.py",
     "tests/test_sota_tracking_and_gh_automation.py",
     "tests/test_sota_upstream_convergence_gate.py",
+    "tests/test_sqlite_ledger_contract.py",
     "tests/test_stage400_ranking_contract_and_scanner_clock.py",
     "tests/test_stage4_drills.py",
     "tests/test_stage_manifest.py",
