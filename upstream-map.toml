@@ -884,7 +884,7 @@ how = "integrate"
 upstream = "nautilus_trader"
 adr = "ADR-0016"
 secondary_upstreams = ["polars", "pandera", "mlflow", "exchange_calendars"]
-feature = "Native NautilusTrader v2 ParquetDataCatalog population (<=2026-10-15), multi-session empirical BacktestEngine execution and unmodified create_tearsheet HTML + MLflow 3 logging"
+feature = "Native NautilusTrader v2 ParquetDataCatalog population (<=2026-10-15), multi-session empirical BacktestNode execution and unmodified create_tearsheet HTML + MLflow 3 logging"
 why = "Populates native NautilusTrader v2 ParquetDataCatalog and generates unmodified official tearsheets with zero hand-written HTML/JS"
 
 [files."scripts/generate_ml4t_and_shap_tearsheets.py"]

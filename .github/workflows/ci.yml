@@ -461,12 +461,18 @@ jobs:
       - name: Sync locked environment
         run: uv sync --frozen --no-progress
 
-      - name: Install Just, Quint and Gitleaks for offline checks
+      - name: Install Just, Quint, Gitleaks and OPA for offline checks
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           version: 2026.12.17
-          install_args: --locked just github:quint-co/quint gitleaks
+          install_args: --locked just github:quint-co/quint gitleaks opa
           cache: false
+
+      # policy-gate.yml tests only the policy of the base branch.
+      - name: Test the live-surface policy of this change
+        run: |
+          opa check --strict policy
+          opa test --fail-on-empty --strict-builtin-errors policy
 
       - name: Inspect AI deterministic safety & clean-harness suite (7/7)
         run: >-

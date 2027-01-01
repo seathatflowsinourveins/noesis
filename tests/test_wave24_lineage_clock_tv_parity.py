@@ -1010,6 +1010,8 @@ def test_confirmed_tv_preset_exact_match_hypothesis_on_both_paths(
                 dry_run=False,
                 farm=farm,
                 data_client=data,
+                expected_preset_sha256=execution._preset_sha256(live_staged),
+                price_limit=Decimal("101"),
             )
     else:
         result = execution.submit_confirmed_tv_preset_paper(
