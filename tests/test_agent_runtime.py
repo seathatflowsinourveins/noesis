@@ -216,7 +216,7 @@ def test_reviewer_roles_are_read_only_by_tool_allowlist() -> None:
 
 @pytest.mark.skipif(shutil.which("opencode") is None, reason="opencode CLI not installed")
 def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
-    """Verify live OpenCode compiles default-deny + read-only allowlist & OmniRoute provider."""
+    """Verify live OpenCode compiles default-deny + read-only allowlist & no custom provider."""
     from scripts.sync_manifest import eval_opencode_effective_permission
 
     opencode_bin = shutil.which("opencode")
@@ -248,18 +248,7 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
     assert "instructions" not in info
     assert "provider" not in info
     assert info.get("model") == {"providerID": "google-ai-plan", "model": "gemini-4-neon"}
-    providers = info.get("providers")
-    assert isinstance(providers, dict) and "omniroute" in providers
-    omni = providers["omniroute"]
-    assert isinstance(omni, dict)
-    assert omni.get("package") == "@opencode/ai/providers/openai-compatible"
-    assert isinstance(omni.get("settings"), dict)
-    assert omni["settings"].get("baseURL") == "http://127.0.0.1:20128/v1"
-    assert isinstance(omni.get("models"), dict)
-    assert "openai/gpt-6.3-astra" in omni["models"]
-    assert not any(
-        str(k).startswith("auto/") or str(k).startswith("combo/") for k in omni["models"]
-    )
+    assert not info.get("providers")
     agents = info.get("agents")
     assert isinstance(agents, dict), f"Missing compiled agents map in opencode debug config: {raw}"
     assert len(agents) == 9
@@ -1183,11 +1172,15 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
     for rel in (".claude/agents", ".codex/agents", ".omp/agents"):
         shutil.copytree(REPO_ROOT / rel, tmp_path / rel)
     shutil.copy2(REPO_ROOT / ".codex" / "config.toml", tmp_path / ".codex" / "config.toml")
-    shutil.copy2(REPO_ROOT / "opencode.json", tmp_path / "opencode.json")
+    opencode_doc = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
+    opencode_doc["providers"] = {"omniroute": {}}
+    opencode_copy = tmp_path / "opencode.json"
+    opencode_copy.write_text(json.dumps(opencode_doc), encoding="utf-8")
     codex_gk = tmp_path / ".codex" / "agents" / "paper-gatekeeper.toml"
     codex_gk.write_text(codex_gk.read_text(encoding="utf-8") + "# hand-edit\n", encoding="utf-8")
     temp_rendered = render_generated_runtime_agent_files(tmp_path)
     assert codex_gk.read_text(encoding="utf-8") != temp_rendered[codex_gk]
+    assert "providers" not in json.loads(temp_rendered[opencode_copy])
 
     skills_lock = json.loads((REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json").read_text(encoding="utf-8"))
     lock_entries = skills_lock["skills"]

@@ -6,11 +6,14 @@ import json
 import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -127,7 +130,7 @@ def test_backtest_node_catalog_streaming_and_fail_closed_prewall(tmp_path: Path)
     assert ts_path.is_file() and ts_path.stat().st_size > 50_000
     assert "nautilus" in ts_path.read_text(encoding="utf-8").lower()
 
-    # Suite entrypoint with use_backtest_node=True also succeeds cleanly.
+    # The suite's entry point also succeeds cleanly.
     suite_ts = tmp_path / "tearsheets" / "suite_node_tearsheet.html"
     suite_rep = run_empirical_backtest_from_catalog(
         cat_dir,
@@ -137,7 +140,6 @@ def test_backtest_node_catalog_streaming_and_fail_closed_prewall(tmp_path: Path)
         tearsheet_paths=(suite_ts,),
         venue_profile="ALPACA_PAPER_1000",
         benchmark_symbols=("SPY", "QQQ", "SOXX"),
-        use_backtest_node=True,
         rth_entry_mode="COLLARED_LIMIT_OTO",
         emulate_oto_stop=True,
         r_lock_preset="breathing_compound",
@@ -154,6 +156,57 @@ def test_backtest_node_catalog_streaming_and_fail_closed_prewall(tmp_path: Path)
             symbols=("NVDA",),
             end_time=post_wall_ns,
         )
+
+
+_BOTH_TIMES = ("ts_event", "ts_init")
+_NS, _US, _MS = (pa.timestamp(unit, tz="UTC") for unit in ("ns", "us", "ms"))
+
+
+@pytest.mark.parametrize(
+    ("late_columns", "year", "stored_as", "int96", "folder"),
+    [
+        pytest.param(_BOTH_TIMES, 2026, (_NS, pa.int64()), False, "", id="integer"),
+        pytest.param(("ts_event",), 2026, (_NS,), False, "", id="only-ts_event"),
+        pytest.param(("ts_init",), 2026, (_NS,), False, "", id="only-ts_init"),
+        pytest.param(_BOTH_TIMES, 2026, (_NS,), False, "", id="nanoseconds"),
+        pytest.param(_BOTH_TIMES, 2026, (_US,), False, "", id="microseconds"),
+        pytest.param(_BOTH_TIMES, 2026, (_MS,), False, "", id="milliseconds"),
+        pytest.param(_BOTH_TIMES, 2600, (_US,), False, "", id="year-2600"),
+        pytest.param(_BOTH_TIMES, 2600, (_US,), True, "", id="year-2600-int96"),
+        # The library replays deeper folders too. "[1]" must not be taken for a pattern.
+        pytest.param(_BOTH_TIMES, 2026, (_NS,), False, "copy[1]", id="one-folder-deeper"),
+    ],
+)
+def test_catalog_backtest_refuses_one_bar_after_the_wall(
+    tmp_path: Path,
+    late_columns: tuple[str, ...],
+    year: int,
+    stored_as: tuple[pa.DataType, ...],
+    int96: bool,
+    folder: str,
+) -> None:
+    """One bar from 16 October 2026 on stops the run, whatever its folder and format."""
+    bars_df = _build_prewall_bars_df().filter(pl.col("symbol") == "NVDA").tail(5)
+    populate_nautilus_parquet_catalog(bars_df, tmp_path, clear_existing=True)
+    rep = eng.run_nautilus_catalog_backtest_node(tmp_path, symbols=("NVDA",))
+    assert rep["per_strategy"]["NVDA"]["bars_processed"] == 5  # 15 October is allowed
+
+    path = next((tmp_path / "data" / "bars").rglob("*.parquet"))
+    table = pq.read_table(path)
+    for name in _BOTH_TIMES:
+        times = table[name].cast(_US).to_pylist()
+        if name in late_columns:
+            times[-1] = datetime(year, 10, 16, tzinfo=UTC)
+        column = pa.array(times, type=_US)
+        for dtype in stored_as:
+            column = column.cast(dtype)
+        table = table.set_column(table.column_names.index(name), name, column)
+    target = path.parents[1] / folder / path.parent.name / path.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, target, use_deprecated_int96_timestamps=int96)
+
+    with pytest.raises(disc.PreWallViolationError):
+        eng.run_nautilus_catalog_backtest_node(tmp_path, symbols=("NVDA",))
 
 
 def test_collared_limit_oto_and_order_emulator_rth_parity() -> None:
@@ -293,6 +346,43 @@ def test_breathing_r_lock_tiers_and_risk_cap_invariant() -> None:
     )
     assert (t1, t2, t3, t4) == (1, 2, 3, 4)
     assert entry < b_t1 < b_t2 < b_t3 < b_t4
+
+
+@pytest.mark.parametrize(
+    ("side", "fills", "stop"),
+    [
+        ("SHORT", ((1, "90.34"), (2, "90.33")), "92.13"),  # was refused
+        ("LONG", ((11, "0.93"), (38, "0.94")), "0.9191"),
+        ("LONG", ((107, "1.37"), (330, "1.38")), "1.36"),
+        ("LONG", ((815, "24.01"), (17, "24.02")), "23.54"),
+    ],
+)
+def test_every_average_price_gets_a_stop_inside_the_cap(
+    side: rk.Side, fills: tuple[tuple[int, str], ...], stop: str
+) -> None:
+    average = sum((n * Decimal(px) for n, px in fills), Decimal()) / sum(n for n, _ in fills)
+    _, price = eng._hard_stop(average, side, eng.SESSION_PROTECTION_24X5["RTH"])
+    assert price == Decimal(stop)
+    # Fractions do not round.
+    assert abs(Fraction(price) / Fraction(average) - 1) <= Fraction(rk.MAX_STOP_LOSS_PCT)
+
+
+def test_a_position_opened_in_two_parts_gets_a_stop(tmp_path: Path) -> None:
+    """A short sale fills 1 share at 90.34 and 2 at 90.33, because its bar has only 4 shares."""
+    t0 = int(datetime(2026, 9, 30, 9, 45, tzinfo=_NY_TZ).timestamp()) * 1_000_000_000
+    frame = pl.DataFrame(
+        {"symbol": "NVDA", "t_ns": [t0 + i * disc.BAR_DURATION_NS for i in range(6)]}
+        | {column: [90.34] * 6 for column in "ohlc"}
+        | {"v": [5e5, 5e5, 4.0, 5e5, 5e5, 5e5]}
+    )
+    populate_nautilus_parquet_catalog(frame, tmp_path)
+    rep = eng.run_nautilus_catalog_backtest_node(
+        tmp_path,
+        signals_by_symbol={"NVDA": {t0 + 2 * disc.BAR_DURATION_NS: -1}},
+        strategy_kwargs={"fixed_qty": 3},
+        rth_entry_mode="MARKET",
+    )
+    assert (rep["open_positions_at_eof"], rep["unprotected_shares_count"]) == (1, 0)
 
 
 def test_hftbacktest_multi_order_risk_adverse_and_prob_queue_sensitivity() -> None:

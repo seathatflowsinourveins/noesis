@@ -63,8 +63,8 @@ OMNIROUTE_FRONTIER_PAID_KEY_MODELS_BY_FAMILY: Final[Mapping[str, tuple[str, ...]
             "openai": ("openai/gpt-6.3-astra",),
             "anthropic": (
                 "anthropic/claude-haiku-5-5",
-                "anthropic/claude-sonnet-5-5",
-                "anthropic/claude-opus-5-5",
+                "anthropic/claude-sonnet-5-6",
+                "anthropic/claude-opus-5-6",
             ),
         }
     )
@@ -88,7 +88,7 @@ GEMINI4_NEON_MIN_OUTPUT_TOKENS: Final[int] = 5120
 GEMINI4_NEON_THINKING_BUDGET_TOKENS: Final[int] = 3072
 GEMINI4_NEON_MIN_NON_THINKING_HEADROOM: Final[int] = 2048
 GEMINI4_CARBON_MIN_OUTPUT_TOKENS: Final[int] = 8192
-CLAUDE_OPUS_55_MIN_OUTPUT_TOKENS: Final[int] = 4096
+CLAUDE_OPUS_56_MIN_OUTPUT_TOKENS: Final[int] = 4096
 DEFAULT_CATALYST_DAILY_BUDGET_USD: Final[Decimal] = Decimal("2.50")
 _UNSET_MAX_TOKENS: Final[object] = object()
 BANKED_API_TRANSPORT_ENV: Final[str] = "BANKED_API_TRANSPORT"
@@ -534,8 +534,8 @@ def resolve_omniroute_model_min_tokens(canonical_model: str) -> int:
         return GEMINI4_NEON_MIN_OUTPUT_TOKENS
     if normalized == "gemini/gemini-4-carbon":
         return GEMINI4_CARBON_MIN_OUTPUT_TOKENS
-    if normalized == "anthropic/claude-opus-5-5":
-        return CLAUDE_OPUS_55_MIN_OUTPUT_TOKENS
+    if normalized == "anthropic/claude-opus-5-6":
+        return CLAUDE_OPUS_56_MIN_OUTPUT_TOKENS
     return OMNIROUTE_MIN_OUTPUT_TOKENS
 
 
@@ -2445,7 +2445,7 @@ __all__ = [
     "BANKED_API_TRANSPORT_ENV",
     "CATALYST_LEGACY_TRANSPORT_MODE",
     "CATALYST_RESEARCH_SYNTHESIS_SCHEMA_VERSION",
-    "CLAUDE_OPUS_55_MIN_OUTPUT_TOKENS",
+    "CLAUDE_OPUS_56_MIN_OUTPUT_TOKENS",
     "CatalystAgentState",
     "CatalystResearchOperator",
     "CatalystResearchProgram",

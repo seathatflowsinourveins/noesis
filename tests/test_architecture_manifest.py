@@ -1013,9 +1013,8 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
     for leg in ("long", "short", "combined"):
         assert {f"leg_{leg}_dsr", f"leg_{leg}_hac_t", f"leg_{leg}_spa_p"} <= set(run.data.metrics)
 
-    # Nothing left the process: XERJ got no write and the DSPy step found the endpoint down.
+    # Nothing left the process: XERJ got no write.
     assert rep["xerj"]["pushed"] is False
-    assert rep["dspy"]["live_reflection"]["status"] == "skipped_offline"
     assert ("GET", health_url) in calls
     assert {method for method, _url in calls} == {"GET"}
 
@@ -1200,7 +1199,7 @@ def test_workstation_lazy_imports_and_thread_bounds_fitness(
     probe = (
         "import json, sys; "
         "import tier0_sota.discovery, tier0_sota.engine, "
-        "tier0_sota.research, tier0_sota.definitions; "
+        "tier0_sota.research, tier0_sota.definitions, scripts.run_compounding_reflection; "
         "heavy = ['lightgbm', 'catboost', 'shap', 'stumpy', 'mlflow', "
         "'skfolio', 'dspy', 'inspect_ai', 'optuna']; "
         "loaded = [m for m in heavy if m in sys.modules]; "

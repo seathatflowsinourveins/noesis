@@ -159,6 +159,8 @@ def _confirmed(
                 live_manifest_dir=root / "live",
                 farm=farm,
                 data_client=quotes,
+                expected_preset_sha256=ex._preset_sha256(payload),
+                price_limit=Decimal("101"),
                 **kwargs,
             )
         else:

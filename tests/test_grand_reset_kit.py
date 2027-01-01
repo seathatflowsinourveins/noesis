@@ -714,6 +714,80 @@ def test_verify_grand_reset_legacy_regex_behavior(tmp_path: Path) -> None:
             assert counts[name] == 1, f"pwsh Select-String failed to match {name}: {counts}"
 
 
+@pytest.mark.parametrize(
+    ("state", "off", "up"),
+    [
+        ("disabled", slice(0, None, 2), slice(0)),
+        ("masked", slice(1, None, 2), slice(0)),
+        ("enabled", slice(0), slice(None)),
+        ("", slice(None), slice(0)),
+    ],
+    ids=["every-other-disabled", "the-others-masked", "all-running", "systemd-does-not-answer"],
+)
+def test_windows_resume_starts_only_enabled_units(
+    tmp_path: Path, state: str, off: slice, up: slice
+) -> None:
+    """``just resume`` on Windows starts what is enabled but down, and nothing else.
+
+    pwsh runs the script's own reconcile block with stand-ins for wsl.exe, docker and systemctl.
+    The last one answers ``state`` for the units in ``off``, reports those in ``up`` as running
+    and writes down every order. It keeps the units of ``systemctl --user`` apart.
+    """
+    pwsh = _resolve_pwsh_exe()
+    if pwsh is None or os.name == "nt":
+        pytest.skip("needs pwsh and a POSIX shell")
+    ps1 = (REPO_ROOT / "scripts" / "preflight_resume.ps1").read_text(encoding="utf-8")
+    lists = ps1[ps1.index("$SystemdUnits = @(") : ps1.index("$CandidateLanes = @(")]
+    block = ps1[ps1.index("if ($Reconcile) {") : ps1.index("# 5. Verify WSL2 systemd")]
+    units, _, timers = (re.findall(r'"(.+)"', part) for part in lists.split("@(")[1:])
+    user = ["user:tier0-marimo-workbench.service", "user:orca-serve.service"]
+    names = [*units, *timers, *user]
+    stand_ins = {
+        # Not a login shell: a profile could put the real programs first on PATH.
+        "wsl.exe": 'until [ "$1" = --exec ]; do shift; done; shift\n'
+        '[ "$1" != bash ] || set -- bash -c "$3"\nexec "$@"\n',
+        "docker": "",
+        "systemctl": 'for unit; do :; done\n[ "$1" != --user ] || { shift; unit=user:$unit; }\n'
+        'case $1 in\nis-enabled) case " $OFF " in *" $unit "*) printf %s "$STATE"; '
+        '[ "$STATE" ] || echo no answer >&2; exit 1 ;; esac; echo enabled ;;\n'
+        'is-active) case " $UP " in *" $unit "*) ;; *) exit 3 ;; esac ;;\n'
+        '*) echo "$1 $unit" >> "$ORDERS" ;;\nesac\n',
+    }
+    for name, body in stand_ins.items():
+        (tmp_path / name).write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        (tmp_path / name).chmod(0o755)
+    orders = tmp_path / "orders"
+    orders.touch()
+    (tmp_path / "resume.ps1").write_text(
+        "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
+        "$Reconcile = $WslCheckOk = $true; $ExpectedWslDistro = 'test'\n"
+        "$ReconcileActions = [Collections.Generic.List[object]]::new()\n"
+        f"function Write-InfoLine {{}}\n{lists}{block}ConvertTo-Json $ReconcileActions[0]\n",
+        encoding="utf-8",
+    )
+    env = {"HOME": str(tmp_path), "PATH": f"{tmp_path}{os.pathsep}{os.defpath}"}
+    env |= {"STATE": state, "OFF": " ".join(names[off]), "UP": " ".join(names[up])}
+    proc = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "resume.ps1")],
+        env={**os.environ, **env, "ORDERS": str(orders)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert orders.read_text(encoding="utf-8").splitlines() == [
+        f"start {name}" for name in names if name not in (*names[off], *names[up])
+    ]
+    record = json.loads(proc.stdout)
+    assert record["ok"] is bool(state), record
+    if state:
+        listed = f"enabled units/timers ensured active ({' '.join(units)}; {' '.join(timers)})"
+        notes = [f"{name.removeprefix('user:')}: {state}, not started" for name in names[off]]
+        assert record["detail"] == "; ".join([listed, *notes])
+    else:
+        assert re.fullmatch("no answer; [^;]+; no answer; [^;]+", record["detail"]), record
+
+
 def test_preflight_resume_kit_scripts_and_playbook() -> None:
     ps1_path = REPO_ROOT / "scripts" / "preflight_resume.ps1"
     sh_path = REPO_ROOT / "scripts" / "preflight_resume.sh"
@@ -2230,16 +2304,11 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
             assert doc.get("features", {}).get("shell_tool") is False
 
     # 2. OpenCode V2 defines the exact same 9 roles with steps, lane denies, default-deny GK,
-    #    native Lane-1 default model, and loopback API-key-only providers.omniroute (zero combos).
+    #    native Lane-1 default model, and no custom provider.
     opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
     assert opencode_cfg.get("plugins") == []
     assert opencode_cfg.get("model") == {"providerID": "google-ai-plan", "model": "gemini-4-neon"}
-    assert (
-        opencode_cfg.get("providers", {}).get("omniroute", {}).get("settings", {}).get("baseURL")
-        == "http://127.0.0.1:20128/v1"
-    )
-    omni_models = opencode_cfg.get("providers", {}).get("omniroute", {}).get("models", {})
-    assert not any(str(k).startswith("auto/") or str(k).startswith("combo/") for k in omni_models)
+    assert "providers" not in opencode_cfg
     assert "plugin" not in opencode_cfg
     assert "provider" not in opencode_cfg
     assert "agent" not in opencode_cfg
@@ -2311,6 +2380,12 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
     )
     with pytest.raises(ValueError, match="paper-gatekeeper"):
         sync_mod._verify_runtime_worker_parity(REPO_ROOT, expected_roles, bash_allow_oc)
+
+    # A provider in the project file would offer models that bypass the first-party logins.
+    with pytest.raises(ValueError, match="custom providers"):
+        sync_mod._verify_runtime_worker_parity(
+            REPO_ROOT, expected_roles, {**opencode_cfg, "providers": {"omniroute": {}}}
+        )
 
     # Strict Claude frontmatter bypass test: removing Bash from disallowedTools while leaving
     # the word 'Bash' in the markdown prose body MUST fail closed.

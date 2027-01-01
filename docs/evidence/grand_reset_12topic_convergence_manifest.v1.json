@@ -290,7 +290,7 @@
       {
         "repo": "cheaper-inference/OmniRoute",
         "status": "active_in_repo_verified",
-        "pinned_in_repo": "v3.8.55 (ADR-0059; in upstream-map.toml only in the liveness contract of scripts/run_multi_runtime_convergence.py)",
+        "pinned_in_repo": "v3.8.55 (ADR-0059; upstream-map.toml names no version since 2026-12-31)",
         "observed_live_tag_2026_12_21": "v3.8.55",
         "commit_sha_prefix_12": "07315b10ac32",
         "spdx": "MIT",
@@ -1097,7 +1097,7 @@
       "topic_id": "T03",
       "slug": "model_pools_gateway_embeddings",
       "canonical_sha256": "443420c0d5da07edec2b62d664eff7e1ccc5cef48dbb594bb7d951cfbb7f0914",
-      "active_in_repo_verified": "cheaper-inference/OmniRoute v3.8.55 (:20128 API-key-only loopback router per ADR-0059 and upstream-map.toml), fnox 1.52.0 + age 1.4.0, grafana 13.4.0 (:13001), native OAuth kept off the gateway by configuration (interactive_oauth_admitted=false), and embeddinggemma-2:740m-q8_0 as the configured default in docker/xerj.toml.",
+      "active_in_repo_verified": "cheaper-inference/OmniRoute v3.8.55 (:20128 API-key-only loopback router per ADR-0059), fnox 1.52.0 + age 1.4.0, grafana 13.4.0 (:13001), native OAuth kept off the gateway by configuration (interactive_oauth_admitted=false), and embeddinggemma-2:740m-q8_0 as the configured default in docker/xerj.toml.",
       "researched_candidates_not_adopted": [
         "maximhq/bifrost transports/v2.9.2",
         "agentgateway/agentgateway v1.8.1",

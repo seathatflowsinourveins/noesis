@@ -526,6 +526,7 @@
         "pschanely/CrossHair (isolated uvx crosshair-tool==0.0.114)",
         "boxed/mutmut (v3.9.0 isolated WSL report-only)",
         "osprey-oss/deptry",
+        "import-linter/import-linter",
         "aquasecurity/trivy (vuln/secret/misconfig + just license-audit fs/rootfs SPDX wired into just security)",
         "anchore/syft",
         "koalaman/shellcheck",

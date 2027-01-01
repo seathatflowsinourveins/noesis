@@ -2279,7 +2279,7 @@ def _collect_persymbol_telemetry(
                 paper_tca_map[str(sym).strip().upper()] = row
 
     # Aggregate TCA parity strata uniquely by (symbol, leg, session_bucket).
-    parity_grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+    parity_grouped: dict[tuple[str, str, str], list[bool]] = {}
     for item in parity_doc.get("strata") or []:
         if not isinstance(item, dict):
             continue
@@ -2288,43 +2288,21 @@ def _collect_persymbol_telemetry(
             continue
         leg = str(item.get("leg") or "COMBINED").strip().upper()
         sess = str(item.get("session_bucket") or "RTH").strip().upper()
-        bucket = parity_grouped.setdefault(
-            (sym, leg, sess),
-            {"notional_sum": 0.0, "slip_num": 0.0, "slip_vals": [], "fill_vals": [], "env": []},
-        )
-        notional = max(0.0, _finite_float(item.get("notional_usd")) or 0.0)
-        slip = _finite_float(item.get("slippage_bps_drift"))
-        fill_d = _finite_float(item.get("fill_rate_drift"))
+        env = parity_grouped.setdefault((sym, leg, sess), [])
         env_v = item.get("parity_within_2x_envelope")
-        if slip is not None:
-            bucket["slip_vals"].append(slip)
-            if notional > 0.0:
-                bucket["notional_sum"] += notional
-                bucket["slip_num"] += slip * notional
-        if fill_d is not None:
-            bucket["fill_vals"].append(fill_d)
         if isinstance(env_v, bool):
-            bucket["env"].append(env_v)
+            env.append(env_v)
 
     tca_parity_rows: list[dict[str, Any]] = []
     parity_syms: set[str] = set()
-    for (sym, leg, sess), b in sorted(parity_grouped.items()):
+    for (sym, leg, sess), env in sorted(parity_grouped.items()):
         parity_syms.add(sym)
-        if b["notional_sum"] > 0.0:
-            slip_val = b["slip_num"] / b["notional_sum"]
-        elif b["slip_vals"]:
-            slip_val = sum(b["slip_vals"]) / len(b["slip_vals"])
-        else:
-            slip_val = 0.0
-        fill_val = sum(b["fill_vals"]) / len(b["fill_vals"]) if b["fill_vals"] else 0.0
-        within_2x = 1.0 if (b["env"] and all(b["env"])) else 0.0
+        within_2x = 1.0 if (env and all(env)) else 0.0
         tca_parity_rows.append(
             {
                 "symbol": sym,
                 "leg": leg,
                 "session_bucket": sess,
-                "slippage_drift_bps": slip_val,
-                "fill_rate_drift": fill_val,
                 "within_2x_envelope": within_2x,
             }
         )
@@ -2669,12 +2647,6 @@ def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], 
     if obs_unprotected > 0.0 or obs_all_protected is False:
         return values, "unprotected", holds_total
     return values, "protected", holds_total
-
-
-def _live_coverage_gauges(manifest: dict[str, Any]) -> dict[str, float]:
-    """Use NaN for unknown observations, including archived missing-manifest defaults."""
-    gauges, _, _ = _live_coverage_metrics(manifest)
-    return gauges
 
 
 # Per-lane keys of the Audit 799 completeness block that are published in the manifests (the
@@ -4806,16 +4778,6 @@ _PERSYMBOL_PAPER_GAUGE_SPECS: tuple[tuple[str, str, str], ...] = (
 
 _PERSYMBOL_TCA_PARITY_SPECS: tuple[tuple[str, str, str], ...] = (
     (
-        "slippage_drift_bps",
-        "tier0_persymbol_tca_slippage_drift_bps",
-        "Sim shadow-replay vs Paper TCA slippage drift (bps)",
-    ),
-    (
-        "fill_rate_drift",
-        "tier0_persymbol_tca_fill_rate_drift",
-        "Sim shadow-replay vs Paper TCA fill-rate drift",
-    ),
-    (
         "within_2x_envelope",
         "tier0_persymbol_tca_within_2x_envelope",
         "Whether symbol/leg/session parity stays within 2x sim envelope (1=yes, 0=no)",
@@ -5435,7 +5397,6 @@ def record_otel_metrics(
     }
 
 
-OTEL_GENAI_SEMCONV_VERSION: str = "0.66b2"
 GENAI_METER_RECEIPT_FILENAME: str = "genai_otel_meter_receipt.v1.json"
 GENAI_METER_RECEIPT_SCHEMA: str = "tier0.genai-otel-meter-receipt.v1"
 GENAI_OTEL_DEDUP_STATE_FILENAME: str = ".genai_otel_emitted_state.v1.json"
@@ -6527,77 +6488,6 @@ def _emit_genai_otel_receipt(
     }
 
 
-def record_genai_otel_metrics(
-    receipt: Any,
-    *,
-    otlp_endpoint: str | None = None,
-    meter_provider: MeterProvider | None = None,
-    now_utc: datetime | None = None,
-    consumer_max_age_seconds: float = DEFAULT_GENAI_RECEIPT_MAX_AGE_SECONDS,
-    expected_source_ids: frozenset[str] = _GENAI_ALLOWED_RECEIPT_SOURCE_IDS,
-    expected_content_sha256: str | None = None,
-    genai_dedup_state_path: Path | None = None,
-) -> dict[str, Any]:
-    """Validate & emit a versioned Item 500 GenAI receipt via the existing OTel/OTLP emitter."""
-    in_memory_reader = InMemoryMetricReader()
-    readers: list[MetricReader] = [in_memory_reader]
-    otlp_exported = False
-    if otlp_endpoint:
-        from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
-
-        readers.append(PeriodicExportingMetricReader(OTLPMetricExporter(endpoint=otlp_endpoint)))
-        otlp_exported = True
-
-    owned_provider = meter_provider is None
-    provider = (
-        meter_provider
-        if meter_provider is not None
-        else MeterProvider(
-            resource=Resource.create(
-                {
-                    "service.name": "tier0-paper-farm",
-                    "service.instance.id": "noesis-paper-farm",
-                    "tier0.paper_only": True,
-                }
-            ),
-            metric_readers=readers,
-        )
-    )
-    try:
-        meter = provider.get_meter("tier0_sota.live.performance", version="1.0.0")
-        summary = _emit_genai_otel_receipt(
-            receipt,
-            meter,
-            now_utc=now_utc,
-            consumer_max_age_seconds=consumer_max_age_seconds,
-            expected_source_ids=expected_source_ids,
-            expected_content_sha256=resolve_expected_genai_content_sha256(expected_content_sha256),
-            dedup_state_path=genai_dedup_state_path,
-            dedup_scope=otlp_endpoint or "default",
-        )
-        recorded_names: list[str] = []
-        point_count = 0
-        if owned_provider:
-            metrics_data = in_memory_reader.get_metrics_data()
-            if metrics_data is not None:
-                for rm in metrics_data.resource_metrics:
-                    for sm in rm.scope_metrics:
-                        for metric in sm.metrics:
-                            recorded_names.append(metric.name)
-                            point_count += len(metric.data.data_points)
-    finally:
-        if owned_provider:
-            provider.shutdown()
-
-    return {
-        "semconv_version": OTEL_GENAI_SEMCONV_VERSION,
-        "otel_metric_names": sorted(set(recorded_names)),
-        "otel_data_points": point_count,
-        "otel_otlp_exported": otlp_exported,
-        **summary,
-    }
-
-
 def _otel_name_from_prom(prom_name: str, prefix_dot: str, prefix_prom: str) -> str:
     return prefix_dot + prom_name.removeprefix(prefix_prom)
 
@@ -7211,7 +7101,6 @@ def build_unified_performance_scoreboard(
         "ibkr_gateway_ready": bool(ibkr_doc.get("ready") is True),
     }
 
-    unified_bt = _read_json_safe(manifest_dir / "unified_sota_backtest_manifest.json")
     sim_cov = _read_json_safe(manifest_dir / "sim_backtest_coverage_manifest.json")
     mtf_play = _read_json_safe(manifest_dir / "prewall_mtf_volume_leverage_playback_study.json")
     em_tune = _read_json_safe(manifest_dir / "early_mover_tuning_manifest.json")
@@ -7233,19 +7122,14 @@ def build_unified_performance_scoreboard(
         else None
     )
     sim_sec = {
-        "present": bool(unified_bt or sim_cov or mtf_play or em_tune or latest_dossier),
+        "present": bool(sim_cov or mtf_play or em_tune or latest_dossier),
         "prewall_cutoff_iso": (
-            unified_bt.get("prewall_cutoff_iso")
+            sim_cov.get("prewall_cutoff_iso")
             or mtf_play.get("prewall_cutoff_iso")
             or em_tune.get("prewall_cutoff_iso")
             or latest_dossier.get("prewall_cutoff_iso")
         ),
-        "unified_backtest_generated_at_utc": unified_bt.get("generated_at_utc"),
-        "risk_kernel_sha256_match": (
-            unified_bt.get("risk_kernel_sha256_match")
-            if unified_bt
-            else sim_cov.get("risk_kernel_sha256_match")
-        ),
+        "risk_kernel_sha256_match": sim_cov.get("risk_kernel_sha256_match"),
         "sim_coverage_present": bool(sim_cov),
         "mtf_playback_present": bool(mtf_play),
         "mtf_playback_generated_at_utc": mtf_play.get("generated_at_utc"),

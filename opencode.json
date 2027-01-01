@@ -569,52 +569,5 @@
       "resource": "*",
       "effect": "deny"
     }
-  ],
-  "providers": {
-    "omniroute": {
-      "name": "OmniRoute Local Router (API-Key-Only Direct Models)",
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": {
-        "encoding": "none",
-        "baseURL": "http://127.0.0.1:20128/v1"
-      },
-      "models": {
-        "openai/gpt-6.3-astra": {
-          "name": "OmniRoute Direct GPT-6.3 Astra (API Key)",
-          "limit": {
-            "context": 200000,
-            "output": 64000
-          }
-        },
-        "anthropic/claude-opus-5-6": {
-          "name": "OmniRoute Direct Claude Opus 5.6 (API Key)",
-          "limit": {
-            "context": 200000,
-            "output": 64000
-          }
-        },
-        "anthropic/claude-sonnet-5-6": {
-          "name": "OmniRoute Direct Claude Sonnet 5.6 (API Key)",
-          "limit": {
-            "context": 200000,
-            "output": 64000
-          }
-        },
-        "anthropic/claude-opus-5-5": {
-          "name": "OmniRoute Direct Claude Opus 5.5 (API Key)",
-          "limit": {
-            "context": 200000,
-            "output": 64000
-          }
-        },
-        "gemini/gemini-4-neon": {
-          "name": "OmniRoute Direct Gemini 4 Neon (API Key)",
-          "limit": {
-            "context": 200000,
-            "output": 64000
-          }
-        }
-      }
-    }
-  }
+  ]
 }
