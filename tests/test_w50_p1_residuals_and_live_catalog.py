@@ -149,7 +149,9 @@ def test_gap_omni_1_opencode_and_sync_manifest_use_live_gemini_prefix_for_20128(
     assert "google/gemini-4-neon" not in omni_models
     assert "gemini/gemini-4-neon" in omni_models
     assert "openai/gpt-6.3-astra" in omni_models
-    assert "anthropic/claude-opus-5-5" in omni_models
+    assert "anthropic/claude-opus-5-6" in omni_models
+    assert "anthropic/claude-sonnet-5-6" in omni_models
+    assert not [m for m in omni_models if m.endswith(("claude-opus-5-5", "claude-sonnet-5-5"))]
 
     sync_models = sync_manifest._OPENCODE_DEFAULT_PROVIDERS["omniroute"]["models"]
     assert sync_models == omni_models
