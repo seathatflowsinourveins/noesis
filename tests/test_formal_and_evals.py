@@ -394,9 +394,14 @@ def test_dspy_reflection_module_and_dagster_definitions(
     ]
 
 
-def test_compounding_reflection_offline_tmp_path(tmp_path: Path) -> None:
+def test_compounding_reflection_offline_tmp_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from scripts.run_compounding_reflection import run_compounding_reflection
 
+    # The run needs no DSPy: `import dspy` fails from here on.
+    for name in ("dspy", "evals.dspy_self_reflect"):
+        monkeypatch.setitem(sys.modules, name, None)
     rep = run_compounding_reflection(offline=True, manifest_dir=tmp_path)
     manifest_file = tmp_path / "compounding_self_reflection_manifest.json"
     assert manifest_file.is_file()
@@ -406,7 +411,7 @@ def test_compounding_reflection_offline_tmp_path(tmp_path: Path) -> None:
     assert len(rep["optuna"]["profiles"]) == 3
     assert rep["inspect"]["samples_count"] == 7
     assert rep["inspect"]["accuracy"] == 1.0
-    assert rep["dspy"]["ok"] is True
+    assert "dspy" not in rep
 
 
 def test_discovery_env_parameterization() -> None:
@@ -496,8 +501,6 @@ def test_compounding_reflection_cross_leg_empirical_pbo_and_no_hardcoded_pbo(
     assert skf["oos_strictly_out_of_sample"] is True
     assert skf["in_sample_observations"] >= 3 and skf["oos_observations"] >= 2
     assert isinstance(skf["oos_mean_bps"], float)
-    assert rep["dspy"]["live_reflection"]["executed_live"] is False
-    assert rep["dspy"]["live_reflection"]["metric_score"] is None
 
     # Second run on the same optuna.db must carry cumulative n_trials_total >= 6 (no undercounting).
     rep2 = run_compounding_reflection(offline=True, mode="offline", manifest_dir=tmp_path)
