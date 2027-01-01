@@ -24,7 +24,7 @@ from tier0_sota.engine import run_nautilus_signal_backtest
 from tier0_sota.live.tca_parity import (
     TCA_PARITY_MANIFEST_FILENAME,
     TCA_PARITY_MANIFEST_SCHEMA,
-    TcaParityReconciliationManifestV1,
+    TcaParityReconciliationManifestV2,
     normalize_leg_side,
     normalize_order_type,
     normalize_session_bucket,
@@ -95,6 +95,7 @@ def test_tca_parity_holds_measured_cost_and_no_simulated_fills(
     _seed_lane_duckdb(tmp_path / "paper_lane_pa1.duckdb", rows)
 
     rep = run_tca_parity_reconciliation(manifests_dir=tmp_path)
+    assert rep["schema_version"] == "tier0.tca-parity-reconciliation-manifest.v2"
 
     measured = {
         "paper_fills_count": 10,
@@ -124,6 +125,15 @@ def test_tca_parity_holds_measured_cost_and_no_simulated_fills(
     assert report.keys() == ledger.keys()
     assert (report["source"], report["paper_markout_60s_bps"]) == ("TCA_PARITY", None)
     assert (ledger["source"], ledger["paper_markout_60s_bps"]) == ("DUCKDB_PA1", 10.0)
+
+
+def test_tca_parity_refuses_a_negative_assumed_cost(tmp_path: Path) -> None:
+    fill = {"symbol": "NVDA", "implementation_shortfall_bps": 5.0, "arrival_price": 120.0}
+    with pytest.raises(ValueError, match="sim_cost_bps_1x must be >= 0"):
+        run_tca_parity_reconciliation(
+            tmp_path, sim_cost_bps_1x=Decimal("-1"), fills_override=[fill]
+        )
+    assert not list(tmp_path.iterdir())
 
 
 def test_tca_parity_stratified_reconciliation(tmp_path: Path) -> None:
@@ -233,7 +243,7 @@ def test_tca_parity_stratified_reconciliation(tmp_path: Path) -> None:
 
     # Validate strict Pydantic v2 contract on persisted JSON.
     disk_doc = json.loads(out_file.read_text(encoding="utf-8"))
-    validated = TcaParityReconciliationManifestV1.model_validate(disk_doc)
+    validated = TcaParityReconciliationManifestV2.model_validate(disk_doc)
     assert validated.schema_version == TCA_PARITY_MANIFEST_SCHEMA
     assert validated.paper_only is True and validated.live_execution_enabled is False
     assert validated.observational_postwall_only is True
@@ -483,7 +493,7 @@ def test_tca_parity_reconciliation_postwall_nov_2026_fills(tmp_path: Path) -> No
     assert out_file.is_file()
 
     disk_doc = json.loads(out_file.read_text(encoding="utf-8"))
-    validated = TcaParityReconciliationManifestV1.model_validate(disk_doc)
+    validated = TcaParityReconciliationManifestV2.model_validate(disk_doc)
     assert disk_doc["observational_postwall_only"] is True
     assert payload["observational_postwall_only"] is True
     assert validated.observational_postwall_only is True

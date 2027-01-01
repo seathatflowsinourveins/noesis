@@ -6014,7 +6014,13 @@ def persymbol_unified_scorecard(
     from_parquet = _query_unified_summary_parquet(sym_f, scope_f)
     if from_parquet is not None:
         # Materialized observer columns may outlive their source. Refresh all of them.
-        cached = ("tv_staged_tickets_count", "tv_staged_presets_count")
+        cached = (
+            "tv_staged_tickets_count",
+            "tv_staged_presets_count",
+            # Only a file from before the replay of the paper fills was removed has these two.
+            "tca_parity_slippage_drift_bps",
+            "tca_parity_fill_rate_drift",
+        )
         from_parquet["columnDefs"] = [
             col for col in from_parquet["columnDefs"] if col["field"] not in cached
         ] + [

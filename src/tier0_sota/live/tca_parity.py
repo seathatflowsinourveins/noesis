@@ -32,7 +32,7 @@ from tier0_sota.live.paper_farm import open_bounded_duckdb
 if TYPE_CHECKING:
     from alpaca.trading.models import BaseActivity
 
-TCA_PARITY_MANIFEST_SCHEMA: Final[str] = "tier0.tca-parity-reconciliation-manifest.v1"
+TCA_PARITY_MANIFEST_SCHEMA: Final[str] = "tier0.tca-parity-reconciliation-manifest.v2"
 TCA_PARITY_MANIFEST_FILENAME: Final[str] = "tca_parity_reconciliation_manifest.json"
 
 SessionBucket = Literal["PRE", "RTH", "AFTER", "OVN"]
@@ -56,7 +56,7 @@ _SESSION_SLIPPAGE_MULT: Final[dict[SessionBucket, float]] = {
 }
 
 
-class TcaParityStratumV1(BaseModel):
+class TcaParityStratumV2(BaseModel):
     """Measured cost of the paper fills of one symbol, session, order type and leg."""
 
     model_config = ConfigDict(extra="forbid")
@@ -73,7 +73,7 @@ class TcaParityStratumV1(BaseModel):
     parity_within_2x_envelope: bool
 
 
-class FillModelCalibrationRecommendationV1(BaseModel):
+class FillModelCalibrationRecommendationV2(BaseModel):
     """Closed-loop calibrated cost, BE+fee floor and entry collar recommendations."""
 
     model_config = ConfigDict(extra="forbid")
@@ -85,12 +85,12 @@ class FillModelCalibrationRecommendationV1(BaseModel):
     envelope_2x_limit_bps: float = Field(gt=0.0)
 
 
-class TcaParityReconciliationManifestV1(BaseModel):
+class TcaParityReconciliationManifestV2(BaseModel):
     """Auditable TCA parity manifest contract: measured paper cost against the assumed cost."""
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["tier0.tca-parity-reconciliation-manifest.v1"] = (
+    schema_version: Literal["tier0.tca-parity-reconciliation-manifest.v2"] = (
         TCA_PARITY_MANIFEST_SCHEMA
     )
     compounding_run_id: str = Field(min_length=8)
@@ -114,10 +114,10 @@ class TcaParityReconciliationManifestV1(BaseModel):
     sim_baseline_cost_bps_2x: float
     parity_within_2x_envelope: bool
     calibration_manifest_synced: bool = False
-    strata: list[TcaParityStratumV1] = Field(default_factory=list)
+    strata: list[TcaParityStratumV2] = Field(default_factory=list)
     by_session_bucket: dict[str, dict[str, Any]] = Field(default_factory=dict)
     by_leg: dict[str, dict[str, Any]] = Field(default_factory=dict)
-    recommendations: FillModelCalibrationRecommendationV1
+    recommendations: FillModelCalibrationRecommendationV2
     manifest_path: str | None = None
 
 
@@ -884,6 +884,8 @@ def run_tca_parity_reconciliation(
     sync_calibration_manifest: bool = True,
 ) -> dict[str, Any]:
     """Compare the measured cost of the paper fills with the cost that the backtests assume."""
+    if sim_cost_bps_1x < 0:
+        raise ValueError(f"sim_cost_bps_1x must be >= 0, got {sim_cost_bps_1x!r}")
     run_id = compounding_run_id or str(uuid.uuid4())
     if fills_override is not None:
         override_rows = [dict(r) for r in fills_override]
@@ -961,7 +963,7 @@ def run_tca_parity_reconciliation(
         )
         grouped[key].append(item)
 
-    strata: list[TcaParityStratumV1] = []
+    strata: list[TcaParityStratumV2] = []
     for (sym, sess, otype, leg), rows in sorted(grouped.items()):
         uniq_orders = {r["order_id"] for r in rows}
         tot_ord_qty = sum(r["order_qty"] for r in rows)
@@ -978,7 +980,7 @@ def run_tca_parity_reconciliation(
         within_2x = (adverse_exec <= sim_base_2x) and (not mk60_rows or mean_mk60 >= -sim_base_2x)
 
         strata.append(
-            TcaParityStratumV1(
+            TcaParityStratumV2(
                 symbol=sym,
                 session_bucket=sess,
                 order_type=otype,
@@ -1107,7 +1109,7 @@ def run_tca_parity_reconciliation(
     rec_2x = round(2.0 * rec_1x, 2)
     rec_collar_bps = round(max(5.0, min(25.0, rec_1x * 1.25)), 2)
 
-    recommendations = FillModelCalibrationRecommendationV1(
+    recommendations = FillModelCalibrationRecommendationV2(
         recommended_cost_bps_1x=rec_1x,
         recommended_cost_bps_2x=rec_2x,
         recommended_be_plus_fee_bps_by_session=be_fee_by_session,
@@ -1134,7 +1136,7 @@ def run_tca_parity_reconciliation(
         calibration_synced = True
 
     out_path = manifests_dir / TCA_PARITY_MANIFEST_FILENAME
-    manifest = TcaParityReconciliationManifestV1(
+    manifest = TcaParityReconciliationManifestV2(
         compounding_run_id=run_id,
         generated_at_utc=datetime.now(UTC).isoformat(),
         paper_only=True,

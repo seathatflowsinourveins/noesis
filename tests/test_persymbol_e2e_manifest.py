@@ -1280,6 +1280,7 @@ def test_persymbol_4lane_unified_summary_provenance_and_tca_parity(
                         "leg": "LONG",
                         "session_bucket": "RTH",
                         "notional_usd": 13000.0,
+                        "fill_rate_drift": 0.9,  # only a report of version 1 has this
                         "parity_within_2x_envelope": True,
                     }
                 ]

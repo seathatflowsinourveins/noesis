@@ -415,7 +415,7 @@ def test_nonstop_loop_stage4_calls_tca_sync_and_feedback_policy_summary(
     def _fake_tca_parity(**kw: Any) -> dict[str, Any]:
         calls["tca_parity_kwargs"] = kw
         doc = {
-            "schema_version": "tier0.tca-parity-reconciliation-manifest.v1",
+            "schema_version": "tier0.tca-parity-reconciliation-manifest.v2",
             "generated_at_utc": "2026-11-30T22:00:00+00:00",
             "parity_within_2x_envelope": True,
             "total_paper_fills": 42,

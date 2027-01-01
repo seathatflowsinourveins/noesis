@@ -3647,15 +3647,24 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
 
         patch.setattr(page, "TV_PACK_DIR", pack_dir)
         patch.setattr(page, "_raw_telemetry", lambda: ({}, {}))
-        stale = {"symbol": "NVDA", "tv_staged_tickets_count": 8, "tv_staged_presets_count": 9}
+        stale = {
+            "symbol": "NVDA",
+            "tv_staged_tickets_count": 8,
+            "tv_staged_presets_count": 9,
+            "tca_parity_slippage_drift_bps": -1.87,
+            "tca_parity_fill_rate_drift": 0.9,
+        }
+        columns = [{"field": name, "headerName": name} for name in stale]
         patch.setattr(
             page,
             "_query_unified_summary_parquet",
-            lambda *_: {"columnDefs": [], "rowData": [stale]},
+            lambda *_: {"columnDefs": columns, "rowData": [dict(stale)]},
         )
-        row = page.persymbol_unified_scorecard()["rowData"][0]
+        card = page.persymbol_unified_scorecard()
+        row = card["rowData"][0]
         assert row["tv_staged"] is None and row["tv_reason"]
-        assert "tv_staged_tickets_count" not in row and "tv_staged_presets_count" not in row
+        shown = row.keys() | {column["field"] for column in card["columnDefs"]}
+        assert shown & stale.keys() == {"symbol"}
 
     snapshot = paper_farm_performance_snapshot()
     assert isinstance(snapshot, dict)

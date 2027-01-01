@@ -49,6 +49,7 @@ from tier0_sota.live.scanner import (  # noqa: E402
     _calibration_cutoff_fields,
     _validate_strict_fit_manifest,
 )
+from tier0_sota.live.tca_parity import TcaParityStratumV2  # noqa: E402
 from tier0_sota.provenance import (  # noqa: E402
     SplitConfigV1,
     build_provenance_bundle,
@@ -1493,7 +1494,9 @@ def load_per_symbol_tca_parity(
         sym = str(item.get("symbol") or "").strip().upper()
         if not sym or is_crypto_symbol(sym):
             continue
-        strata_by_sym.setdefault(sym, []).append(dict(item))
+        # An older report also holds numbers of a simulation that no longer exists.
+        kept = {key: item[key] for key in TcaParityStratumV2.model_fields if key in item}
+        strata_by_sym.setdefault(sym, []).append(kept)
 
     out: dict[str, dict[str, Any]] = {}
     for sym in sorted(set(postwall_tca) | set(strata_by_sym)):
