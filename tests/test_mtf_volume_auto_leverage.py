@@ -436,15 +436,19 @@ def test_an_unknown_spread_gets_no_leverage(
         "ignition_1r_hit_rate": 0.64,
         "ignition_stop_survival_rate": 0.88,
         "research_conviction_score": 90.0,
+        "spread_bps_est": 6.0,  # worked out from past volume, not from a quote
     }
     (hint,), _, _ = scanner.compute_first_hint_unusual_volume_movers(
         [row], historical_edge_by_symbol={"NVDA": edge}
     )
     assert hint["recommended_auto_leverage_tier"] == tier
     assert tickets._extract_m4_early_mover_fields(hint)["max_permitted_leverage"] == leverage
-    paper = pf.build_opportunity_from_mover_row(row | edge, side="LONG")
-    assert paper is not None
-    assert paper.leverage_tier == tier
+    assert hint["historical_context"]["spread_bps_est"] == 6.0
+    # The paper side reads the same card, and also rows that come without a history.
+    for paper_row in (hint, row | edge | {"side": "LONG"}):
+        paper = pf.build_opportunity_from_mover_row(paper_row)
+        assert paper is not None
+        assert paper.leverage_tier == tier
 
 
 @pytest.mark.parametrize(
