@@ -214,6 +214,7 @@ def test_lake_rescores_after_another_study_appends(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from scripts import run_compounding_reflection as rcr
+    from scripts.run_h111_prewall_study import read_prior_ledger_cumulative_k
 
     ledger = tmp_path / prov.DEFAULT_TRIAL_LEDGER_FILENAME
     ledger.write_bytes(b'{"K_counted_at_freeze":100}\n')
@@ -231,6 +232,7 @@ def test_lake_rescores_after_another_study_appends(
     monkeypatch.setattr(rcr, "append_trial_ledger_entry", race)
     report = rcr.run_compounding_reflection(manifest_dir=tmp_path)
     assert prov.read_trial_ledger_cumulative_k(ledger) == 106
+    assert read_prior_ledger_cumulative_k(ledger, 103) == 106
     assert report["trial_ledger"]["initial_cumulative_k"] == 100
     assert report["trial_ledger"]["prior_cumulative_k"] == 103
     assert report["trial_ledger"]["cumulative_trials_total"] == 106
