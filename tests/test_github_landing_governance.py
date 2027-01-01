@@ -2715,6 +2715,35 @@ def test_lock_proof_catches_downgrades_and_matches_ci(tmp_path: Path) -> None:
         assert "cannot read nonexistent-base-ref:uv.lock" in res.stderr
 
 
+def test_monitoring_files_are_checked_in_their_pinned_images() -> None:
+    """ADR-0032 §4: each program loads our mounted file, not the default file in its image."""
+    compose = yaml.safe_load((REPO_ROOT / "docker" / "compose.sota.yml").read_text("utf-8"))
+    pr_job = _load_workflows()["ci.yml"]["jobs"]["pr-lock-and-compose-proof"]
+    run = "docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull"
+    script = ""
+    for service, source, check in (
+        ("telemetry-exporter", "otel-collector-config.yaml", "{} validate --config={}"),
+        ("loki", "loki-config.yaml", "{} -config.file={} -verify-config"),
+        ("prometheus", "prometheus.yml", "--entrypoint promtool {} check config {}"),
+        ("alertmanager", "alertmanager.yml", "--entrypoint amtool {} check-config {}"),
+    ):
+        mounts = compose["services"][service]["volumes"]
+        (path,) = [m.split(":")[1] for m in mounts if m.startswith(f"./{source}:")]
+        script += f"{run} {check.format(service, path)}\n"
+    # Compare the whole script: a command that is commented out or only echoed checks nothing.
+    (step,) = [s for s in pr_job["steps"] if "telemetry-exporter" in str(s.get("run", ""))]
+    assert step["run"] == script
+
+    # The recipe takes the collector image from Compose too: its own copy once lagged behind (#684).
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    audit_body = _extract_just_os_recipe(just_text, "docker-audit", "unix")
+    assert "config --images telemetry-exporter" in audit_body
+    assert "otel/opentelemetry-collector-contrib:" not in audit_body
+    mount = '"${PWD}/docker/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro"'
+    validate = '"$otel_image" validate --config=/etc/otelcol-contrib/config.yaml'
+    assert f"docker run --rm -v {mount} {validate}" in audit_body.splitlines()
+
+
 def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     """ADR-0032 §4: docker-proof refuses :latest; prod-sync enforces main/clean/risk/ports."""
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")

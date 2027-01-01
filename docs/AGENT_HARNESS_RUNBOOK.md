@@ -22,9 +22,9 @@ Every future session, worktree, and peer runtime operates on **five consolidated
 
 ### Model tiering (Claude Code)
 
-- In `.claude/settings.json`, `CLAUDE_CODE_SUBAGENT_MODEL=opus` defaults unassigned subagents, teammates and workflow agents to Opus 5.5. The user chooses the main session’s model. Codex, Antigravity and other runtimes use their own settings.
+- In `.claude/settings.json`, `CLAUDE_CODE_SUBAGENT_MODEL=opus` defaults unassigned subagents, teammates and workflow agents to Opus 5.6. The user chooses the main session’s model. Codex, Antigravity and other runtimes use their own settings.
 - Leave `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` unset. Claude Code takes the first available model from the call’s `model`, the role definition’s `model`, `CLAUDE_CODE_SUBAGENT_MODEL`, then the main conversation (the parent for a nested agent). Built-in Explore and Plan retain their models.
-- Prefer role agents with explicit tiers. Use Opus 5.5 as the workhorse, Sonnet for routine or batched work, and Haiku for mechanical work. Set `model` to `fable` on the Agent or workflow `agent()` call only for stages requiring the highest quality.
+- Prefer role agents with explicit tiers. Use Opus 5.6 as the workhorse, Sonnet for routine or batched work, and Haiku for mechanical work. Set `model` to `fable` on the Agent or workflow `agent()` call only for stages requiring the highest quality.
 
 ---
 
@@ -103,7 +103,7 @@ just security                                  # gitleaks, zizmor --offline, tri
 just license-audit                             # trivy fs --license-full + trivy rootfs (only LGPL-3.0-only ignored per ADR-0016)
 just preflight                                 # 13/13 workstation & 15/15 baseline (+3 extended = 18) portal preflight
 just reflect                                   # Dual-Flywheel Optuna/Inspect/DSPy/MLflow compounding reflection loop
-just convergence-audit                         # tracked multi-runtime parity & OmniRoute combo audit (replaces off-repo Bash loop)
+just convergence-audit                         # tracked multi-runtime parity, egress & drift audit (replaces off-repo Bash loop)
 just prod-sync                                 # fast-forward main and refresh changed display services after release approval
 just pr-governance-audit                       # live GitHub protect-main ruleset & repo merge-settings parity check
 just pr-ship "<title>" ["<body>"]              # fail-closed gh CLI PR create/reuse + auto-merge + CI watch (links Orca worktree if active)

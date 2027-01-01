@@ -52,7 +52,7 @@ bash scripts/grand_reset/clean_legacy_hooks.sh --dry-run  # Cross-OS macOS/WSL2 
 
 ## 2. Review and paid evaluation access
 
-Run reviews through Orca using native account sign-in. Keep API keys out of the interactive CLI environment. The local Claude review recipes pin Claude Opus 5.5.
+Run reviews through Orca using native account sign-in. Keep API keys out of the interactive CLI environment. The local Claude review recipes pin Claude Opus 5.6.
 
 Paid evaluations require Google credits, a pool ledger reservation and an item 500 receipt before the call. See [API bank runbook](API_BANK_RUNBOOK.md) for the admission rules.
 

@@ -2717,3 +2717,27 @@ tests:
         exp_samples:
           - labels: 'tier0:genai_codex_e2e_p95_ms{model="m_ok"}'
             value: 9.75
+
+  # On Linux the memory states overlap: used and cached add up to more than 1 here,
+  # so a rule that divides by the sum of the states stays silent.
+  - name: workstation memory alert is quiet at 84 percent and fires at 86 percent
+    interval: 30s
+    input_series:
+      - series: 'system_memory_utilization_ratio{job="tier0_sota_telemetry",state="used"}'
+        values: '0.84+0x40 0.86+0x40'
+      - series: 'system_memory_utilization_ratio{job="tier0_sota_telemetry",state="cached"}'
+        values: '0.2+0x80'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: Tier0WorkstationHighMemoryUsed
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: Tier0WorkstationHighMemoryUsed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 WSL2 workstation used memory exceeded 85% for 10m"
+              description: "Sustained WSL2 RAM usage exceeded 85% of host capacity via OTel host_metrics."

@@ -829,7 +829,7 @@ def test_reflection_uses_one_frontier_default_and_preserves_overrides() -> None:
 
     result = run_catalyst_dspy_reflection("filing")
     assert result["models_requested"] == ("openai/gpt-6.3-astra",)
-    frontier_override = ("gemini/gemini-4-neon", "anthropic/claude-opus-5-5")
+    frontier_override = ("gemini/gemini-4-neon", "anthropic/claude-opus-5-6")
     over = run_catalyst_dspy_reflection("filing", models=frontier_override)
     assert over["models_requested"] == frontier_override
     assert over["max_tokens"] == 5120

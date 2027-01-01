@@ -1909,7 +1909,7 @@ def _run_parity(tmp_path: Path, **kw: Any) -> dict[str, Any]:
     from tier0_sota.live import tca_parity
 
     return tca_parity.run_tca_parity_reconciliation(
-        tmp_path, enable_default_sim_modules=False, compounding_run_id="audit-799-null-is", **kw
+        tmp_path, compounding_run_id="audit-799-null-is", **kw
     )
 
 
