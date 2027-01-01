@@ -91,6 +91,7 @@ def test_item1220_tracked_files_exist_and_risk_sha_intact() -> None:
     ):
         assert path.is_file(), f"Missing Item 1220 SSOT file: {path}"
         assert b"\r" not in path.read_bytes(), f"CRLF forbidden in {path}"
+    assert "alpaca-sota-mcp" not in PROFILE_D_SH.read_text(encoding="utf-8")
 
     # systemd reads every .conf file in these folders and the last one wins.
     known = {ORCA_ENV_DROPIN, ORCA_LOOPBACK_DROPIN, SYSTEM_SLICE_DROPIN, USER_NOFILE_DROPIN}
@@ -219,6 +220,8 @@ def test_wsl_bootstrap_and_sitecustomize_align_to_12_threads_multi_mode(tmp_path
     """01_wsl_bootstrap.sh and bootstrap_env.{sh,ps1} align primary multi pools to 12 threads."""
     wsl_sh = WSL_BOOTSTRAP_SH.read_text(encoding="utf-8")
     (env_d,) = re.findall(r'(?ms)^cat >"\$ENV_D_TMP" <<EOF\n(.*?\n)EOF$', wsl_sh)
+    # systemd skips any other line here, also a section header, and the last assignment wins.
+    assert re.fullmatch(r"(#.*\n|[A-Z][A-Z0-9_]*=\S+\n)+", env_d)
     written = _settings("[Service]\n" + re.sub("(?m)^(?=[A-Z])", "Environment=", env_d))
     for token in (
         "TIER0_COMPUTE_MODE=multi",
@@ -306,7 +309,6 @@ def test_wsl_bootstrap_and_sitecustomize_align_to_12_threads_multi_mode(tmp_path
 @pytest.mark.skipif(shutil.which("bash") is None or os.name == "nt", reason="Unix bash required")
 def test_profile_d_runtime_script_multi_burst_clamping_and_tmpdir(tmp_path: Path) -> None:
     """99-tier0-sota-runtime.sh enforces 12T multi, burst, cap preservation, ext4 TMPDIR, POSIX."""
-    assert "alpaca-sota-mcp" not in PROFILE_D_SH.read_text(encoding="utf-8")
     bash_bin = shutil.which("bash")
     sh_bin = shutil.which("sh")
     assert bash_bin is not None
