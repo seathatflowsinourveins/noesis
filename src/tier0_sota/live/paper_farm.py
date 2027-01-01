@@ -6161,12 +6161,10 @@ def build_opportunity_from_mover_row(
     raw_mtf = row.get("mtf_summary")
     mtf_sum: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
 
-    spread_d = (
-        _first_optional_decimal(row, "spread_bps")
-        or _first_optional_decimal(hist_ctx, "spread_bps_est")
-        or Decimal("5.0")
-    )
-    spread_d = max(_DEC_ZERO, spread_d)
+    quoted = _first_optional_decimal(row, "spread_bps")
+    spread_d = quoted or _first_optional_decimal(hist_ctx, "spread_bps_est") or Decimal("5.0")
+    # Unknown is not enough for leverage (ADR-0039), and an estimate from past volume is no quote.
+    spread_d = Decimal("999") if quoted is None else max(_DEC_ZERO, spread_d)
 
     dvol_d = (
         _first_optional_decimal(row, "dollar_vol", "dollar_vol_usd")
