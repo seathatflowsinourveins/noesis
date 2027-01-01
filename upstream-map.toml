@@ -1090,15 +1090,6 @@ secondary_upstreams = ["prometheus-client"]
 feature = "Atomic versioned GenAI OTel meter receipt producer read by paper-farm performance telemetry"
 why = "Thin 535-LOC off-hot-path bridge emitting OTel gen_ai.* attributes (opentelemetry-sdk==1.46.2, prometheus-client==0.27.0) into genai_otel_meter_receipt.v1.json."
 
-[files."evals/jev_decision_engine.py"]
-how = "integrate"
-upstream = "mapie"
-adr = "ADR-0056"
-secondary_upstreams = ["pydantic", "numpy"]
-disposition = "frozen_self_invention_debt"
-feature = "Frozen JEV engine with MAPIE split-conformal reporting and sealed Decimal receipts"
-why = "MAPIE 1.6.0 supplies absolute scores, corrected regression quantiles and interval bounds. SplitConformalRegressor confirms eligible samples. JEV retains Decimal precision, PIT checks and v1 receipt attestations."
-
 [files."evals/lane_upstream_wiring/verify_lane_wiring.py"]
 how = "integrate"
 upstream = "pyyaml"
@@ -1672,20 +1663,12 @@ feature = "Display-only TradingView operator CLI (macOS/WSL2/Linux) for Pine v6 
 why = "Delegates ticket validation and local display contracts to tier0_sota.tv.tickets and Pydantic (zero CDP, semi_auto_confirmed=false)."
 
 [self_invention_debt_register]
-ratchet_cap = 5
+ratchet_cap = 4
 policy = "ratchet_only_delete_to_add"
 primary_upstream_replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo"]
 e3_verified_primary_target = "alibaba/open-code-review@v1.14.11 (3e206f47fdebbd38ad1e71b674eb3ba103e53764, Apache-2.0)"
 dropped_pilot_target_note = "Wave 136 PR-5 dropped laude-institute/rev-engine (37 stars, 0 releases) in favor of alibaba/open-code-review (59.8k stars, Apache-2.0)."
-note = "Ratchet-only freeze of 5 remaining legacy custom runners (line counts only in max_loc) scheduled for Delete-to-Add retirement into verified OSI upstreams. Count, ratchet_cap, and per-runner max_loc ceilings may only decrease, never increase, and no new unmapped runner may be admitted."
-
-[[self_invention_debt_register.runners]]
-path = "evals/jev_decision_engine.py"
-adr = "ADR-0056"
-status = "frozen_delete_to_add"
-max_loc = 6084
-replacement_targets = ["mapie", "inspect-ai", "pydantic"]
-retirement_plan = "Freeze at max_loc (zero growth) after MAPIE delegation. Retire remaining prior-shift, serialization, audit and card logic into scikit-learn, native inspect-ai tasks, evals/advisory_contract.py and src/tier0_sota/paper_jev_shadow_advisor.py."
+note = "Ratchet-only freeze of 4 remaining legacy custom runners (line counts only in max_loc) scheduled for Delete-to-Add retirement into verified OSI upstreams. Count, ratchet_cap, and per-runner max_loc ceilings may only decrease, never increase, and no new unmapped runner may be admitted."
 
 [[self_invention_debt_register.runners]]
 path = "evals/pr_review_eval_v2/ast_diff_context.py"
@@ -1758,6 +1741,16 @@ retired_date = "2026-12-31"
 retired_loc = 2164
 replacement_targets = ["dagster", "pydantic", "cheaper-inference/OmniRoute"]
 retirement_note = "Deleted without the planned schema loader: no job, recipe, workflow or unit ever called the planner or its catalog. The EDGAR job reserves each paid call in evals/banked_api_pool_ledger.py. Last version: commit 0a263283; ratcheted ratchet_cap 6 -> 5."
+
+[[self_invention_debt_register.retired_runners]]
+path = "evals/jev_decision_engine.py"
+adr = "ADR-0056"
+status = "retired_deleted"
+retired_from_lane = "eval_and_durable_agent"
+retired_date = "2026-12-31"
+retired_loc = 6084
+replacement_targets = ["mapie", "inspect-ai", "pydantic"]
+retirement_note = "Deleted without the planned migration: no job, recipe, workflow or unit ever called the engine. src/tier0_sota/paper_jev_shadow_advisor.py keeps the prior shift. ADR-0056 lists the controls that no longer have code. Last version: commit 0a263283; ratcheted ratchet_cap 5 -> 4."
 
 [official_upstream_org_audit]
 verified_date = "2026-11-27"
