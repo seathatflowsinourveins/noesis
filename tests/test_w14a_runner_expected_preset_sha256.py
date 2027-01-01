@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sys
+from decimal import Decimal
 from functools import partial
 from inspect import signature
 from pathlib import Path
@@ -22,6 +23,7 @@ pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 PAPER = "--confirm-tv-alert"
 LIVE = "--confirm-tv-alert-live"
 DIGEST = "--expected-preset-sha256"
+PRICE = "--price-limit"
 
 
 @pytest.mark.parametrize(
@@ -57,11 +59,11 @@ def test_confirm_forwards_digest_verbatim(
     ],
     ids=lambda mode: mode[0],
 )
-@pytest.mark.parametrize("digest", ["ab" * 32, ""])
+@pytest.mark.parametrize(("option", "value"), [(DIGEST, "ab" * 32), (DIGEST, ""), (PRICE, "140")])
 def test_non_tv_mode_rejects_digest_before_setup(
-    monkeypatch: pytest.MonkeyPatch, mode: tuple[str, ...], digest: str
+    monkeypatch: pytest.MonkeyPatch, mode: tuple[str, ...], option: str, value: str
 ) -> None:
-    monkeypatch.setattr(sys, "argv", ["runner", *mode, DIGEST, digest])
+    monkeypatch.setattr(sys, "argv", ["runner", *mode, option, value])
     forbidden = Mock(side_effect=AssertionError("mode setup before digest guard"))
     for name in (
         "default_manifest_dir",
@@ -74,9 +76,28 @@ def test_non_tv_mode_rejects_digest_before_setup(
     ):
         monkeypatch.setattr(runner, name, forbidden)
     monkeypatch.setattr(execution, "run_execution", forbidden)
-    with pytest.raises(ValueError, match="--expected-preset-sha256 is only supported with"):
+    with pytest.raises(ValueError, match=f"{option} is only supported with"):
         runner.main()
     forbidden.assert_not_called()
+
+
+def test_price_limit_is_a_price_for_the_live_confirmation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["runner", LIVE, "aa00000000000001", PRICE]
+    with patch.object(execution, "submit_confirmed_tv_preset_live", return_value={}) as submit:
+        for typo in ("abc", "12,50", "", "nan", "Infinity", "0", "-5", "140_50", "150.e4"):
+            monkeypatch.setattr(sys, "argv", [*argv, typo])
+            with pytest.raises(SystemExit, match="2"):
+                runner.main()
+            assert f"{PRICE} needs a positive price, got {typo!r}" in capsys.readouterr().err
+        monkeypatch.setattr(sys, "argv", ["runner", PAPER, "aa00000000000001", PRICE, "140.31"])
+        with pytest.raises(ValueError, match="--price-limit is only supported with"):
+            runner.main()
+        submit.assert_not_called()
+        monkeypatch.setattr(sys, "argv", [*argv, "140.31"])
+        runner.main()
+    assert submit.call_args.kwargs["price_limit"] == Decimal("140.31")
 
 
 @pytest.mark.parametrize("mode", [PAPER, LIVE])

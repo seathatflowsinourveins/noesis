@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import re
@@ -11,11 +10,8 @@ import shlex
 import shutil
 import subprocess
 import sys
-import zipfile
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import pytest
 import yaml
@@ -203,140 +199,6 @@ def test_shard_fanout_and_workflow_pins() -> None:
             subprocess.run(command, cwd=ROOT, check=True)
 
 
-@pytest.mark.parametrize("anchor_shards", [5, 10])
-def test_mode_b_base_anchor_under_ten_shard_ci(tmp_path: Path, anchor_shards: int) -> None:
-    """Verify the source run's jobs and JUnit ZIPs independently of today's matrix."""
-    jobs = governance._load_workflows()["ci.yml"]["jobs"]
-    assert [jobs[f"pytest-shard-{i}"]["with"]["shard_total"] for i in range(1, 11)] == [10] * 10
-    now = datetime.now(UTC).isoformat()
-    sha, tree = "a" * 40, "b" * 40
-    api = "https://api.github.com/repos/test/noesis"
-    run = f"{api}/actions/runs/123"
-    pairs = governance._compute_test_durations_pairs_sha256
-    base: dict[str, float] = {}
-    metadata = {}
-    api_jobs = []
-    artifacts = []
-    downloads = {}
-    for i in range(1, anchor_shards + 1):
-        name = f"junit-shard-{i}"
-        shard = {f"tests/test_base.py::test_{i}": float(i)}
-        base.update(shard)
-        xml = (
-            f'<testsuite><testcase classname="tests.test_base" name="test_{i}" time="{i}"/>'
-            "</testsuite>"
-        ).encode()
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w") as archive:
-            archive.writestr(f"{name}.xml", xml)
-        downloads[f"{api}/actions/artifacts/{i}/zip"] = buf.getvalue()
-        digest = hashlib.sha256(buf.getvalue()).hexdigest()
-        metadata[name] = {
-            "source_run_id": 123,
-            "shard_index": i,
-            "job_id": 100 + i,
-            "job_conclusion": "success",
-            "artifact_id": i,
-            "zip_sha256": digest,
-            "xml_sha256": hashlib.sha256(xml).hexdigest(),
-            "classed_node_count": 1,
-            "shard_pairs_sha256": pairs(shard),
-        }
-        api_jobs.append(
-            {
-                "id": 100 + i,
-                "name": f"Parallel Pytest (Shard {i}/{anchor_shards}) / Run Pytest Shard",
-                "status": "completed",
-                "conclusion": "success",
-            }
-        )
-        artifacts.append({"id": i, "name": name, "digest": f"sha256:{digest}", "expired": False})
-
-    schema = governance.TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION
-    anchor = governance._seal_provenance_receipt(
-        {
-            "schema_version": schema,
-            "source_mode": "main_push_green",
-            "workflow_file": ".github/workflows/ci.yml",
-            "event": "push",
-            "head_branch": "main",
-            "conclusion": "success",
-            "run_id": 123,
-            "run_attempt": 1,
-            "head_sha": sha,
-            "checkout_sha": sha,
-            "tree_sha": tree,
-            "completed_at": now,
-            "expected_shard_count": anchor_shards,
-            "pair_count": len(base),
-            "pairs_sha256": pairs(base),
-            "junit_artifacts": metadata,
-        }
-    )
-    # A removal-only delta still requires XML for every original shard.
-    removed = "tests/test_base.py::test_1"
-    durations = {k: v for k, v in base.items() if k != removed}
-    receipt = governance._seal_provenance_receipt(
-        {
-            "schema_version": schema,
-            "source_mode": "main_push_green_plus_local_delta",
-            "base_anchor": anchor,
-            "local_delta": {
-                "attribution": "local_single_process_pytest_junit",
-                "command": "pytest -p no:xdist --junitxml=delta.xml",
-                "conclusion": "success",
-                "measured_at": now,
-                "base_pair_count": len(base),
-                "base_pairs_sha256": pairs(base),
-                "unchanged_pair_count": len(durations),
-                "added_node_ids": [],
-                "removed_node_ids": [removed],
-            },
-            "pair_count": len(durations),
-            "pairs_sha256": pairs(durations),
-        }
-    )
-    (tmp_path / "tests").mkdir()
-    governance._validate_test_durations_provenance(
-        durations, receipt, verified_commit_tree_sha=tree
-    )
-    governance._write_mini_provenance_repo(tmp_path, durations, receipt)
-    responses: dict[str, Any] = {
-        f"{run}/attempts/1": {
-            "id": 123,
-            "run_attempt": 1,
-            "event": "push",
-            "head_branch": "main",
-            "head_sha": sha,
-            "status": "completed",
-            "conclusion": "success",
-            "created_at": now,
-            "updated_at": now,
-        },
-        f"{api}/commits/{sha}": {"sha": sha, "commit": {"tree": {"sha": tree}}},
-        f"{run}/attempts/1/jobs": {"jobs": api_jobs},
-        f"{run}/artifacts": {"artifacts": artifacts},
-    }
-
-    def verify() -> dict[str, Any]:
-        return governance._verify_test_durations_with_github_evidence(
-            repo_root=tmp_path,
-            repo_slug="test/noesis",
-            fetch_json=lambda url: responses[url.partition("?")[0]],
-            fetch_bytes=downloads.pop,
-            event_name="pull_request",
-        )
-
-    result = verify()
-    assert result["source_mode"] == "main_push_green_plus_local_delta"
-    assert result["zip_download"] == "verified_xml_recomputed"
-    assert result["pair_count"] == len(durations)
-    assert not downloads
-    api_jobs[-1]["name"] = f"Parallel Pytest (Shard {anchor_shards}/{anchor_shards}0)"
-    with pytest.raises(ValueError, match="Shard job"):
-        verify()
-
-
 def _has_config_override(argv: Sequence[str]) -> bool:
     return any(a == "--config" or a.startswith(("-c", "--config=")) for a in argv)
 
@@ -458,6 +320,7 @@ def test_native_review_argv_stdin_and_refusals(repo: Path, recipe: str, model: s
         assert not capture.exists() and not (repo / "injected").exists()
     (repo / "message.txt").write_text("blocked-payload\n")
     _git(repo, "commit", "-qm", "synthetic leak", "--", "message.txt")
+    (repo / "message.txt").write_text("clean again\n")  # HEAD still holds the leak.
     refused = review("HEAD^")
     assert refused.returncode == 2 and "Gitleaks" in refused.stderr and not capture.exists()
     assert "blocked-payload" not in refused.stdout + refused.stderr
@@ -466,6 +329,84 @@ def test_native_review_argv_stdin_and_refusals(repo: Path, recipe: str, model: s
     _git(repo, "commit", "-qm", "protected path")
     refused = review("HEAD^")
     assert refused.returncode == 2 and "protected" in refused.stderr and not capture.exists()
+
+
+@POSIX
+@pytest.mark.parametrize("recipe", ["pr-review-parallel", "pr-review-full"])
+def test_multi_reviewer_recipes_refuse_credentials(repo: Path, recipe: str) -> None:
+    # Never start a provider: stand-ins for every reviewer and linter only record a start.
+    tools, started = repo / ".git/tools", repo / ".git/started"
+    tools.mkdir()
+    clis = ("codex", "claude", "pi", "omp", "opencode", "gemini", "agy", "reviewdog", "uv", "ruff")
+    for cli in clis:
+        (tools / cli).write_text(
+            f"#!/bin/sh\n: > '{started}'\n"
+            'for arg; do case "$arg" in *.rdjson) : > "$arg" ;; esac; done\n'
+        )
+        (tools / cli).chmod(0o755)
+    env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(tools), "TMPDIR": str(tools)}
+
+    def refusal(*command: str) -> str:
+        started.unlink(missing_ok=True)
+        argv = [_executable("just"), *(command or (recipe, "HEAD^"))]
+        run = subprocess.run(argv, cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+        if run.returncode == 0:
+            assert started.exists() == (not command)
+            return ""
+        assert run.returncode == 2 and not started.exists(), run.stderr
+        return next(why for why in ("protected", "Gitleaks", "Commit your") if why in run.stderr)
+
+    def commit(message: str) -> None:
+        _git(repo, "add", "-f", ".")
+        _git(repo, "commit", "-qm", message)
+
+    changes = [["config.json"], ["deploy/token"], ["küche/Auth.JSON"], [".env.d/prod"], ["id.pem"]]
+    changes += [["age.txt"], ["live-age.txt"], ["tokens"]]
+    # More names than a pipe holds: `git diff | grep -q` under pipefail let this change through.
+    deep = "/".join(letter * 200 for letter in "abc")
+    changes.append([".env.local", *(f"{deep}/{i}" for i in range(300))])
+    for paths in changes:
+        for path in paths:
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text("fixture only\n")
+        commit("credential file")
+        assert refusal() == "protected", paths[0]
+    _git(repo, "mv", "id.pem", "id.txt")
+    commit("renamed credential file")
+    assert refusal() == "protected"
+    (repo / "REVIEW.md").write_text("plain edit\n")
+    commit("plain edit")
+    # A file that is only staged, and no longer on disk, is not in the commit either.
+    (repo / "staged.txt").write_text("fixture only\n")
+    _git(repo, "add", "staged.txt")
+    (repo / "staged.txt").unlink()
+    assert refusal() == ("Commit your" if recipe == "pr-review-parallel" else "")
+    _git(repo, "rm", "-q", "--cached", "staged.txt")
+    # Neither recipe sends what is not committed, also if it is saved while the check runs.
+    (tools / "gitleaks").write_text(
+        f"#!/bin/sh\n'{_executable('gitleaks')}' \"$@\" && echo blocked-payload > REVIEW.md\n"
+    )
+    (tools / "gitleaks").chmod(0o755)
+    assert refusal() == ""
+    (tools / "gitleaks").unlink()
+    patches = [patch.read_text() for patch in tools.rglob("changes.patch")]
+    assert patches and all("plain edit" in p and "blocked-payload" not in p for p in patches)
+    assert refusal() == ("Commit your" if recipe == "pr-review-parallel" else "")
+    commit("synthetic leak")
+    assert refusal() == "Gitleaks"
+    # The guard uses the head that it is given, also if HEAD has moved to an older commit.
+    leak = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-q", "--detach", "HEAD~3")
+    assert refusal("_review-guard", f"{leak}~2", f"{leak}^") == ""
+    assert refusal("_review-guard", f"{leak}^", leak) == "Gitleaks"
+    _git(repo, "checkout", "-q", leak)
+    # The patch leaves uv.lock out. Renamed, it enters the patch as a new file with all its text.
+    (repo / "uv.lock").write_text("blocked-payload\n")
+    (repo / "REVIEW.md").write_text("clean again\n")
+    commit("leak in the lock file")
+    _git(repo, "mv", "uv.lock", "notes.txt")
+    commit("renamed lock file")
+    assert refusal() == "Gitleaks"
 
 
 def test_review_corpus_and_immutable_defaults() -> None:

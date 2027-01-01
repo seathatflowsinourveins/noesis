@@ -14,7 +14,6 @@ from unittest import mock
 import pytest
 from alpaca.data.enums import DataFeed
 from alpaca.trading.models import Order
-from tests import test_execution_auto_reverse_reentry as reversals
 from tests import test_live_tiers as tiers
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim, _api_error
 
@@ -160,12 +159,9 @@ def test_only_current_ny_session_reversal_can_waive_third_entry_cap(
     long_count: int,
     expected_origin: str | None,
 ) -> None:
-    reversals._anchor_execution_clock(monkeypatch, _NOW)
-    monkeypatch.setattr(tiers, "datetime", ex.datetime)
-
-    def seed_history(lane: pf.AlpacaPaperLane, symbol: str, side: str) -> None:
+    def seed_history(lane: pf.AlpacaPaperLane, symbol: str, side: str, now_utc: datetime) -> None:
         closes = [(side, short_close)]
-        closes.extend(("LONG", _NOW - timedelta(minutes=30 + 15 * i)) for i in range(long_count))
+        closes.extend(("LONG", now_utc - timedelta(minutes=30 + 15 * i)) for i in range(long_count))
         with pf.open_bounded_duckdb(lane.duckdb_path) as db:
             pf._ensure_entry_decisions_table(db)
             for i, (direction, closed) in enumerate(closes):
@@ -176,7 +172,7 @@ def test_only_current_ny_session_reversal_can_waive_third_entry_cap(
                 )
 
     monkeypatch.setattr(tiers, "_seed_closed_round_trip", seed_history)
-    paper = tiers._drive_paper_supervisor(tmp_path, reverse_candidate=True)
+    paper = tiers._drive_paper_supervisor(tmp_path, reverse_candidate=True, now_utc=_NOW)
     assert paper.status["entry_fault"] is False
     assert paper.status["tick_admission_skips"].get("H130_SAME_SESSION_FIRE_CAP", 0) == (
         1 if expected_origin is None else 0

@@ -89,10 +89,6 @@ RAW_TRADES_SCHEMA: pl.Schema = pl.Schema(
 )
 
 
-def _ny_date_from_ns(ts_ns: int) -> date:
-    return datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC).astimezone(_NY_TZ).date()
-
-
 def _to_utc_ns(val: Any) -> int | None:
     if val is None or isinstance(val, bool):
         return None
@@ -485,16 +481,32 @@ def run_backfill(
             f"postwall_end_date {postwall_end_date} must be > {disc.DISCOVERY_WALL_ISO}"
         )
 
-    eff_prewall_root = prewall_root or disc.DEFAULT_MARKET_DATA_ROOT
-    eff_postwall_root = postwall_root or (eff_prewall_root.parent / "postwall-holdout")
-    if eff_postwall_root.resolve() == eff_prewall_root.resolve() or (
-        eff_postwall_root.resolve().is_relative_to(eff_prewall_root.resolve())
-    ):
+    # Absolute from here on: Polars expands "~" when it writes, `Path` does not.
+    eff_prewall_root = (prewall_root or disc.DEFAULT_MARKET_DATA_ROOT).expanduser().resolve()
+    eff_postwall_root = (
+        (postwall_root or eff_prewall_root.parent / "postwall-holdout").expanduser().resolve()
+    )
+    if eff_postwall_root.is_relative_to(eff_prewall_root):
         raise ValueError("postwall_root must be strictly segregated outside prewall_root")
-    eff_catalog_dir = catalog_dir or (eff_prewall_root.parent / "nautilus-catalog-extreme-mover")
+    eff_catalog_dir = (
+        (catalog_dir or eff_prewall_root.parent / "nautilus-catalog-extreme-mover")
+        .expanduser()
+        .resolve()
+    )
     eff_budgeter = budgeter or sc.AlgoTraderPlusBudgeter()
 
     req_symbols = sorted({str(s).strip().upper() for s in symbols if str(s or "").strip()})
+
+    # Every run needs new folders. In used ones it replaces day files and derived frames, or adds
+    # a second price beside the files of another program.
+    outputs = {eff_prewall_root: "--prewall-root"}
+    if postwall_end_date is not None:
+        outputs[eff_postwall_root] = "--postwall-root"
+    if write_catalog:
+        outputs[eff_catalog_dir] = "--catalog-dir"
+    for folder, option in outputs.items():
+        if folder.exists():
+            raise FileExistsError(f"{folder} already exists; pass a new {option}")
 
     if dry_run:
         return {
@@ -511,6 +523,12 @@ def run_backfill(
             "write_catalog": bool(write_catalog),
             "budgeter": eff_budgeter.snapshot(),
         }
+
+    if offline_fixture is not None and not offline_fixture.exists():
+        raise FileNotFoundError(offline_fixture)
+    # Created before the download, so that a second run cannot start into them. Outer ones first.
+    for folder in sorted(outputs):
+        folder.mkdir(parents=True)
 
     if offline_fixture is not None:
         raw_bars_df, raw_trades_df, ca_map = _load_offline_fixture(offline_fixture)
@@ -745,7 +763,10 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional post-wall holdout end date (> 2026-10-15), strictly segregated.",
     )
     parser.add_argument(
-        "--prewall-root", type=Path, default=None, help="Override prewall-lake root."
+        "--prewall-root",
+        type=Path,
+        default=None,
+        help="New folder for this rebuild, e.g. <data>/rebuilds/<UTC time>/prewall-lake.",
     )
     parser.add_argument(
         "--postwall-root", type=Path, default=None, help="Override postwall holdout root."

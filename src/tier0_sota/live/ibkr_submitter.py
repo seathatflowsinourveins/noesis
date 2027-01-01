@@ -1834,10 +1834,6 @@ class NautilusIbkrPaperTransport:
     def registered_exec_clients(self) -> tuple[str, ...]:
         return self._registered_exec_clients
 
-    @property
-    def registered_exec_client_count(self) -> int:
-        return len(self._registered_exec_clients)
-
     def register_event_listener(self, listener: Callable[[dict[str, Any]], None]) -> None:
         with self._lifecycle_lock:
             if listener not in self._event_listeners:
@@ -1901,12 +1897,6 @@ class NautilusIbkrPaperTransport:
                     LOG.debug("Portfolio account(%s) lookup failed: %s", v_name, exc)
         return False
 
-    def _has_synchronized_account(self) -> bool:
-        try:
-            return self._call_on_owner_thread(self._has_synchronized_account_on_owner_thread)
-        except (RuntimeError, TimeoutError):
-            return False
-
     def _node_is_running(self) -> bool:
         if self._disposed:
             return False
@@ -1934,12 +1924,6 @@ class NautilusIbkrPaperTransport:
             return bool(strat.is_running())
         except Exception:  # noqa: BLE001
             return bool(strat.started and not strat.stopped)
-
-    def _strategy_is_running(self) -> bool:
-        try:
-            return self._call_on_owner_thread(self._strategy_is_running_on_owner_thread)
-        except (RuntimeError, TimeoutError):
-            return False
 
     def _precheck_unavailable_reason(self) -> str | None:
         if self._disposed:
@@ -2271,10 +2255,6 @@ class NautilusIbkrPaperTransport:
                     self.live_node.stop()
             except Exception as exc:  # noqa: BLE001
                 self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
-
-    def _call_on_strategy_loop(self, fn: Callable[[], None], *, timeout_secs: float = 5.0) -> None:
-        """Invoke a strategy command on the owning asyncio loop when running on a bg thread."""
-        self._call_on_owner_thread(fn, timeout_secs=timeout_secs)
 
     def submit_order(
         self,

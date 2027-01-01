@@ -1573,6 +1573,70 @@ def test_risk_kernel_sha256_preserved_for_adr0040() -> None:
         )
 
 
+def test_playback_features_never_read_a_later_bar() -> None:
+    """Rewriting every bar after a cut leaves each feature up to the cut as it was."""
+    bars = _build_synthetic_prewall_1m_bars("NVDA")
+    feat = disc.build_causal_mtf_playback_features(bars, symbol="NVDA")
+    for name in ("5m", "15m", "1h", "1D"):
+        known = feat.drop_nulls(f"iv_close_ns_{name}")
+        assert known.height and (known[f"iv_close_ns_{name}"] <= known["t_close_ns"]).all(), name
+    # The first bar after each cut ends a bar of 5 minutes, of 15 minutes and of one hour.
+    for cut_et in ("2026-10-14T10:58:00-04:00", "2026-10-15T08:58:00-04:00"):
+        past = pl.col("t_ns") <= int(datetime.fromisoformat(cut_et).timestamp()) * 1_000_000_000
+        rewritten = bars.with_columns(
+            pl.when(past).then(pl.col(k)).otherwise(pl.col(k) * 1.37) for k in "ohlcv"
+        )
+        after = disc.build_causal_mtf_playback_features(rewritten, symbol="NVDA")
+        assert after.filter(past).equals(feat.filter(past))
+        assert not after.equals(feat)
+
+
+@pytest.mark.parametrize(
+    ("up", "down", "turn"), [("ohlc", "olhc", "10:17"), ("chlo", "clho", "10:18")]
+)
+def test_a_falling_market_is_played_back_like_a_rising_one(up: str, down: str, turn: str) -> None:
+    """Two days turned upside down give the same events at the same minutes, on the other side."""
+    bars = _build_synthetic_prewall_1m_bars("NVDA")
+    # A quarter of the moves: the climax passes its volatility limit, not that of two stops.
+    # With open and close swapped it closes against its move, which alone confirms nothing.
+    rising, falling = (
+        [
+            (e["event_kind"], e["direction"], e["signal_bar_close_ns"])
+            for e in disc.evaluate_symbol_mtf_volume_playback(
+                bars.with_columns(
+                    (100.0 + scale * (pl.col(a) - 100.0)).alias(b)
+                    for a, b in zip("ohlc", names, strict=True)
+                ),
+                symbol="NVDA",
+                return_events=True,
+                fit_end_date="2026-10-15",
+                allow_holdout_events=True,
+            )["events"]
+        ]
+        for scale, names in ((0.25, up), (-0.25, down))
+    )
+    other = {"LONG": "SHORT", "SHORT": "LONG"}
+    assert falling == [(kind, other[side], ns) for kind, side, ns in rising]
+    assert {e[:2] for e in falling} == {("IGNITION", "SHORT"), ("REVERSAL", "LONG")}
+    # The climax bar closes at 10:16 and does not confirm the reversal. A later bar does.
+    turn_ns = int(datetime.fromisoformat(f"2026-10-15T{turn}-04:00").timestamp()) * 1_000_000_000
+    assert [ns for kind, _, ns in falling if kind == "REVERSAL"] == [turn_ns]
+    # Every fifth minute counts, 6 before the open and 12 in the hour after it, and one reversal.
+    assert len(falling) == 6 + 12 + 1
+
+
+def test_playback_regular_hours_are_those_of_new_york() -> None:
+    """Regular hours run from 09:30 to 16:00. The bar that begins at 16:00 is after hours."""
+    bars = _build_synthetic_prewall_1m_bars("NVDA")
+    four = int(datetime.fromisoformat("2026-10-14T16:00:00-04:00").timestamp()) * 1_000_000_000
+    last = bars.filter(pl.col("t_ns") == four - disc.BAR_DURATION_NS)
+    bars = pl.concat([bars, last.with_columns(pl.lit(four).alias("t_ns"))]).sort("t_ns")
+    feat = disc.build_causal_mtf_playback_features(bars, symbol="NVDA")
+    session = dict(feat.select(pl.col("ts_ny").dt.to_string("%d %H:%M"), "sess").iter_rows())
+    edges = [session[f"14 {minute}"] for minute in ("09:29", "09:30", "15:59", "16:00")]
+    assert edges == ["PRE_MARKET", "RTH", "RTH", "AFTER_HOURS"]
+
+
 def test_causal_mtf_volume_playback_prewall_pit_and_scarcity() -> None:
     """Causal Polars 1m..1D playback computes PM/RTH ignition, climax breaks & PIT walls."""
     df = _build_synthetic_prewall_1m_bars("NVDA")
