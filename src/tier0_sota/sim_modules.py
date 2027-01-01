@@ -217,9 +217,6 @@ class RegShoRule201SsrModule(SimulationModule):
         if split_ratio > _ZERO and sym in self._last_close:
             self._last_close[sym] = self._last_close[sym] / split_ratio
 
-    def prior_close_for(self, symbol: str) -> Decimal | None:
-        return self._prior_close.get(symbol.upper())
-
     def is_ssr_active(self, symbol: str, ts_ns: int | None = None) -> bool:
         sym = symbol.upper()
         until_day = self._ssr_active_until_date.get(sym)
@@ -1019,11 +1016,6 @@ class PitCorporateActionsModule(SimulationModule):
             return _ONE
         cur_fac = self._cumulative_split_factor.get(sym, _ONE)
         return cur_fac / entry_fac
-
-    def adjust_stop_price_for_split(self, symbol: str, pre_split_stop: Decimal) -> Decimal:
-        """Translate a pre-split stop price onto the current post-split quote basis."""
-        fac = self.position_price_multiplier(symbol)
-        return pre_split_stop / fac if fac > _ZERO else pre_split_stop
 
     def pre_process(self, _data: Any) -> None:
         sym = _extract_symbol(_data)
