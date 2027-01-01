@@ -19,9 +19,9 @@ import pytest
 from evals.dspy_self_reflect import configure_safe_dspy_cache, run_live_dspy_reflection
 from pydantic import ValidationError
 from scripts.sync_manifest import (
-    _load_adrs_with_sha,
     parse_and_validate_adrs,
     validate_adr_catalog_and_zensical_sync,
+    validate_adr_frontmatter_and_sections,
 )
 from tests.e2e_catalyst._impl_loader import (
     is_strict_mode,
@@ -994,7 +994,7 @@ def test_t2_f6_05_adr0039_adr0043_collision_and_banned_package_detected(tmp_path
         cat_txt + "\n| [ADR-0038](ADR-0038.md) | Duplicate Collision | accepted | 2026-11-30 |\n",
         encoding="utf-8",
     )
-    adrs, _ = _load_adrs_with_sha(tmp_repo)
+    adrs = validate_adr_frontmatter_and_sections(tmp_repo)
     with pytest.raises(ValueError, match="Duplicate ADR row"):
         validate_adr_catalog_and_zensical_sync(tmp_repo, adrs)
 
@@ -1006,7 +1006,7 @@ def test_t2_f6_05_adr0039_adr0043_collision_and_banned_package_detected(tmp_path
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="non-OSI or banned upstream"):
-        _load_adrs_with_sha(tmp_repo)
+        validate_adr_frontmatter_and_sections(tmp_repo)
 
 
 # ---------------------------------------------------------------------------

@@ -539,11 +539,12 @@ def _resolve_eval_target(
     return False
 
 
-def _load_adrs_with_sha(
+def validate_adr_frontmatter_and_sections(
     repo_root: Path = REPO_ROOT,
     *,
     upstream_cfg: dict[str, Any] | None = None,
-) -> tuple[dict[str, tuple[AdrFrontmatter, str]], dict[str, str]]:
+) -> dict[str, tuple[AdrFrontmatter, str]]:
+    """Validate MADR 4.0 kebab-case YAML frontmatter, canonical headings, and OSI upstreams."""
     cfg = (
         upstream_cfg
         if upstream_cfg is not None
@@ -557,7 +558,6 @@ def _load_adrs_with_sha(
         raise ValueError(f"Expected >= 24 living ADRs under docs/adr/, found {len(adr_paths)}")
 
     adrs: dict[str, tuple[AdrFrontmatter, str]] = {}
-    file_shas: dict[str, str] = {}
     for adr_path in adr_paths:
         normalized = adr_path.read_text(encoding="utf-8").replace("\r\n", "\n")
         if not normalized.startswith("---\n"):
@@ -598,15 +598,6 @@ def _load_adrs_with_sha(
                 )
 
         adrs[fm.id] = (fm, body)
-        file_shas[fm.id] = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-    return adrs, file_shas
-
-
-def validate_adr_frontmatter_and_sections(
-    repo_root: Path = REPO_ROOT,
-) -> dict[str, tuple[AdrFrontmatter, str]]:
-    """Validate MADR 4.0 kebab-case YAML frontmatter, canonical headings, and OSI upstreams."""
-    adrs, _ = _load_adrs_with_sha(repo_root)
     return adrs
 
 
@@ -874,7 +865,7 @@ def parse_and_validate_adrs(
     ast_cache: dict[Path, ast.Module] | None = None,
 ) -> dict[str, Any]:
     """Run all 5 ADR governance validators and build deterministic `adr_graph` metadata."""
-    adrs, file_shas = _load_adrs_with_sha(repo_root, upstream_cfg=upstream_cfg)
+    adrs = validate_adr_frontmatter_and_sections(repo_root, upstream_cfg=upstream_cfg)
     supersession_edges = validate_adr_supersession_dag_and_related(adrs)
     fitness_summary = validate_adr_anchors_and_fitness_bindings(
         repo_root, adrs, ast_cache=ast_cache
@@ -883,14 +874,11 @@ def parse_and_validate_adrs(
 
     counts_by_status: dict[str, int] = {}
     layer_coverage: dict[str, list[str]] = {}
-    corpus_digest = hashlib.sha256()
 
     for aid, (fm, _body) in sorted(adrs.items()):
         counts_by_status[fm.status] = counts_by_status.get(fm.status, 0) + 1
         for layer in fm.layers:
             layer_coverage.setdefault(layer, []).append(aid)
-        file_sha = file_shas[aid]
-        corpus_digest.update(f"{aid}.md\0{file_sha}\n".encode())
 
     return {
         "schema_version": "tier0.adr-graph.v1",
@@ -900,7 +888,6 @@ def parse_and_validate_adrs(
         "layer_coverage": {k: sorted(v) for k, v in sorted(layer_coverage.items())},
         "fitness_bound_accepted_ratio": fitness_summary["fitness_bound_accepted_ratio"],
         "catalog_and_zensical_in_sync": sync_summary["catalog_and_zensical_in_sync"],
-        "corpus_sha256": corpus_digest.hexdigest(),
     }
 
 
