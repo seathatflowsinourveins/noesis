@@ -4663,17 +4663,17 @@ def _decided_hit_rate(feat: pl.DataFrame, side: np.ndarray) -> float | None:
     `side` has one value per minute: 1 buys at its close, -1 sells short, 0 does nothing.
     Entries that reach neither are left out. Volume spikes cluster on volatile days, where fewer
     entries stay open. If open entries counted as misses, the spikes would beat an entry at any
-    minute even on prices without a pattern. Bars after `FIT_END_CLOSE_UTC_NS` are closed to new
-    measurements, so they stay out as well.
+    minute even on prices without a pattern. A label may not end at `FIT_END_CLOSE_UTC_NS` or
+    later (ADR-0046), so only bars that close before it count.
     """
     from ml4t.engineer.config import LabelingConfig
     from ml4t.engineer.labeling import triple_barrier_labels
 
-    days = feat.with_columns(side=pl.Series(side)).filter(
-        pl.col("t_close_ns") <= FIT_END_CLOSE_UTC_NS,
-        # The library refuses the whole stock if one bar closes outside its own range.
-        pl.col("c").is_between("l", "h").all().over("ny_day"),
-    )
+    days = feat.with_columns(side=pl.Series(side))
+    # A step of its own, so that no later bar has a say in the next one.
+    days = days.filter(pl.col("t_close_ns") < FIT_END_CLOSE_UTC_NS)
+    # The library refuses the whole stock if one bar closes outside its own range.
+    days = days.filter(pl.col("c").is_between("l", "h").all().over("ny_day"))
     bars_left = pl.int_range(pl.len() - 1, -1, -1).over("ny_day", "ny_close_day")
     risk = pl.when(pl.col("sess") == "PRE_MARKET").then(0.0150).otherwise(0.0200)
     entries = days.select(

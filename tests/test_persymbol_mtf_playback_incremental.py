@@ -364,7 +364,8 @@ def test_changed_lake_restarts_the_build_but_never_publishes_less_than_before(
 
 
 def test_a_replay_does_not_show_the_decided_rates_of_a_later_file(tmp_path: Path) -> None:
-    rates = {name for name in RESULT_SOURCES if "_decided_" in name}
+    names = {*RESULT_SOURCES, *RESULT_SOURCES.values()}
+    rates = {name for name in names if "_decided_" in name}
     profile = dict.fromkeys(rates, 0.9) | {"max_bar_close_utc": "2026-10-15T15:05:00+00:00"}
     entry = {"symbol": "NVDA", "session": "RTH", "historical_context": profile}
     shown = {}

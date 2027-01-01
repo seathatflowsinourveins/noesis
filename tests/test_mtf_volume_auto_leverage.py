@@ -1697,8 +1697,8 @@ def test_decided_hit_rates_match_the_playback_entry_by_entry() -> None:
         ("2026-10-01T10:00", (104.0, 102.9, 104.01), None),  # closes above its own high
         ("2026-09-30T23:58", (105.0, 102.9, 104.0), None),  # closes on the next day
         ("2026-09-30T23:59", (105.0, 102.9, 104.0), None),  # the day is over at the entry
-        ("2026-10-01T19:58", (105.0, 102.9, 104.0), 1.0),
-        ("2026-10-01T19:59", (105.0, 102.9, 104.0), None),  # closed to new measurements
+        ("2026-10-01T19:57", (105.0, 102.9, 104.0), 1.0),
+        ("2026-10-01T19:58", (105.0, 102.9, 104.0), None),  # closes at 20:00, when FIT is over
         ("2026-10-02T10:00", (105.0, 102.9, 104.0), None),
     ],
 )
@@ -1707,14 +1707,15 @@ def test_which_prices_decide_an_entry(
 ) -> None:
     t_ns = int(datetime.fromisoformat(f"{start}:00-04:00").timestamp()) * 10**9
     high, low, close = second_bar
+    # The third bar starts when FIT is over and closes above its own high. It may change nothing.
     bars = pl.DataFrame(
         {
-            "t_ns": [t_ns, t_ns + disc.BAR_DURATION_NS],
-            "o": [105.0, low],
-            "h": [105.0, high],
-            "l": [105.0, low],
-            "c": [105.0, close],
-            "v": [1000.0, 1000.0],
+            "t_ns": [t_ns, t_ns + disc.BAR_DURATION_NS, disc.FIT_END_CLOSE_UTC_NS],
+            "o": [105.0, low, 90.0],
+            "h": [105.0, high, 120.0],
+            "l": [105.0, low, 90.0],
+            "c": [105.0, close, 130.0],
+            "v": [1000.0, 1000.0, 1000.0],
         }
     )
     res = disc.evaluate_symbol_mtf_volume_playback(bars, symbol="NVDA")
