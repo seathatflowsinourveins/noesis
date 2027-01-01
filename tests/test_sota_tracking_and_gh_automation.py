@@ -81,7 +81,17 @@ def test_sota_tracking_manifest_offline_strict_passes(
     )
     assert payload["sota_model_policy"]["codex"]["service_tier"] == "default"
     assert payload["sota_model_policy"]["claude_code"]["framework"] == "claude-code"
-    assert payload["sota_model_policy"]["claude_code"]["framework_version"] == "2.1.347"
+    assert payload["sota_model_policy"]["claude_code"]["framework_version"] == "2.1.354"
+    # Both tables name the Claude Code default, so hold them to each other.
+    harness = json.loads((REPO_ROOT / "LLM_HARNESS_MANIFEST.json").read_text(encoding="utf-8"))
+    claude_default = harness["sota_model_and_framework_policy"]["runtime_defaults"]["claude_code"]
+    claude_policy = payload["sota_model_policy"]["claude_code"]
+    assert claude_policy["canonical_model"] == claude_default["model"] == "claude-opus-5-6"
+    assert f"claude-code@{claude_policy['framework_version']}" == claude_default["framework"]
+    # AGY hosts no newer Claude, so only lines about AGY may still name 5.5.
+    tables = json.dumps([harness, payload["sota_model_policy"]], indent=1).splitlines()
+    retired = re.compile(r"claude-(opus|sonnet)-5-5")
+    assert [row for row in tables if retired.search(row) and "agy" not in row.lower()] == []
     assert payload["sota_model_policy"]["codex"]["framework"] == "codex"
     assert payload["sota_model_policy"]["codex"]["framework_version"] == "0.177.3"
     assert set(payload["sota_model_policy"]) == {
@@ -119,7 +129,7 @@ def test_sota_tracking_manifest_offline_strict_passes(
     md_text = summary_md.read_text(encoding="utf-8")
     assert "Tier-0 SOTA Multi-Runtime & GitHub Automation Scorecard" in md_text
     assert "`gpt-6.3-astra`" in md_text
-    assert "`claude-opus-5-5`" in md_text
+    assert "`claude-opus-5-6`" in md_text
 
 
 def test_sota_tracking_manifest_secret_redaction_firewall() -> None:
