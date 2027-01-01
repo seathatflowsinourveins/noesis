@@ -25,7 +25,7 @@
     },
     "redactions_and_sanitizations_applied": [
       "All 40-hex Git commit SHAs truncated to 12-char lowercase hex prefixes (0 raw 40-hex strings).",
-      "Model IDs matched by the legacy patterns of test_zero_new_legacy_model_ratchet_across_repo and sota_upstream_convergence_gate.py are omitted. Exception by name: gemini-4-argon, which neither pattern matches and evals/banked_api_sota/planner.py refuses, stays listed under excluded_or_banned_in_repo_policy.",
+      "Model IDs matched by the legacy patterns of test_zero_new_legacy_model_ratchet_across_repo and sota_upstream_convergence_gate.py are omitted. Exception by name: gemini-4-argon, which neither pattern matches and evals/decimal_meter.py refuses because it holds no price for it, stays listed under excluded_or_banned_in_repo_policy.",
       "Late Drop #2 retired legacy model mention sanitized to count+note for the same ratchet.",
       "All impersonator references normalized to bare domain strings (github.com/jev-ai, thejevai.com) with zero scheme-prefixed URLs.",
       "Zero local home paths, zero personal emails, and zero raw secrets."
@@ -977,7 +977,7 @@
       {
         "target": "gemini-4-argon",
         "status": "retired_models",
-        "rationale": "Refused as a legacy model by evals/banked_api_sota/planner.py."
+        "rationale": "Refused by evals/decimal_meter.py, which holds no price for it."
       }
     ]
   },

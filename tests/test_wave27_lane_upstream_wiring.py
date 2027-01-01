@@ -378,6 +378,7 @@ def test_negative_control_rejects_floor_neutering_and_schema_hardening_bypasses(
     # whereas a resurrected file on disk stays unmapped and fails closed.
     retired_paths = [
         "evals/banked_api_failover.py",
+        "evals/banked_api_sota/planner.py",
         "evals/sota_frameworks_power_router.py",
         "evals/tiers_review_policy.py",
     ]
