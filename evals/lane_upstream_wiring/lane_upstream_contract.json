@@ -1018,15 +1018,6 @@
           "upstream_map_layer": "L2",
           "parity_source": "uv_lock",
           "native_workflow": "TreeSHAP attribution over prewall FIT cohorts"
-        },
-        {
-          "name": "shapiq",
-          "package": "shapiq",
-          "pinned_version": "1.9.0",
-          "upstream_repo_url": "https://github.com/mmschlk/shapiq",
-          "upstream_map_layer": "L2",
-          "parity_source": "uv_lock",
-          "native_workflow": "k-SII order-2 interaction importance diagnostics"
         }
       ],
       "required_native_review_rubric": [

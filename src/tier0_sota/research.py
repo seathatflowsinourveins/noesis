@@ -2594,7 +2594,7 @@ def run_starred_frontier_landscape_benchmark(
         "status": "VERIFIED_PASS" if sk_by_sym else "INSUFFICIENT_DATA",
     }
 
-    # 4. shapiq k-SII order-2 feature interactions on real pre-wall early-mover GBDT ranker
+    # 4. shap order-2 feature interactions on real pre-wall early-mover GBDT ranker
     audit_path = manifest_dir / "historical_early_mover_audit_manifest.json"
     shapiq_fnames = [
         "abs_daily_move_pct",
@@ -2661,8 +2661,8 @@ def run_starred_frontier_landscape_benchmark(
             max_eval_rows=32,
         )
         shapiq_section = {
-            "package": "shapiq",
-            "version": sq_res["shapiq_version"],
+            "package": "shap",
+            "version": sq_res["shap_version"],
             "license": "MIT",
             "layer": "L2/L13",
             "dataset": "historical_early_mover_audit_manifest.prewall_benchmark",
@@ -2680,7 +2680,7 @@ def run_starred_frontier_landscape_benchmark(
         }
     else:
         shapiq_section = {
-            "package": "shapiq",
+            "package": "shap",
             "version": "unknown",
             "license": "MIT",
             "layer": "L2/L13",
@@ -2811,7 +2811,7 @@ def run_starred_frontier_landscape_benchmark(
         "versions": {
             "mapie": mapie_section.get("version"),
             "skchange": skchange_section.get("version"),
-            "shapiq": shapiq_section.get("version"),
+            "shap": shapiq_section.get("version"),
             "sqlglot": sqlglot_section.get("version"),
             "edgartools": edgar_section.get("version"),
         },

@@ -62,7 +62,6 @@ research = [
     "lightgbm>=4.5.0",
     "mapie>=1.6.0",
     "shap>=0.54.0",
-    "shapiq>=1.8.0",
     "skchange>=0.18.0",
     "sqlglot>=30.35.0",
 ]
@@ -202,7 +201,6 @@ DEP004 = [
   "prometheus_client",
   "pydantic_ai",
   "shap",
-  "shapiq",
   "skchange",
   "sqlglot",
   "yaml",

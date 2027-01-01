@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "e7a4df11d807884777cddc803719212d8748058aafdb6d907402e4164318418e"
+    "corpus_sha256": "1ad641716680b2e0b3c3e90df422e37dd22896ae013f4c94fcb1cb6c0377bac0"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -526,8 +526,8 @@
     "src_files_mapped_ratio": "60/60",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 60,
-      "imported_packages_count": 47,
+      "checked_default_packages": 59,
+      "imported_packages_count": 46,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
         "dagster-webserver",
@@ -624,8 +624,7 @@
         "lightgbm",
         "catboost",
         "shap",
-        "skchange",
-        "shapiq"
+        "skchange"
       ],
       "rejected_overlaps": [
         "ta-lib",

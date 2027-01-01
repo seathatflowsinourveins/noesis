@@ -985,8 +985,8 @@ def generate_prewall_attribution_reports(
 ) -> dict[str, Any]:
     """Fit causal pre-wall LightGBM + CatBoost; write ml4t-diagnostic's interactive dashboards.
 
-    TreeSHAP values feed the additivity check and the DuckDB audit tables; shapiq k-SII values
-    feed the interaction table. Pages come only from ``FeatureImportanceDashboard``.
+    TreeSHAP values feed the additivity check and the DuckDB audit tables; shap's interaction
+    values feed the interaction table. Pages come only from ``FeatureImportanceDashboard``.
     """
     from functools import partial
 
@@ -1012,7 +1012,7 @@ def generate_prewall_attribution_reports(
     x_eval_full = eval_df.select(fnames).to_numpy().astype(float)
     y_eval_full = eval_df["next1_mfe_pct"].to_numpy().astype(float)
 
-    # Deterministic stratified subsample of holdout eval rows for fast exact TreeSHAP + shapiq
+    # Deterministic stratified subsample of holdout eval rows for fast exact TreeSHAP
     if x_eval_full.shape[0] > max_eval_rows:
         idx = np.linspace(0, x_eval_full.shape[0] - 1, num=max_eval_rows, dtype=int)
         x_eval = x_eval_full[idx]
@@ -1102,7 +1102,7 @@ def generate_prewall_attribution_reports(
         max_samples=min(120, x_eval.shape[0]),
     )
 
-    # shapiq k-SII order-2 interactions (ADR-0028 graduated primitive) for the audit tables
+    # shap order-2 interactions with their sign for the audit table (ADR-0028)
     n_shapiq = min(shapiq_eval_rows, x_eval.shape[0])
     shapiq_res = disc.compute_shapiq_interactions(
         lgb_model,
@@ -1159,7 +1159,7 @@ def generate_prewall_attribution_reports(
         "lgbm_additivity_max_error": float(f"{lgb_additivity_err:.3e}"),
         "catboost_additivity_max_error": float(f"{cat_additivity_err:.3e}"),
         "shap_top_features": shap_ranking,
-        "shapiq_version": shapiq_res.get("shapiq_version"),
+        "shap_version": shapiq_res["shap_version"],
         "shapiq_top_interaction": shapiq_res.get("top_interaction"),
         "shapiq_top5_interactions": list(shapiq_res.get("pairwise_interactions") or [])[:5],
     }
@@ -1313,7 +1313,7 @@ def log_suite_to_mlflow(
             "selected_arm_id": cpcv_summary["selected_arm_id"],
             "oos_paths_arm_selection": str(cpcv_summary["oos_paths_arm_selection"]),
             "n_trials_total": mstats["n_trials_total"],
-            "shapiq_version": str(attribution["shapiq_version"]),
+            "shap_version": str(attribution["shap_version"]),
         }
         mlflow.log_params({key: value for key, value in params.items() if value is not None})
         candidate_metrics = {
@@ -1385,7 +1385,7 @@ def run_pipeline(
     mlflow_uri: str | None = DEFAULT_MLFLOW_URI,
     mlflow_experiment: str = DEFAULT_MLFLOW_EXPERIMENT,
 ) -> dict[str, Any]:
-    """Execute end-to-end pre-wall CPCV + ml4t-diagnostic + skfolio + SHAP/shapiq report suite."""
+    """Execute end-to-end pre-wall CPCV + ml4t-diagnostic + skfolio + SHAP report suite."""
     risk_sha = verify_risk_kernel_sha256()
     h109_dossier = _load_json_safe(h109_dossier_path)
     h109_verdict = h109_dossier.get("verdict") or {}
@@ -1490,7 +1490,7 @@ def run_pipeline(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Write the pre-wall H109 CPCV, ml4t-diagnostic, skfolio and SHAP/shapiq reports "
+            "Write the pre-wall H109 CPCV, ml4t-diagnostic, skfolio and SHAP reports "
             "with the upstreams' own report and plot functions."
         )
     )

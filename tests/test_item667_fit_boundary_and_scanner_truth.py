@@ -608,6 +608,8 @@ def test_compounding_and_research_exclude_holdout_dirs_before_reading(tmp_path: 
     assert shapiq_sec["prewall_cutoff"] == "2026-10-01"
     # 28 FIT rows (the 2026-10-09 row was filtered out) -> train_rows = int(28 * 0.70) = 19.
     assert shapiq_sec["train_rows"] == 19
+    assert shapiq_sec["package"] == "shap"
+    assert starred["versions"]["shap"] == shapiq_sec["version"]
     with pytest.raises(disc.PreWallViolationError):
         res.run_starred_frontier_landscape_benchmark(
             lake_root=lake, manifest_dir=m_dir, write_manifest=False, fit_cutoff_iso="2026-10-15"

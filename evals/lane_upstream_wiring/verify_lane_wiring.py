@@ -54,7 +54,7 @@ REQUIRED_LANE_KINDS: Mapping[str, str] = {
     "tradingview_and_cockpit": "cockpit",
     "cross_repo_org_governance": "governance",
 }
-MIN_REQUIRED_UPSTREAM_ENTRIES: int = 65
+MIN_REQUIRED_UPSTREAM_ENTRIES: int = 64
 MANDATORY_CORE_UPSTREAM_PACKAGES: frozenset[str] = frozenset(
     {
         "alpaca-py",

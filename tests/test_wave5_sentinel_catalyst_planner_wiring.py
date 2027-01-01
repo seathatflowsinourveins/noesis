@@ -6,7 +6,7 @@ Verifies:
   across ALL transports (including default `direct`) before any reachability probe.
 - P1 #16: Lane-wiring contract pins canonical lane `kind` per lane ID in both
   `validate_contract_dict` and `resolve_lanes_for_files`.
-- P1 #17: Lane-wiring contract enforces minimum 65 upstream entries and mandatory core
+- P1 #17: Lane-wiring contract enforces minimum 64 upstream entries and mandatory core
   packages (including `inspect-ai`).
 - P1 #18: Promptfoo workflow YAML verification and `terminal/manifest.py` AST verification
   reject commented-out pins and unpinned digests.
@@ -109,7 +109,7 @@ def test_p1_15_catalyst_rejects_missing_or_placeholder_key_before_reachability(
     assert probe_called is False
 
 
-# --- P1 #16 & #17: Lane kind pinning, >=65 upstreams floor, mandatory core packages ------------
+# --- P1 #16 & #17: Lane kind pinning, >=64 upstreams floor, mandatory core packages ------------
 
 
 def test_p1_16_reclassifying_cockpit_or_trading_lane_kind_fails_closed() -> None:
@@ -129,8 +129,8 @@ def test_p1_16_reclassifying_cockpit_or_trading_lane_kind_fails_closed() -> None
         validate_contract_dict(mutated_trading)
 
 
-def test_p1_17_dropping_inspect_ai_or_below_65_upstreams_fails_closed() -> None:
-    """Dropping `inspect-ai` or reducing total upstream entries below 65 fails validation."""
+def test_p1_17_dropping_inspect_ai_or_an_upstream_fails_closed() -> None:
+    """Dropping `inspect-ai` or reducing total upstream entries below 64 fails validation."""
     raw, _ = load_contract()
 
     dropped_inspect: dict[str, Any] = copy.deepcopy(raw)
@@ -138,10 +138,10 @@ def test_p1_17_dropping_inspect_ai_or_below_65_upstreams_fails_closed() -> None:
     dropped_inspect["lanes"]["eval_and_durable_agent"]["upstream_repos"] = [
         r for r in eval_repos if r["package"] != "inspect-ai"
     ]
-    with pytest.raises(ContractValidationError, match=">= 65|inspect-ai"):
+    with pytest.raises(ContractValidationError, match=">= 64"):
         validate_contract_dict(dropped_inspect)
 
-    # Even if total count stays >= 65 by duplicating another entry, missing inspect-ai still fails.
+    # Even if total count stays >= 64 by duplicating another entry, missing inspect-ai still fails.
     swapped: dict[str, Any] = copy.deepcopy(dropped_inspect)
     swapped["lanes"]["eval_and_durable_agent"]["upstream_repos"].append(
         copy.deepcopy(swapped["lanes"]["eval_and_durable_agent"]["upstream_repos"][0])

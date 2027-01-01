@@ -220,6 +220,7 @@ def test_cpcv_artifacts_and_unmodified_upstream_tearsheets(tmp_path: Path) -> No
     assert shap_meta["catboost_additivity_max_error"] < 1e-4
     assert len(shap_meta["shap_top_features"]) == len(mod.CAUSAL_FEATURE_COLUMNS)
     assert len(shap_meta["shapiq_top5_interactions"]) >= 1
+    assert shap_meta["shap_version"]  # log_suite_to_mlflow reads this key
 
     # Verify standalone DuckDB audit snapshot tables
     with duckdb.connect(str(sim_db), read_only=True) as con:
@@ -427,7 +428,7 @@ def test_mlflow_log_skips_missing_values_and_records_report_generators(
         attribution={
             "lgbm_additivity_max_error": 0.0,
             "catboost_additivity_max_error": 0.0,
-            "shapiq_version": "test",
+            "shap_version": "test",
         },
         reports=reports,
         cpcv_summary_path=Path(cpcv["summary"]["artifacts"]["summary_json"]),

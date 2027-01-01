@@ -746,7 +746,7 @@ def test_lane_upstream_contract_passes_draft_2020_12_jsonschema() -> None:
     )
     Draft202012Validator(schema, format_checker=FormatChecker()).validate(doc)
     total_repos = sum(len(doc["lanes"][name]["upstream_repos"]) for name in _REQUIRED_LANE_NAMES)
-    assert total_repos >= 65
+    assert total_repos >= 64
 
 
 @pytest.mark.parametrize(
