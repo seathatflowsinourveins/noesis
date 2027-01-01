@@ -2550,7 +2550,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint aligned with banked_api_sota workloads.json command templates."""
+    """CLI entrypoint."""
     parser = _build_cli_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     provider: GenAiProvider = cast(GenAiProvider, args.provider)

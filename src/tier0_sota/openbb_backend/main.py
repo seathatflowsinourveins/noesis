@@ -617,7 +617,7 @@ WIDGETS: dict[str, dict[str, Any]] = {
         ],
     },
     "tier0_persymbol_tca_parity_strata": {
-        "name": "Per-Symbol Sim-vs-Paper TCA Parity Strata & PA1..PA3 Fills",
+        "name": "Per-Symbol Paper TCA Parity Strata & PA1..PA3 Fills",
         "description": (
             "Per-symbol implementation shortfall & L1 markout strata from "
             "tca_parity_reconciliation_manifest.json joined with live paper_lane_pa1..pa3.duckdb."
@@ -1143,7 +1143,7 @@ def _detect_upstream_engine_label(filename: str) -> str:
     if "ml4t" in low:
         return "ml4t-diagnostic"
     if "shap" in low:
-        return "SHAP / shapiq"
+        return "SHAP"
     if "lean" in low or "quantconnect" in low:
         return "QuantConnect LEAN"
     if "nautilus" in low:
@@ -6014,7 +6014,13 @@ def persymbol_unified_scorecard(
     from_parquet = _query_unified_summary_parquet(sym_f, scope_f)
     if from_parquet is not None:
         # Materialized observer columns may outlive their source. Refresh all of them.
-        cached = ("tv_staged_tickets_count", "tv_staged_presets_count")
+        cached = (
+            "tv_staged_tickets_count",
+            "tv_staged_presets_count",
+            # Only a file from before the replay of the paper fills was removed has these two.
+            "tca_parity_slippage_drift_bps",
+            "tca_parity_fill_rate_drift",
+        )
         from_parquet["columnDefs"] = [
             col for col in from_parquet["columnDefs"] if col["field"] not in cached
         ] + [
@@ -6081,17 +6087,10 @@ def persymbol_unified_scorecard(
         sym = str(st.get("symbol") or "").upper()
         if not sym:
             continue
-        entry = parity_by_sym.setdefault(
-            sym,
-            {"strata": 0, "within_2x": True, "paper_fills": 0, "notional": 0.0, "slip_w": 0.0},
-        )
+        entry = parity_by_sym.setdefault(sym, {"strata": 0, "within_2x": True, "paper_fills": 0})
         entry["strata"] += 1
         entry["within_2x"] = entry["within_2x"] and bool(st.get("parity_within_2x_envelope", True))
-        fills = int(st.get("paper_fills_count") or 0)
-        notional = float(st.get("notional_usd") or 0.0)
-        entry["paper_fills"] += fills
-        entry["notional"] += notional
-        entry["slip_w"] += float(st.get("slippage_bps_drift") or 0.0) * max(notional, 1.0)
+        entry["paper_fills"] += int(st.get("paper_fills_count") or 0)
 
     exec_doc, _ = _read_evidence(MANIFEST_DIR / _EXECUTION)
     paper_pos_by_sym: dict[str, dict[str, Any]] = {
@@ -6226,21 +6225,16 @@ def persymbol_tca_parity_strata(
             continue
         rows.append(
             {
-                "source": "SHADOW_REPLAY_PARITY",
+                "source": "TCA_PARITY",
                 "symbol": sym,
                 "leg": st_leg,
                 "session_bucket": str(st.get("session_bucket") or ""),
                 "order_type": str(st.get("order_type") or ""),
                 "paper_orders": int(st.get("paper_orders_count") or 0),
                 "paper_fills": int(st.get("paper_fills_count") or 0),
-                "sim_fills": int(st.get("sim_fills_count") or 0),
                 "notional_usd": _opt_num(st.get("notional_usd"), 2),
                 "paper_slip_bps": _opt_num(st.get("paper_mean_slippage_bps"), 3),
-                "sim_slip_bps": _opt_num(st.get("sim_mean_slippage_bps"), 3),
-                "slip_drift_bps": _opt_num(st.get("slippage_bps_drift"), 3),
-                "fill_rate_drift": _opt_num(st.get("fill_rate_drift"), 4),
-                "stop_trigger_drift": _opt_num(st.get("stop_trigger_drift"), 4),
-                "pnl_drift_bps": _opt_num(st.get("pnl_attribution_drift"), 3),
+                "paper_markout_60s_bps": None,
                 "parity_within_2x": bool(st.get("parity_within_2x_envelope", False)),
             }
         )
@@ -6291,14 +6285,9 @@ def persymbol_tca_parity_strata(
                             "order_type": str(mode or ""),
                             "paper_orders": None,
                             "paper_fills": int(fills or 0),
-                            "sim_fills": None,
                             "notional_usd": _opt_num(notional, 2),
                             "paper_slip_bps": _opt_num(mean_is, 3),
-                            "sim_slip_bps": None,
-                            "slip_drift_bps": None,
-                            "fill_rate_drift": None,
-                            "stop_trigger_drift": None,
-                            "pnl_drift_bps": _opt_num(mean_m60, 3),
+                            "paper_markout_60s_bps": _opt_num(mean_m60, 3),
                             "parity_within_2x": bool(
                                 mean_is is not None and abs(float(mean_is)) <= 16.0
                             ),
@@ -6321,14 +6310,9 @@ def persymbol_tca_parity_strata(
                 "order_type": "NONE",
                 "paper_orders": 0,
                 "paper_fills": 0,
-                "sim_fills": 0,
                 "notional_usd": 0.0,
                 "paper_slip_bps": None,
-                "sim_slip_bps": None,
-                "slip_drift_bps": None,
-                "fill_rate_drift": None,
-                "stop_trigger_drift": None,
-                "pnl_drift_bps": None,
+                "paper_markout_60s_bps": None,
                 "parity_within_2x": None,
             }
         )

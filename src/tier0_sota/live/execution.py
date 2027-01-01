@@ -458,24 +458,6 @@ async def _publish_resp_once(
                 await asyncio.wait_for(writer.wait_closed(), timeout=0.05)
 
 
-def publish_valkey_once(
-    payload: Mapping[str, Any] | str,
-    *,
-    host: str = DEFAULT_VALKEY_HOST,
-    port: int = DEFAULT_VALKEY_PORT,
-    channel: str = DEFAULT_VALKEY_EXECUTION_CHANNEL,
-    timeout_s: float = 0.25,
-) -> bool:
-    """Synchronously publish one JSON payload to Valkey (best-effort, never raises)."""
-    body = payload if isinstance(payload, str) else json.dumps(payload, separators=(",", ":"))
-    try:
-        return asyncio.run(
-            _publish_resp_once(body, host=host, port=port, channel=channel, timeout_s=timeout_s)
-        )
-    except (OSError, RuntimeError, TimeoutError):
-        return False
-
-
 def build_valkey_execution_payload(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     """Attach OpenBB /ws/live_positions `rows` (keyed by `POS:<acct>:<sym>`) to execution state."""
     rows: list[dict[str, Any]] = []
@@ -28471,6 +28453,10 @@ def run_execution(
                     valkey_pub.close()
 
 
+def _preset_sha256(item: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(item, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def _verify_staged_tv_confirmation(
     item: dict[str, Any], doc: dict[str, Any], expected_preset_sha256: str | None
 ) -> None:
@@ -28482,10 +28468,7 @@ def _verify_staged_tv_confirmation(
             and re.fullmatch(r"[0-9a-f]{64}", expected_preset_sha256) is not None
         ):
             raise PermissionError("invalid expected_preset_sha256 (need 64 lowercase hex digits)")
-        actual_preset_sha = hashlib.sha256(
-            json.dumps(item, sort_keys=True, default=str).encode("utf-8")
-        ).hexdigest()
-        if actual_preset_sha != expected_preset_sha256:
+        if _preset_sha256(item) != expected_preset_sha256:
             raise PermissionError(
                 "Staged TV preset changed after preview confirmation (preset_sha256 mismatch)"
             )
@@ -28624,12 +28607,6 @@ def _mover_prior_close(row: Mapping[str, Any] | None) -> Decimal | None:
         if val.is_finite() and val > 0:
             return val
     return None
-
-
-def _lookup_mover_prior_close(
-    manifest_dir: Path, symbol: str, doc: Mapping[str, Any] | None = None
-) -> Decimal | None:
-    return _mover_prior_close(_lookup_mover_entry(manifest_dir, symbol, doc))
 
 
 _SSR_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -29445,6 +29422,7 @@ def submit_confirmed_tv_preset_live(
     farm: PaperFarmCoordinator | None = None,
     data_client: Any | None = None,
     expected_preset_sha256: str | None = None,
+    price_limit: Decimal | None = None,
 ) -> dict[str, Any]:
     """Tier 2 operator-confirmed TradingView preset handoff onto ``ALPACA_LIVE_PRO_LINE_1000``.
 
@@ -29454,6 +29432,9 @@ def submit_confirmed_tv_preset_live(
     4-session lossless trailing order preset (RTH ``STOP_MARKET`` via OTO vs ``PRE_MARKET`` /
     ``AFTER_HOURS`` 35bp / ``OVERNIGHT`` 50bp collared ``STOP_LIMIT`` with ``outside_rth=True``),
     and submits strictly through ``lane.broker_submit(..., intent='OPERATOR_CONFIRMED_ENTRY')``.
+
+    A real order needs ``expected_preset_sha256`` and ``price_limit``, the worst limit price the
+    operator accepts. A dry run needs neither and returns ``preset_sha256`` and ``entry_limit``.
     """
     if isinstance(qty, bool) or not isinstance(qty, int) or qty < 1:
         raise ValueError(f"Confirmed TV live order qty must be a positive integer, got {qty!r}")
@@ -29507,6 +29488,16 @@ def submit_confirmed_tv_preset_live(
         origin = "DIRECT_SHORT_ETB"
     else:
         origin = "TV_HALF_AUTO_CONFIRMED_LIVE"
+
+    if price_limit is not None and not (
+        isinstance(price_limit, Decimal) and price_limit.is_finite() and price_limit > 0
+    ):
+        raise ValueError(f"price_limit must be a positive Decimal, got {price_limit!r}")
+    if not dry_run and (expected_preset_sha256 is None or price_limit is None):
+        raise PermissionError(
+            "A live order needs expected_preset_sha256 and price_limit. Its dry run prints "
+            "preset_sha256 and entry_limit."
+        )
 
     if not cost_calibration_allows_entry(evidence_dir, environment="LIVE"):
         raise PermissionError(
@@ -29597,6 +29588,13 @@ def submit_confirmed_tv_preset_live(
         arrival_price = (bid + ask) / Decimal("2")
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         entry_limit = engine.compute_collared_entry_limit_price(ref_price, route_side, entry_collar)
+        if price_limit is not None and (
+            entry_limit > price_limit if route_side == "LONG" else entry_limit < price_limit
+        ):
+            raise PermissionError(
+                f"Nothing sent: the {route_side} limit {entry_limit} for {sym} is worse than the "
+                f"confirmed price limit {price_limit}"
+            )
         if route_side == "SHORT" and (
             is_row_ssr_active(raw_preset, symbol=sym, now_utc=now)
             or _lookup_mover_ssr_active(evidence_dir, sym, now_utc=now)
@@ -29737,6 +29735,7 @@ def submit_confirmed_tv_preset_live(
             "auto_adopted_by_engine": True,
             "staged_source": staged_source.name,
             "alert_id": str(validated["alert_id"]),
+            "preset_sha256": _preset_sha256(raw_preset),
             "symbol": sym,
             "side": route_side,
             "qty": qty,

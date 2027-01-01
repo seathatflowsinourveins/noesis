@@ -317,8 +317,8 @@ def _usable_instant(raw: Any, observed: datetime) -> datetime | None:
         if offset[0] == "-":
             shift = -shift
     try:
-        local = datetime(year, month, day, hour, minute, second, int(fraction.ljust(6, "0")))
-        instant = (local - shift).replace(tzinfo=UTC)
+        micros = int(fraction.ljust(6, "0"))
+        instant = datetime(year, month, day, hour, minute, second, micros, UTC) - shift
     except (ValueError, OverflowError):
         return None
     return instant if instant <= observed else None

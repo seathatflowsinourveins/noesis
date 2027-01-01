@@ -62,7 +62,7 @@ _BPS_DIV = Decimal("10000")
 _BORROW_DAY_COUNT = Decimal("360")
 _RTH_OPEN_ET = time(9, 30)
 _RTH_CLOSE_ET = time(16, 0)
-_SYNTH_BOOK_QTY = 1_000_000
+_SYNTH_BOOK_QTY = 10_000_000_000  # NautilusTrader's size for unlimited books
 
 
 def _ns_to_et_datetime(ts_ns: int) -> datetime:
@@ -216,9 +216,6 @@ class RegShoRule201SsrModule(SimulationModule):
             self._prior_close[sym] = self._prior_close[sym] / split_ratio
         if split_ratio > _ZERO and sym in self._last_close:
             self._last_close[sym] = self._last_close[sym] / split_ratio
-
-    def prior_close_for(self, symbol: str) -> Decimal | None:
-        return self._prior_close.get(symbol.upper())
 
     def is_ssr_active(self, symbol: str, ts_ns: int | None = None) -> bool:
         sym = symbol.upper()
@@ -641,6 +638,7 @@ class ShortBorrowCtbRecallModule(SimulationModule):
         self._active_short_qty: dict[str, Decimal] = {}
         self._active_long_qty: dict[str, Decimal] = {}
         self._accrued_days: set[tuple[str, date]] = set()
+        self._prepaid_lots: dict[tuple[str, date, int], int] = {}
         self._recalled_symbols: set[str] = set()
         self._recall_penalties_charged: set[tuple[str, int]] = set()
         self._current_ts_ns: int = 0
@@ -656,6 +654,7 @@ class ShortBorrowCtbRecallModule(SimulationModule):
         self._active_short_qty.clear()
         self._active_long_qty.clear()
         self._accrued_days.clear()
+        self._prepaid_lots.clear()
         self._recalled_symbols.clear()
         self._recall_penalties_charged.clear()
         self._current_ts_ns = 0
@@ -763,16 +762,26 @@ class ShortBorrowCtbRecallModule(SimulationModule):
             self._active_short_qty[sym] = qty
             mark_px = self._last_price.get(sym) or Decimal(str(pos.avg_px_open))
 
-            # 1. Daily CTB accrual (once per symbol per ET trading date).
+            # 1. Daily CTB accrual (once per symbol per ET trading date). Friday's fee pays for
+            #    Saturday and Sunday in advance, for the round lots that this position has then.
             day_key = (sym, session_day)
-            if self.config.accrue_same_day_intraday and day_key not in self._accrued_days:
+            due_qty = qty - self._prepaid_lots.get((sym, session_day, pos.ts_opened), 0)
+            if (
+                self.config.accrue_same_day_intraday
+                and due_qty > _ZERO
+                and day_key not in self._accrued_days
+            ):
+                due_lots = _round_lot_up(due_qty, self.config.round_lot_size)
                 fee_usd, accrual_days = self.compute_daily_ctb_usd(
                     symbol=sym,
-                    short_qty=qty,
+                    short_qty=due_qty,
                     mark_price=mark_px,
                     session_day=session_day,
                 )
                 self._accrued_days.add(day_key)
+                for ahead in range(1, accrual_days):
+                    paid_day = session_day + timedelta(days=ahead)
+                    self._prepaid_lots[sym, paid_day, pos.ts_opened] = due_lots
                 if fee_usd > _ZERO:
                     self.total_ctb_fee_usd += fee_usd
                     adjustments.append(nm.Money(-float(fee_usd), ccy))
@@ -780,8 +789,8 @@ class ShortBorrowCtbRecallModule(SimulationModule):
                         {
                             "symbol": sym,
                             "session_date": session_day.isoformat(),
-                            "short_qty": float(qty),
-                            "round_lot_qty": _round_lot_up(qty, self.config.round_lot_size),
+                            "short_qty": float(due_qty),
+                            "round_lot_qty": due_lots,
                             "mark_price": float(mark_px),
                             "annual_ctb_rate": float(self.annual_rate_for(sym)),
                             "accrual_days": accrual_days,
@@ -1008,11 +1017,6 @@ class PitCorporateActionsModule(SimulationModule):
         cur_fac = self._cumulative_split_factor.get(sym, _ONE)
         return cur_fac / entry_fac
 
-    def adjust_stop_price_for_split(self, symbol: str, pre_split_stop: Decimal) -> Decimal:
-        """Translate a pre-split stop price onto the current post-split quote basis."""
-        fac = self.position_price_multiplier(symbol)
-        return pre_split_stop / fac if fac > _ZERO else pre_split_stop
-
     def pre_process(self, _data: Any) -> None:
         sym = _extract_symbol(_data)
         ts_ns = _extract_event_ts_ns(_data)
@@ -1130,6 +1134,7 @@ class UsEquitiesMicrostructureFillModel(FillModel):
         luld_module: LuldHaltReopenModule | None = None,
         borrow_module: ShortBorrowCtbRecallModule | None = None,
         corp_actions_module: PitCorporateActionsModule | None = None,
+        stops_at_market_price: bool = False,
     ) -> None:
         super().__init__()
         if not (0.0 <= prob_fill_on_limit <= 1.0):
@@ -1145,6 +1150,7 @@ class UsEquitiesMicrostructureFillModel(FillModel):
         self.luld_module = luld_module
         self.borrow_module = borrow_module
         self.corp_actions_module = corp_actions_module
+        self.stops_at_market_price = bool(stops_at_market_price)
         self._suppress_next_nautilus_tick_slip = False
 
     def is_limit_filled(self) -> bool:
@@ -1353,6 +1359,17 @@ class UsEquitiesMicrostructureFillModel(FillModel):
                     q_ask = q_ask + _RULE612_PENNY_TICK
             return self._make_single_level_book(instrument, q_bid, max(q_bid, q_ask))
 
+        # 7. Optional: a stop trades at the best price, as in step 6 and with NautilusTrader's
+        #    `BestPriceFillModel`. Otherwise it gets its own price if the bar moves through it.
+        if (
+            self.stops_at_market_price
+            and order.order_type == nm.OrderType.STOP_MARKET
+            and best_bid is not None
+            and best_ask is not None
+        ):
+            return self._make_single_level_book(
+                instrument, best_bid.as_decimal(), best_ask.as_decimal()
+            )
         return None
 
 

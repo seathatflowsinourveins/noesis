@@ -319,6 +319,8 @@ def test_r28_flatten_cancels_an_order_resting_beside_its_working_close(
             mine = [o for o in self._active_orders(a[0]) if EXIT_TAG in (o.tags or ())]
             working = any(o.order_type == _MKT for o in mine)
             super()._flatten(*a, **k)
+            closes = [o.status for o in self._active_orders(a[0]) if o.order_type == _MKT]
+            self.cancels_of_working_close += closes.count(_ST.PENDING_CANCEL)
             if first and from_bar:
                 self.close_seen = working
                 self.after = getattr(self.cache.order(self.beside.client_order_id), "status", None)

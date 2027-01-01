@@ -25,7 +25,7 @@
     },
     "redactions_and_sanitizations_applied": [
       "All 40-hex Git commit SHAs truncated to 12-char lowercase hex prefixes (0 raw 40-hex strings).",
-      "Model IDs matched by the legacy patterns of test_zero_new_legacy_model_ratchet_across_repo and sota_upstream_convergence_gate.py are omitted. Exception by name: gemini-4-argon, which neither pattern matches and evals/banked_api_sota/planner.py refuses, stays listed under excluded_or_banned_in_repo_policy.",
+      "Model IDs matched by the legacy patterns of test_zero_new_legacy_model_ratchet_across_repo and sota_upstream_convergence_gate.py are omitted. Exception by name: gemini-4-argon, which neither pattern matches and evals/decimal_meter.py refuses because it holds no price for it, stays listed under excluded_or_banned_in_repo_policy.",
       "Late Drop #2 retired legacy model mention sanitized to count+note for the same ratchet.",
       "All impersonator references normalized to bare domain strings (github.com/jev-ai, thejevai.com) with zero scheme-prefixed URLs.",
       "Zero local home paths, zero personal emails, and zero raw secrets."
@@ -234,7 +234,7 @@
           "rules/zero_self_invention.yml"
         ],
         "verification": "pytest tests/test_w63_zero_self_invention_provenance_gate.py + ast-grep (30/30 error rules)",
-        "scope": "Enforces upstream-map.toml [files.*] provenance on tracked code files, restricts own-logic solely to src/tier0_sota/risk.py, enforces [self_invention_debt_register] ratchet_cap = 6, and blocks 9 firewalled PR review frameworks."
+        "scope": "Enforces upstream-map.toml [files.*] provenance on tracked code files, restricts own-logic solely to src/tier0_sota/risk.py, enforces [self_invention_debt_register] ratchet_cap, and blocks 9 firewalled PR review frameworks."
       },
       {
         "control_id": "lane_upstream_wiring_verifier",
@@ -290,7 +290,7 @@
       {
         "repo": "cheaper-inference/OmniRoute",
         "status": "active_in_repo_verified",
-        "pinned_in_repo": "v3.8.55 (ADR-0059; in upstream-map.toml only in the liveness contract of scripts/run_multi_runtime_convergence.py)",
+        "pinned_in_repo": "v3.8.55 (ADR-0059; upstream-map.toml names no version since 2026-12-31)",
         "observed_live_tag_2026_12_21": "v3.8.55",
         "commit_sha_prefix_12": "07315b10ac32",
         "spdx": "MIT",
@@ -977,7 +977,7 @@
       {
         "target": "gemini-4-argon",
         "status": "retired_models",
-        "rationale": "Refused as a legacy model by evals/banked_api_sota/planner.py."
+        "rationale": "Refused by evals/decimal_meter.py, which holds no price for it."
       }
     ]
   },
@@ -1097,7 +1097,7 @@
       "topic_id": "T03",
       "slug": "model_pools_gateway_embeddings",
       "canonical_sha256": "443420c0d5da07edec2b62d664eff7e1ccc5cef48dbb594bb7d951cfbb7f0914",
-      "active_in_repo_verified": "cheaper-inference/OmniRoute v3.8.55 (:20128 API-key-only loopback router per ADR-0059 and upstream-map.toml), fnox 1.52.0 + age 1.4.0, grafana 13.4.0 (:13001), native OAuth kept off the gateway by configuration (interactive_oauth_admitted=false), and embeddinggemma-2:740m-q8_0 as the configured default in docker/xerj.toml.",
+      "active_in_repo_verified": "cheaper-inference/OmniRoute v3.8.55 (:20128 API-key-only loopback router per ADR-0059), fnox 1.52.0 + age 1.4.0, grafana 13.4.0 (:13001), native OAuth kept off the gateway by configuration (interactive_oauth_admitted=false), and embeddinggemma-2:740m-q8_0 as the configured default in docker/xerj.toml.",
       "researched_candidates_not_adopted": [
         "maximhq/bifrost transports/v2.9.2",
         "agentgateway/agentgateway v1.8.1",

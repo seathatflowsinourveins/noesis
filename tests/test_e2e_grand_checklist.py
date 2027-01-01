@@ -624,7 +624,7 @@ def _default_state() -> dict[str, Any]:
         "wsl_bifrost_relay_http_code": 404,
         "wsl_ollama_non_embed": False,
         "wsl_ollama_stale_venv": False,
-        "wsl_ruff_ver": "0.17.6",
+        "wsl_ruff_ver": "0.17.8",
         "wsl_plugin_bad_ver": False,
         "wsl_cbm_ready": True,
         "wsl_xerj_ok": True,
@@ -644,7 +644,7 @@ def _default_state() -> dict[str, Any]:
         "win_orca_env_stale_rt": False,
         "win_orca_env_has_6771": False,
         "win_agy_verify_ok": True,
-        "win_prek_ver": "0.5.12",
+        "win_prek_ver": "0.6.2",
         "win_scheduled_task_access_denied": False,
         "win_smb_access_denied": False,
         "win_paper_farm_state": "Ready",
@@ -1017,7 +1017,7 @@ class E2EFixtureEnv:
             "WIN_PWSH_EXE": str(self.wsl_bin / "pwsh.exe"),
             "WIN_TAILSCALE_EXE": str(self.wsl_bin / "tailscale.exe"),
             "WIN_AGY_REPO": "C:\\Workspaces\\agy-sota-convergence",
-            "EXPECTED_WIN_PREK_VER": "0.5.12",
+            "EXPECTED_WIN_PREK_VER": "0.6.2",
             "WIN_PAPER_FARM_TASK": "\\Noesis Paper Farm Observation",
             "WIN_PAPER_FARM_RESILIENT_TASK": "\\Noesis-Paper-Farm-Observe-Resilient",
             "WIN_KEEPUP_TASK": "\\Noesis Orca Mesh Keep-Up",
@@ -1343,7 +1343,7 @@ sys.exit(1)
             f"""#!/usr/bin/env python3
 import json
 s = json.load(open({st!r}))
-print("prek " + s.get("win_prek_ver", "0.5.12"))
+print("prek " + s.get("win_prek_ver", "0.6.2"))
 """,
         )
 
@@ -1746,14 +1746,14 @@ elif args[:2] == ["plugin", "list"]:
         # L8/L9/L10 pinned tool version shims
         tool_outputs = {
             "osv-scanner": "osv-scanner version: 2.7.1",
-            "syft": "syft 1.57.2",
-            "trivy": "Version: 0.76.2",
+            "syft": "syft 1.58.0",
+            "trivy": "Version: 0.77.0",
             "ty": "ty 0.0.113",
             "gitleaks": "v8.30.1",
             "zizmor": "zizmor 1.33.1",
             "actionlint": "1.7.12",
             "shellcheck": "ShellCheck\nversion: 0.11.0",
-            "prek": "prek 0.5.12",
+            "prek": "prek 0.6.2",
             "skillevaluator": "skillevaluator 1.2.1",
             "zensical": "zensical 0.1.4",
         }
@@ -1764,7 +1764,7 @@ elif args[:2] == ["plugin", "list"]:
             self.wsl_bin / "ruff",
             f"""#!/usr/bin/env python3
 import json
-print("ruff " + json.load(open({st!r})).get("wsl_ruff_ver", "0.17.6"))
+print("ruff " + json.load(open({st!r})).get("wsl_ruff_ver", "0.17.8"))
 """,
         )
 
@@ -1774,7 +1774,7 @@ print("ruff " + json.load(open({st!r})).get("wsl_ruff_ver", "0.17.6"))
 import json, sys
 s = json.load(open({st!r}))
 if "--version" in sys.argv:
-    print("ast-grep 0.51.3")
+    print("ast-grep 0.51.4")
     sys.exit(0)
 sys.exit(0 if s.get("wsl_ast_grep_ok", True) else 1)
 """,

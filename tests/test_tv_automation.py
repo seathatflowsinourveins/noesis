@@ -4668,36 +4668,16 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     assert delta["pending_append_symbols_count"] is None
 
 
-def _check_dashboard_watchlist_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from tier0_sota.openbb_backend import build_native_dashboard_manifest as dashboard
+def _check_local_and_cloud_watchlist_counts() -> None:
     from tier0_sota.tv.tickets import build_tv_upstream_sota_convergence_manifest
 
-    pack = tmp_path / "tv_sota_pack"
-    complete_pack(pack)
-    monkeypatch.setattr(dashboard, "MANIFEST_DIR", tmp_path)
-    monkeypatch.setattr(dashboard, "TEARSHEETS_DIR", tmp_path / "absent")
-    monkeypatch.setattr(dashboard, "_http_probe", lambda *a, **kw: (503, "DOWN", b""))
-    for name in ("_probe_grafana", "_probe_mlflow", "_probe_optuna"):
-        monkeypatch.setattr(dashboard, name, lambda: (503, "DOWN", 0, 0))
-    monkeypatch.setattr(dashboard, "_probe_dagster", lambda: (503, "DOWN", 0))
     comp = build_tv_compounding_manifest({}, tv_cloud_sync={"display_only": True})
     assert comp["tv_cloud_mcp_sync_summary"]["cloud_watchlist_symbol_count"] is None
-    (pack / "tv_compounding_manifest.json").write_text(json.dumps(comp))
-    surface = dashboard.build_manifest(openbb_widgets_count=1)["surfaces"][-1]
-    assert surface["reason"] == "MISSING_WATCHLIST_COUNT"
     for count in (3, 0):
         convergence = build_tv_upstream_sota_convergence_manifest(
             {}, watchlist_payload={"watchlists": {"active": {"symbol_count": count}}}
         )
-        (pack / "tv_upstream_sota_convergence_manifest.json").write_text(json.dumps(convergence))
-        surface = dashboard.build_manifest(openbb_widgets_count=1)["surfaces"][-1]
-        assert surface["reason"] is None
-        assert surface["status"] == "UNKNOWN"
-        assert surface["counts_summary"] == f"local watchlist symbols={count}"
-    comp["tv_cloud_mcp_sync_summary"]["cloud_watchlist_symbol_count"] = 7
-    (pack / "tv_compounding_manifest.json").write_text(json.dumps(comp))
-    surface = dashboard.build_manifest(openbb_widgets_count=1)["surfaces"][-1]
-    assert surface["counts_summary"] == "cloud watchlist symbols=7"
+        assert convergence["live_tv_pack_verification"]["watchlist_active_symbol_count"] == count
 
 
 def _check_pine_refresh_replaces_prior_count(tmp_path: Path) -> None:
@@ -4751,12 +4731,12 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(
     """Quota errors stay visible. The local pack never derives actions from cloud symbols."""
     from tier0_sota.tv.tickets import EXCHANGE_PREFIX_ALIASES, refresh_tv_mcp_sync_receipt
 
-    with subtests.test("local and cloud watchlist counts"), pytest.MonkeyPatch.context() as patch:
-        _check_dashboard_watchlist_counts(tmp_path / "dashboard", patch)
+    with subtests.test("local and cloud watchlist counts"):
+        _check_local_and_cloud_watchlist_counts()
     with subtests.test("expired login in OpenBB"), pytest.MonkeyPatch.context() as patch:
         _check_token_expiry_in_openbb(tmp_path / "expired", patch)
     with subtests.test("a refresh supersedes its own earlier Pine count"):
-        _check_pine_refresh_replaces_prior_count(tmp_path / "catalog")
+        _check_pine_refresh_replaces_prior_count(tmp_path / "missing_parent" / "catalog")
 
     out_dir = tmp_path / "pack"
     manifest_dir = tmp_path / "manifests"

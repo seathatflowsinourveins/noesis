@@ -679,7 +679,7 @@ def _run_adr0028_analytics(
             "shapiq": {
                 "index": shapiq_res["index"],
                 "top_interaction": shapiq_res.get("top_interaction"),
-                "shapiq_version": shapiq_res["shapiq_version"],
+                "shap_version": shapiq_res["shap_version"],
             },
             "mapie_conformal": {
                 "method": conf_res["method"],
@@ -871,7 +871,7 @@ def _run_adr0028_analytics(
             "explainer_backend": shapiq_res.get("explainer_backend"),
             "top_interaction": shapiq_res.get("top_interaction"),
             "pairwise_top3": (shapiq_res.get("pairwise_interactions") or [])[:3],
-            "shapiq_version": shapiq_res["shapiq_version"],
+            "shap_version": shapiq_res["shap_version"],
         },
         "mapie_conformal": {
             "method": conf_res["method"],

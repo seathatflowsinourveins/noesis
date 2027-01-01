@@ -158,6 +158,40 @@ def test_projected_spend_rejects_invalid_token_counts() -> None:
                 )
 
 
+@pytest.mark.parametrize(
+    ("provider", "model", "rate", "limit"),
+    [
+        ("google", "gemini-embedding-2", "0.20", 8192),
+        ("openai", "text-embedding-3-large", "0.13", 8191),
+    ],
+)
+def test_embedding_spend_and_input_limit(
+    provider: dm.GenAiProvider, model: str, rate: str, limit: int
+) -> None:
+    def project(tokens: int, max_output_tokens: int = 0, **writes: Any) -> Decimal:
+        return dm._assert_projected_spend_within_budget(
+            provider=provider,
+            model=model,
+            estimated_input_tokens=tokens,
+            max_output_tokens=max_output_tokens,
+            is_batch=False,
+            daily_budget_usd=Decimal(1),
+            **writes,
+        )
+
+    assert project(limit) == Decimal(rate) * limit / 1_000_000
+    with pytest.raises(ValueError, match="max_input_tokens"):
+        project(limit + 1)
+    if provider == "google":
+        for field in (
+            "max_output_tokens",
+            "estimated_cache_write_1h_tokens",
+            "estimated_cache_write_5m_tokens",
+        ):
+            with pytest.raises(ValueError, match="only text input"):
+                project(1, **{field: 1})
+
+
 def test_astra_long_context_and_write_costs() -> None:
     from tier0_sota.catalyst_research import (
         OmniRouteDirectPolicyError,
@@ -829,7 +863,7 @@ def test_reflection_uses_one_frontier_default_and_preserves_overrides() -> None:
 
     result = run_catalyst_dspy_reflection("filing")
     assert result["models_requested"] == ("openai/gpt-6.3-astra",)
-    frontier_override = ("gemini/gemini-4-neon", "anthropic/claude-opus-5-5")
+    frontier_override = ("gemini/gemini-4-neon", "anthropic/claude-opus-5-6")
     over = run_catalyst_dspy_reflection("filing", models=frontier_override)
     assert over["models_requested"] == frontier_override
     assert over["max_tokens"] == 5120

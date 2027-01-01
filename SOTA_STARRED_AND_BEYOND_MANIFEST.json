@@ -438,8 +438,7 @@
         "lightgbm-org/LightGBM",
         "catboost/catboost",
         "shap/shap",
-        "NorskRegnesentral/skchange",
-        "mmschlk/shapiq"
+        "NorskRegnesentral/skchange"
       ],
       "artifacts": [
         "src/tier0_sota/discovery.py"
@@ -526,6 +525,7 @@
         "pschanely/CrossHair (isolated uvx crosshair-tool==0.0.114)",
         "boxed/mutmut (v3.9.0 isolated WSL report-only)",
         "osprey-oss/deptry",
+        "import-linter/import-linter",
         "aquasecurity/trivy (vuln/secret/misconfig + just license-audit fs/rootfs SPDX wired into just security)",
         "anchore/syft",
         "koalaman/shellcheck",
@@ -774,7 +774,6 @@
     "L12": {
       "name": "Tabular Foundation, Time-Series Foundation, Drift & Attribution",
       "graduated_or_admitted_entries": [
-        "mmschlk/shapiq",
         "NorskRegnesentral/skchange"
       ],
       "unadmitted_watch_candidates": [
@@ -838,11 +837,9 @@
           "slug": "mmschlk/shapiq",
           "alias": "shapiq",
           "spdx": "MIT",
-          "status": "graduated",
-          "graduated_to": "L2",
-          "version": "1.8.0",
+          "status": "retired_superseded",
           "adr": "ADR-0028",
-          "trigger": "interaction Shapley attribution (GRADUATED to active L2 in ADR-0028: compute_shapiq_interactions in src/tier0_sota/discovery.py)"
+          "trigger": "a study needs Shapley interactions above order 2 or for a model without a tree explainer"
         },
         {
           "slug": "evidentlyai/evidently",
@@ -1884,13 +1881,7 @@
             "repo": "shap/shap",
             "version": "0.54.1",
             "spdx": "MIT",
-            "api": "TreeExplainer exact additivity attribution (values feed the ml4t dashboards and DuckDB tables)"
-          },
-          {
-            "repo": "mmschlk/shapiq",
-            "version": "1.8.0",
-            "spdx": "MIT",
-            "api": "k-SII order-2 interaction attribution (DuckDB interaction table)"
+            "api": "TreeExplainer exact additivity and order-2 interaction attribution (values feed the ml4t dashboards and DuckDB tables)"
           },
           {
             "repo": "caddyserver/caddy",
@@ -2833,7 +2824,7 @@
       "first_patched_version": null,
       "verified_date": "2026-12-30",
       "disposition": "unreachable_in_repo_monitor_for_upstream_patch",
-      "reachability": "pred_contrib=True (src/tier0_sota/research.py:218) operates only on in-process self-trained estimators in offline studies; lgb.Booster(model_file=...) (scripts/run_h121_prewall_study.py:684, scripts/run_h122_prewall_study.py:765) loads only locally generated stage_dir artifacts; zero untrusted external model loading",
+      "reachability": "pred_contrib=True (src/tier0_sota/research.py:220) operates only on in-process self-trained estimators in offline studies; no repository code loads a LightGBM model file",
       "reopen_trigger": "Upgrade after upstream publishes a patched lightgbm release and clears the 7-day cooldown"
     }
   }

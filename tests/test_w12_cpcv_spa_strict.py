@@ -410,6 +410,17 @@ def test_arm_whose_variance_overflows_invalidates_the_panel() -> None:
     )
 
 
+@pytest.mark.parametrize(("trials", "expected"), [(100, 0.9004), (46, 0.9505)])
+def test_dsr_matches_the_worked_example_of_bailey_and_lopez_de_prado(
+    trials: int, expected: float
+) -> None:
+    """Their 2014 example: 1250 days, a Sharpe ratio of 2.5 a year, skewness -3, kurtosis 10."""
+    x = np.where(np.arange(1250) < 105, -1.0, 1.0)  # 105 losing days give those moments, rounded
+    returns = 0.01 * ((x - x.mean()) / x.std(ddof=1) + 2.5 / math.sqrt(250))
+    rep = _falsify(returns, n_trials_total=trials, variance_trials=0.5 / 250)
+    assert rep["dsr"] == pytest.approx(expected, abs=5e-4)
+
+
 def test_dsr_uses_native_arm_variance_and_explicit_pbo_takes_precedence() -> None:
     mat = _panel()
     series = _dated(mat)

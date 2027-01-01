@@ -2638,3 +2638,77 @@ def test_dagster_paper_farm_performance_snapshot_materialize_six_fixtures(
     assert witness_mismatch_out["present"] is False
     assert witness_mismatch_out["valid"] is False
     assert witness_mismatch_out["status"] == "digest_mismatch"
+
+
+def test_nonstop_loop_stage4_refresh_and_optuna_env_no_home_leak(tmp_path: Path) -> None:
+    import duckdb
+    from scripts import run_nonstop_compounding_loop as loop
+
+    state_db = tmp_path / "tier0-sota-state" / "mlflow" / "optuna.db"
+    state_db.parent.mkdir(parents=True, exist_ok=True)
+    state_db.touch()
+    extra_env, meta = loop._resolve_optuna_mlflow_env({}, home_dir=tmp_path)
+    assert extra_env["TIER0_OPTUNA_STORAGE"] == f"sqlite:///{state_db}"
+    assert extra_env["MLFLOW_TRACKING_URI"] == "http://127.0.0.1:15000"
+    assert extra_env["MLFLOW_TRACKING_URI"] == loop.DEFAULT_MLFLOW_TRACKING_URI
+    assert meta["optuna_storage_configured"] is True
+    assert meta["mlflow_tracking_uri_configured"] is True
+    assert str(tmp_path) not in json.dumps(meta)
+
+    override_env, override_meta = loop._resolve_optuna_mlflow_env(
+        {"MLFLOW_TRACKING_URI": "http://127.0.0.1:5000"},
+        home_dir=tmp_path,
+    )
+    assert override_env["MLFLOW_TRACKING_URI"] == "http://127.0.0.1:5000"
+    assert override_meta["mlflow_tracking_uri_configured"] is True
+    assert str(tmp_path) not in json.dumps(override_meta)
+
+    manifests_dir = tmp_path / "manifests"
+    _seed_paper_manifests(manifests_dir)
+    with duckdb.connect(str(manifests_dir / "paper_lane_pa1.duckdb")) as db:
+        db.execute(
+            "CREATE TABLE paper_tca_fills("
+            "ts_utc TEXT, account TEXT, lane_id TEXT, broker_order_id TEXT, "
+            "symbol TEXT, side TEXT, session TEXT, route TEXT, protective_stop_mode TEXT, "
+            "order_qty DOUBLE, filled_qty DOUBLE, decision_price DOUBLE, arrival_price DOUBLE, "
+            "fill_price DOUBLE, horizon_price DOUBLE, delay_bps DOUBLE, execution_bps DOUBLE, "
+            "implementation_shortfall_bps DOUBLE, commission_usd DOUBLE, commission_bps DOUBLE, "
+            "borrow_fee_usd DOUBLE, borrow_bps DOUBLE, opportunity_bps DOUBLE, "
+            "total_net_cost_bps DOUBLE, total_is_usd DOUBLE, borrow_tier TEXT, "
+            "borrow_days INTEGER, markout_60s_bps DOUBLE, execution_id TEXT)"
+        )
+    tcp = tmp_path / "tcp"
+    tcp.write_text("  sl  local_address rem_address   st tx_queue rx_queue\n", encoding="utf-8")
+    res = loop.run_compounding_iteration(
+        proc_net_paths=(tcp,),
+        manifest_dir=manifests_dir,
+        data_root=tmp_path,
+        skip_calibration=True,
+        skip_reflection=True,
+        skip_manifest_refresh=False,
+        refresh_persymbol=True,
+        dry_run=False,
+        probe_services=False,
+        home_dir=tmp_path,
+    )
+    s4 = res["stages"]["stage_4_parity_and_workflow_refresh"]
+    if sys.platform == "darwin":
+        # The child must inspect the real host independently of the parent fixture.
+        assert res["overall_verdict"] == "FAIL"
+        assert s4["status"] == "failed"
+        assert s4["violations"] == ["adr0040_sim_e2e_failed"]
+        assert s4["steps"]["adr0040_sim_e2e"]["stderr_tail"].endswith(
+            "socket inspection unavailable"
+        )
+        assert s4["manifests"]["adr0040_sim_e2e"]["present"] is False
+        assert not (manifests_dir / loop.ADR0040_SIM_E2E_FILENAME).exists()
+    else:
+        assert res["overall_verdict"] in {"PASS", "WARN"}
+        assert s4["status"] in {"ok", "warn"}
+    assert s4["manifests"]["tca_parity"]["present"] is True
+    assert s4["manifests"]["persymbol_e2e"]["present"] is True
+    assert s4["manifests"]["workflow_1000rpm"]["present"] is True
+    assert (manifests_dir / "tca_parity_reconciliation_manifest.json").is_file()
+    assert (manifests_dir / "persymbol_e2e_2020_2026_manifest.json").is_file()
+    assert (manifests_dir / "1000rpm_lossless_workflow_manifest.json").is_file()
+    assert res["compounding_totals"]["workflow_1000rpm_health"] is not None

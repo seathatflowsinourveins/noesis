@@ -225,7 +225,9 @@ def test_default_return_dict_parity_and_policy_refusals() -> None:
     assert len(ign_events) == default_res["n_ignition_events"] and len(ign_events) > 0
     assert len(rev_events) == default_res["n_reconcile_events"] and len(rev_events) > 0
 
+    close = dict(df.select(pl.col("t_ns") + disc.BAR_DURATION_NS, "c").iter_rows())
     for ev in events:
+        assert ev["entry_price"] == close[ev["signal_bar_close_ns"]]
         expected_id = hashlib.sha256(
             f"{ev['symbol']}:{ev['event_kind']}:{ev['direction']}:{ev['signal_bar_close_ns']}".encode()
         ).hexdigest()
@@ -236,8 +238,8 @@ def test_default_return_dict_parity_and_policy_refusals() -> None:
     for ev in ign_events:
         expected_stop = 0.015 if ev["session"] == "PRE_MARKET" else 0.020
         assert ev["stop_frac"] == pytest.approx(expected_stop)
-        assert isinstance(ev["hit_1r"], bool)
-        assert isinstance(ev["hit_2r"], bool)
+        assert ev["hit_1r"] is (ev["mfe_r"] >= 1.0)
+        assert ev["hit_2r"] is (ev["mfe_r"] >= 2.0)
         assert isinstance(ev["survived"], bool)
         assert isinstance(ev["mfe_r"], float)
         assert ev["reversal_hit"] is None

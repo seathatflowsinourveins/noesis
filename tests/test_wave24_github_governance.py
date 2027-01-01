@@ -23,6 +23,17 @@ WORKFLOWS = ROOT / ".github/workflows"
 BASH = shutil.which("bash")
 POSIX = pytest.mark.skipif(os.name == "nt" or not BASH, reason="requires a POSIX runner")
 
+# A new pytest setting can leave out tests, this file's too. CI names this file in its command, so
+# pytest always imports it. That is why this is checked here and not in a test.
+_PYTEST = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["pytest"]["ini_options"]
+assert _PYTEST["testpaths"] == ["tests"]
+assert _PYTEST.keys() == {"testpaths", "pythonpath", "strict_parametrization_ids", "markers"}
+# Pytest would read one of these files instead of pyproject.toml, in tests/ also the last three.
+_NAMES = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini")
+assert not [name for name in _NAMES if (ROOT / name).exists()]
+for _name in (*_NAMES, "pyproject.toml", "tox.ini", "setup.cfg"):
+    assert not list((ROOT / "tests").rglob(_name)), _name
+
 
 def _jobs(workflow: str) -> dict[str, Any]:
     return yaml.safe_load((WORKFLOWS / f"{workflow}.yml").read_text())["jobs"]

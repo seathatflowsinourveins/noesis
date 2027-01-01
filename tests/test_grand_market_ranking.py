@@ -817,48 +817,53 @@ def test_scanner_scan_emits_and_embeds_grand_market_ranking(
     assert isinstance(plan, paper_farm.PaperLaneEntryPlan)
 
 
-def test_load_grand_reversal_playback_thresholds_pit_guard(tmp_path: pathlib.Path) -> None:
-    """PIT-safe study JSON overrides frozen defaults; post-wall cutoff is strictly refused."""
-    prewall_study = tmp_path / "prewall_study.json"
-    prewall_study.write_text(
-        json.dumps(
-            {
-                "prewall_cutoff_iso": "2026-10-15",
-                "calibrated_thresholds": {
-                    "early_breakpoint_pre_market": {"bar_vol_ratio_min": 3.25},
-                    "scarcity_and_auto_leverage_gating": {
-                        "k_prior": 18,
-                        "min_events_for_max_leverage": 10,
-                        "max_leverage_confidence_min": 0.80,
-                        "max_leverage_quality_min": 82.0,
-                    },
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    loaded = scanner.load_grand_reversal_playback_thresholds(prewall_study)
-    assert loaded["pm_bar_vol_ratio_min"] == 3.25
-    assert loaded["k_prior"] == 18.0
-    assert loaded["min_events"] == 10.0
-    assert loaded["max_leverage_confidence_min"] == 80.0
-    assert loaded["max_leverage_quality_min"] == 82.0
-
-    postwall_study = tmp_path / "postwall_study.json"
-    postwall_study.write_text(
-        json.dumps(
-            {
-                "prewall_cutoff_iso": "2026-10-16",
-                "calibrated_recommendations": {
-                    "early_ignition_pre_market": {"bar_vol_ratio_min": 9.99},
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    refused = scanner.load_grand_reversal_playback_thresholds(postwall_study)
-    assert refused["pm_bar_vol_ratio_min"] == 3.0
-    assert refused["k_prior"] == 15.0
+@pytest.mark.parametrize(
+    ("session", "volume", "more", "leverage"),
+    [
+        # Volume against the bars before it, against the same time of day, and as a z-score.
+        ("PRE_MARKET", (3.0, 1.0, 2.5), {}, 2.0),
+        ("PRE_MARKET", (1.0, 2.0, 2.5), {}, 2.0),
+        ("PRE_MARKET", (2.99, 1.99, 2.5), {}, 1.0),
+        ("PRE_MARKET", (3.0, 2.0, 2.49), {}, 1.0),
+        ("RTH", (2.5, 1.5, 0.0), {}, 2.0),
+        ("RTH", (3.0, 1.0, 2.0), {}, 2.0),
+        ("RTH", (2.49, 1.5, 0.0), {}, 1.0),
+        ("RTH", (2.5, 1.49, 0.0), {}, 1.0),
+        ("RTH", (3.0, 1.0, 1.99), {}, 1.0),
+        # Eight recorded events. Confidence 80.08 and 79.99. Quality 82.8 and 81.9.
+        ("RTH", (3.0, 1.5, 2.0), {"n_ignition_events": 8}, 2.0),
+        ("RTH", (3.0, 1.5, 2.0), {"n_ignition_events": 7}, 0.5),
+        ("RTH", (3.0, 1.0, 2.0), {"ignition_1r_hit_rate": 0.29}, 2.0),
+        ("RTH", (3.0, 1.0, 2.0), {"ignition_1r_hit_rate": 0.28}, 1.0),
+        ("RTH", (3.0, 1.5, 2.0), {"mtf_intervals_available": 3, "historical_edge_tier": ""}, 2.0),
+        ("RTH", (3.0, 1.5, 2.0), {"spread_bps": 9.0}, 1.0),
+    ],
+)
+def test_leverage_limits_are_the_frozen_numbers(
+    session: str, volume: tuple[float, float, float], more: dict[str, Any], leverage: float
+) -> None:
+    """The ten numbers of ADR-0044 at their edges."""
+    row: dict[str, Any] = {
+        "symbol": "NVDA",
+        "last_price": 142.5,
+        "daily_change_pct": 4.0,
+        "dollar_vol": 450_000_000.0,
+        "spread_bps": 3.0,
+        "vwap_dist_pct": 1.0,
+        "vol_buildup_ratio": 1.8,
+        "mtf_summary": {"mtf_alignment_score": 92.0, "intervals_aligned_long": 5},
+        "mtf_intervals_available": 5,
+        "historical_edge_tier": "MIXED_POSITIVE_WINRATE",
+        "n_ignition_events": 35,
+        "ignition_1r_hit_rate": 0.62,
+    }
+    row |= dict(zip(("bar_vol_ratio", "tod_rvol", "vol_zscore"), volume, strict=True)) | more
+    doc = scanner.build_grand_market_ranking([row], active_session=session)
+    (ranked,) = doc["top_candidates"] + doc["disarmed_candidates"]
+    assert ranked["auto_leverage_plan"]["target_leverage_factor"] == leverage
+    events, rate = row["n_ignition_events"], row["ignition_1r_hit_rate"]
+    pulled = (events * rate + 15 * 0.4095) / (events + 15)
+    assert ranked["playback_scarcity"]["shrunk_hit_1r_rate"] == pytest.approx(pulled, abs=1e-4)
 
 
 def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
