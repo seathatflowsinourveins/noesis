@@ -1568,16 +1568,6 @@ def paper_side(*values: Any) -> str:
     return (next(iter(sides)) or "UNKNOWN") if len(sides) == 1 else "UNKNOWN"
 
 
-def resolve_feedback_side(*values: Any) -> Literal["LONG", "SHORT"] | None:
-    """Resolve an unambiguous trade side (LONG/SHORT); return None on missing or conflict."""
-    resolved = paper_side(*values)
-    if resolved == "LONG":
-        return "LONG"
-    if resolved == "SHORT":
-        return "SHORT"
-    return None
-
-
 def resolve_feedback_side_strict(*values: Any) -> Literal["LONG", "SHORT", "CONFLICT"] | None:
     """Resolve trade side while keeping explicit CONFLICT distinct from omitted None."""
     resolved = paper_side(*values)

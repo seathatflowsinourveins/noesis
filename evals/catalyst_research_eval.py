@@ -543,17 +543,6 @@ _SEC_VERIFIER_REQUIRED_KEYS: frozenset[str] = frozenset(
 )
 
 
-def enforce_catalyst_pit_holdout_seal(
-    filing_date: date | datetime | str,
-    *,
-    allow_postwall_live: bool = False,
-) -> date:
-    """Enforce Item #111 PIT/holdout seal (<= 2026-10-01 FIT; 2026-10-02..2026-10-15 sealed)."""
-    from evals.prompt_cache_bank import assert_pit_holdout_seal
-
-    return assert_pit_holdout_seal(filing_date, allow_postwall_live=allow_postwall_live)
-
-
 def _require_non_blank_str_field(mapping: Mapping[str, Any], key: str, *, idx: int) -> str:
     if key not in mapping:
         raise ValueError(f"filings[{idx}] missing required field {key!r}")

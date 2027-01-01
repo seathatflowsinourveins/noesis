@@ -14,7 +14,6 @@ Fail-closed invariants (Wave 37C):
 from __future__ import annotations
 
 import ast
-import hashlib
 import re
 import shutil
 import subprocess
@@ -817,7 +816,3 @@ def grade_unified_diff_review(raw_output: str, case_vars: Mapping[str, Any]) -> 
         False,
         got_verdict,
     )
-
-
-def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
