@@ -59,6 +59,7 @@ jobs:
           uv run --no-sync ruff format --check src tests scripts evals
           uv run --no-sync ty check
           uv run --no-sync deptry .
+          uv run --no-sync lint-imports --no-cache
           uv run --no-sync ast-grep scan --config sgconfig.yml
           uv run --no-sync pytest -q
           uv run --no-sync python evals/formal_risk_z3.py

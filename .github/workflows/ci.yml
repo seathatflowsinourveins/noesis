@@ -252,6 +252,9 @@ jobs:
       - name: Dependency hygiene
         run: uv run --no-sync deptry .
 
+      - name: Import contracts
+        run: uv run --no-sync lint-imports --no-cache
+
   formal-and-docs:
     name: Formal Proofs, Manifest, MCP & Docs
     runs-on: ubuntu-latest
