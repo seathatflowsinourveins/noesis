@@ -641,6 +641,7 @@ class ShortBorrowCtbRecallModule(SimulationModule):
         self._active_short_qty: dict[str, Decimal] = {}
         self._active_long_qty: dict[str, Decimal] = {}
         self._accrued_days: set[tuple[str, date]] = set()
+        self._prepaid_lots: dict[tuple[str, date, int], int] = {}
         self._recalled_symbols: set[str] = set()
         self._recall_penalties_charged: set[tuple[str, int]] = set()
         self._current_ts_ns: int = 0
@@ -656,6 +657,7 @@ class ShortBorrowCtbRecallModule(SimulationModule):
         self._active_short_qty.clear()
         self._active_long_qty.clear()
         self._accrued_days.clear()
+        self._prepaid_lots.clear()
         self._recalled_symbols.clear()
         self._recall_penalties_charged.clear()
         self._current_ts_ns = 0
@@ -763,16 +765,26 @@ class ShortBorrowCtbRecallModule(SimulationModule):
             self._active_short_qty[sym] = qty
             mark_px = self._last_price.get(sym) or Decimal(str(pos.avg_px_open))
 
-            # 1. Daily CTB accrual (once per symbol per ET trading date).
+            # 1. Daily CTB accrual (once per symbol per ET trading date). Friday's fee pays for
+            #    Saturday and Sunday in advance, for the round lots that this position has then.
             day_key = (sym, session_day)
-            if self.config.accrue_same_day_intraday and day_key not in self._accrued_days:
+            due_qty = qty - self._prepaid_lots.get((sym, session_day, pos.ts_opened), 0)
+            if (
+                self.config.accrue_same_day_intraday
+                and due_qty > _ZERO
+                and day_key not in self._accrued_days
+            ):
+                due_lots = _round_lot_up(due_qty, self.config.round_lot_size)
                 fee_usd, accrual_days = self.compute_daily_ctb_usd(
                     symbol=sym,
-                    short_qty=qty,
+                    short_qty=due_qty,
                     mark_price=mark_px,
                     session_day=session_day,
                 )
                 self._accrued_days.add(day_key)
+                for ahead in range(1, accrual_days):
+                    paid_day = session_day + timedelta(days=ahead)
+                    self._prepaid_lots[sym, paid_day, pos.ts_opened] = due_lots
                 if fee_usd > _ZERO:
                     self.total_ctb_fee_usd += fee_usd
                     adjustments.append(nm.Money(-float(fee_usd), ccy))
@@ -780,8 +792,8 @@ class ShortBorrowCtbRecallModule(SimulationModule):
                         {
                             "symbol": sym,
                             "session_date": session_day.isoformat(),
-                            "short_qty": float(qty),
-                            "round_lot_qty": _round_lot_up(qty, self.config.round_lot_size),
+                            "short_qty": float(due_qty),
+                            "round_lot_qty": due_lots,
                             "mark_price": float(mark_px),
                             "annual_ctb_rate": float(self.annual_rate_for(sym)),
                             "accrual_days": accrual_days,

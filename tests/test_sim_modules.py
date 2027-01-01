@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import partial
 from types import SimpleNamespace
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -451,6 +452,82 @@ def test_short_borrow_ctb_matches_paper_farm_and_debits_nautilus_account() -> No
     assert ctb_mod.is_recalled("SMCI") is True
     assert all(ok for ok, _err in ctb_mod.adjustment_outcomes)
     assert with_ctb.total_return_pct < no_ctb.total_return_pct
+
+
+@pytest.mark.parametrize(
+    ("signals", "paid_days"),
+    [
+        ({(25, 15, 1): -1}, [("2026-09-25", 3), ("2026-09-28", 1)]),
+        ({(27, 20, 6): -1}, [("2026-09-27", 1), ("2026-09-28", 1)]),
+        (
+            {(25, 15, 1): -1, (25, 15, 3): 0, (27, 20, 6): -1},
+            [("2026-09-25", 3), ("2026-09-27", 1), ("2026-09-28", 1)],
+        ),
+        (
+            {(25, 15, 1): -1, (27, 20, 6): 0, (27, 20, 8): -1},
+            [("2026-09-25", 3), ("2026-09-27", 1), ("2026-09-28", 1)],
+        ),
+    ],
+)
+def test_friday_pays_the_borrowing_fee_for_the_weekend(
+    signals: dict[tuple[int, int, int], int], paid_days: list[tuple[str, int]]
+) -> None:
+    """100 shares are sold short at 50 and held until Monday. At 36% a year, a day costs 5 dollars.
+
+    The 25th is a Friday. A position opened on Sunday night pays for Sunday, also if an earlier one
+    paid on Friday and was closed then or on Sunday night.
+    """
+    starts = ((25, 15, 0), (27, 20, 5), (28, 10, 0))
+    ts = [_et_ns(2026, 9, *start) + i * _MIN_NS for start in starts for i in range(4)]
+    borrow = ShortBorrowCtbRecallModule(
+        ShortBorrowCtbRecallConfig(annual_ctb_rate_by_symbol={"SMCI": Decimal("0.36")})
+    )
+    result = eng.run_nautilus_signal_backtest(
+        _make_bars_df("SMCI", ts, [(50.0, 50.0, 50.0, 50.0)] * 12),
+        {_et_ns(2026, 9, *time): signal for time, signal in signals.items()},
+        fixed_qty=100,
+        auto_reverse=False,
+        modules=[borrow],
+    )
+    assert result.fills_total == len(signals)  # still open on Monday
+    assert [(a["session_date"], a["accrual_days"]) for a in borrow.ctb_accruals] == paid_days
+    assert borrow.total_ctb_fee_usd == 5 * sum(days for _, days in paid_days)
+
+
+def test_friday_pays_for_its_own_shares_and_its_own_weekend() -> None:
+    """150 shares pay as 200 on Friday the 18th. 50 more cost nothing extra on Saturday and Sunday.
+
+    The next 50, added on Sunday night, pay for Sunday. The run has no prices on Friday the 25th, so
+    the Sunday after it is not paid yet. Another stock, sold short at the same moment, does not
+    matter.
+    """
+    borrow = ShortBorrowCtbRecallModule(
+        ShortBorrowCtbRecallConfig(annual_ctb_rate_by_symbol={"SMCI": Decimal("0.36")})
+    )
+    steps = ((18, 12, 150), (19, 12, 200), (20, 12, 200), (20, 20, 250), (21, 12, 250))
+    for day, hour, shares in (*steps, (27, 12, 250)):
+        positions = [
+            SimpleNamespace(
+                instrument_id=nm.InstrumentId.from_str(name),
+                is_open=True,
+                is_short=True,
+                quantity=nm.Quantity.from_int(quantity),
+                avg_px_open=50.0,
+                ts_opened=1,
+            )
+            for name, quantity in (("SMCI.XNAS", shares), ("AMD.XNAS", 100))
+        ]
+        context: Any = SimpleNamespace(positions=positions, base_currency=None)
+        borrow.process(_et_ns(2026, 9, day, hour, 0), context)
+    rows = [a for a in borrow.ctb_accruals if a["symbol"] == "SMCI"]
+    assert [
+        (a["session_date"], a["short_qty"], a["round_lot_qty"], a["fee_usd"]) for a in rows
+    ] == [
+        ("2026-09-18", 150, 200, 30),
+        ("2026-09-20", 50, 100, 5),
+        ("2026-09-21", 250, 300, 15),
+        ("2026-09-27", 250, 300, 15),
+    ]
 
 
 def test_short_borrow_locate_cap_blocks_oversized_short_in_engine() -> None:
