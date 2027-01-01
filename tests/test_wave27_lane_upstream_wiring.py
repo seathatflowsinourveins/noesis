@@ -359,7 +359,6 @@ def test_negative_control_rejects_floor_neutering_and_schema_hardening_bypasses(
     mapped_new = resolve_lanes_for_files(
         [
             "evals/REVIEW.md",
-            "evals/jev_decision_engine.py",
             "evals/pr_review_eval_v2/meter_and_grade.py",
             "scripts/sota_upstream_convergence_gate.py",
         ]
@@ -367,7 +366,6 @@ def test_negative_control_rejects_floor_neutering_and_schema_hardening_bypasses(
     assert mapped_new.clean_merge_eligible is True
     assert mapped_new.unmapped_files == ()
     assert mapped_new.file_to_lanes["evals/REVIEW.md"] == ["eval_and_durable_agent"]
-    assert mapped_new.file_to_lanes["evals/jev_decision_engine.py"] == ["eval_and_durable_agent"]
     assert mapped_new.file_to_lanes["evals/pr_review_eval_v2/meter_and_grade.py"] == [
         "eval_and_durable_agent"
     ]
@@ -378,6 +376,8 @@ def test_negative_control_rejects_floor_neutering_and_schema_hardening_bypasses(
     # whereas a resurrected file on disk stays unmapped and fails closed.
     retired_paths = [
         "evals/banked_api_failover.py",
+        "evals/banked_api_sota/planner.py",
+        "evals/jev_decision_engine.py",
         "evals/sota_frameworks_power_router.py",
         "evals/tiers_review_policy.py",
     ]

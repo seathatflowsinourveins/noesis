@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -73,6 +73,14 @@ def test_pit_holdout_seal_admits_fit_and_rejects_oct2_15_and_postwall() -> None:
     with pytest.raises(SealedHoldoutViolationError):
         assert_pit_holdout_seal("2026-10-20", allow_postwall_live=False)
     assert assert_pit_holdout_seal("2026-10-20", allow_postwall_live=True) == date(2026, 10, 20)
+
+    # Instants: the sealed window runs from 2026-10-01 20:00 ET to 2026-10-16 00:00 ET
+    start, end = datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 16, 4, tzinfo=UTC)
+    assert assert_pit_holdout_seal(start) == FIT_END_DATE
+    assert assert_pit_holdout_seal(end, allow_postwall_live=True) == date(2026, 10, 16)
+    for inside in (start + timedelta(seconds=1), end - timedelta(seconds=1)):
+        with pytest.raises(SealedHoldoutViolationError):
+            assert_pit_holdout_seal(inside, allow_postwall_live=True)
 
 
 def test_anonymize_pit_text_redacts_ticker_and_dates() -> None:
@@ -288,6 +296,7 @@ def test_cold_import_and_ast_isolation_zero_trading_imports() -> None:
     ):
         tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"), filename=rel)
         for node in ast.walk(tree):
+            assert not isinstance(node, ast.Assert), f"{rel}: python -O drops assert statements"
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     assert not alias.name.startswith(

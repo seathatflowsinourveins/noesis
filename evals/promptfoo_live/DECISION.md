@@ -6,6 +6,10 @@ Promptfoo refuses with `GOOGLE_HTTP_STATUS_UNAVAILABLE` before looking up the
 key, probing a binary, reserving funds or dispatching a case. Dry runs still
 price all 40 cases. Only synthetic tests exercise the case runner.
 
+**Amendment of 31 December 2026.** Dagster no longer defines the Promptfoo
+run. Its job and its stopped schedule repeated the timer. Both timers and the
+EDGAR schedule stay stopped.
+
 ## Why Promptfoo stays blocked
 
 In pinned Promptfoo 0.127.0, every `google:<model>` provider ID (frontier

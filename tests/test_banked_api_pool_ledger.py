@@ -970,6 +970,7 @@ def test_resolve_pool_monthly_cap_usd_precedence_and_fail_closed_validation(
     assert resolve_pool_monthly_cap_usd(
         env={POOL_MONTHLY_CAP_ENV: "200.00"}, override="175.50"
     ) == Decimal("175.50")
+    assert resolve_pool_monthly_cap_usd(override="0.01") == Decimal("0.01")
 
     for bad_env in ("0", "-1", "-25.00", "NaN", "Infinity", "-Infinity", "abc", "200usd"):
         with pytest.raises(PoolLedgerError):

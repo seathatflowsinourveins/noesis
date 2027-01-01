@@ -130,7 +130,7 @@ def test_backtest_node_catalog_streaming_and_fail_closed_prewall(tmp_path: Path)
     assert ts_path.is_file() and ts_path.stat().st_size > 50_000
     assert "nautilus" in ts_path.read_text(encoding="utf-8").lower()
 
-    # Suite entrypoint with use_backtest_node=True also succeeds cleanly.
+    # The suite's entry point also succeeds cleanly.
     suite_ts = tmp_path / "tearsheets" / "suite_node_tearsheet.html"
     suite_rep = run_empirical_backtest_from_catalog(
         cat_dir,
@@ -140,7 +140,6 @@ def test_backtest_node_catalog_streaming_and_fail_closed_prewall(tmp_path: Path)
         tearsheet_paths=(suite_ts,),
         venue_profile="ALPACA_PAPER_1000",
         benchmark_symbols=("SPY", "QQQ", "SOXX"),
-        use_backtest_node=True,
         rth_entry_mode="COLLARED_LIMIT_OTO",
         emulate_oto_stop=True,
         r_lock_preset="breathing_compound",
@@ -301,52 +300,23 @@ def test_breathing_r_lock_tiers_and_risk_cap_invariant() -> None:
     assert (entry - breath_early) / entry <= rk.MAX_STOP_LOSS_PCT
 
     # Monotonic tier progression on breathing_compound: BE (1) -> +1.5R (2) -> +3R (3) -> +5R (4).
-    b_t1, t1, _ = eng.compute_progressive_trailing_stop(
-        entry_price=entry,
-        favorable_extreme=Decimal("102.00"),
-        side="LONG",
-        profile=prof,
-        current_stop=breath_early,
-        initial_stop=init_stop,
-        r_lock_tiers=eng.BREATHING_R_LOCK_TIERS,
-        enable_half_r_micro_lock=False,
-        min_trail_floor_mult=Decimal("1.5"),
-    )
-    b_t2, t2, _ = eng.compute_progressive_trailing_stop(
-        entry_price=entry,
-        favorable_extreme=Decimal("104.00"),
-        side="LONG",
-        profile=prof,
-        current_stop=b_t1,
-        initial_stop=init_stop,
-        r_lock_tiers=eng.BREATHING_R_LOCK_TIERS,
-        enable_half_r_micro_lock=False,
-        min_trail_floor_mult=Decimal("1.5"),
-    )
-    b_t3, t3, _ = eng.compute_progressive_trailing_stop(
-        entry_price=entry,
-        favorable_extreme=Decimal("107.00"),
-        side="LONG",
-        profile=prof,
-        current_stop=b_t2,
-        initial_stop=init_stop,
-        r_lock_tiers=eng.BREATHING_R_LOCK_TIERS,
-        enable_half_r_micro_lock=False,
-        min_trail_floor_mult=Decimal("1.5"),
-    )
-    b_t4, t4, _ = eng.compute_progressive_trailing_stop(
-        entry_price=entry,
-        favorable_extreme=Decimal("111.00"),
-        side="LONG",
-        profile=prof,
-        current_stop=b_t3,
-        initial_stop=init_stop,
-        r_lock_tiers=eng.BREATHING_R_LOCK_TIERS,
-        enable_half_r_micro_lock=False,
-        min_trail_floor_mult=Decimal("1.5"),
-    )
-    assert (t1, t2, t3, t4) == (1, 2, 3, 4)
-    assert entry < b_t1 < b_t2 < b_t3 < b_t4
+    # One R is $2. Each later tier is checked at its threshold and one cent before it.
+    stop = breath_early
+    tiers = {"101": 1, "102.99": 1, "103": 2, "105.99": 2, "106": 3, "109.99": 3, "110": 4}
+    for price, expected in tiers.items():
+        last = stop
+        stop, tier, _ = eng.compute_progressive_trailing_stop(
+            entry_price=entry,
+            favorable_extreme=Decimal(price),
+            side="LONG",
+            profile=prof,
+            current_stop=last,
+            initial_stop=init_stop,
+            r_lock_tiers=eng.BREATHING_R_LOCK_TIERS,
+            enable_half_r_micro_lock=False,
+            min_trail_floor_mult=Decimal("1.5"),
+        )
+        assert tier == expected and stop > max(entry, last), price
 
 
 @pytest.mark.parametrize(

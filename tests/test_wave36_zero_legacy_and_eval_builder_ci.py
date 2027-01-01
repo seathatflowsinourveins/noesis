@@ -221,10 +221,6 @@ def test_zero_new_legacy_model_ratchet_across_repo() -> None:
     for rel in proc.stdout.splitlines():
         if not rel or rel.startswith("docs/adr/"):
             continue
-        # Mode B JUnit XML records parameterized test node IDs (incl. negative legacy-rejection
-        # test names), not active runtime model configs.
-        if rel == ".github/test-durations-delta.xml":
-            continue
         if rel in TRANSITION_AND_EXEMPT_LEGACY_FILES:
             continue
         path = REPO_ROOT / rel
@@ -303,8 +299,7 @@ def test_zero_active_auto_or_combo_routing_defaults_across_repo() -> None:
     assert failover_mod.SOTA_STOCK_COMBOS == ()
     assert not failover_mod._ALLOWLISTED_STOCK_COMBOS
     opencode_doc = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
-    for slug in opencode_doc.get("providers", {}).get("omniroute", {}).get("models", {}):
-        assert not str(slug).lower().startswith(("auto/", "combo/")), slug
+    assert "providers" not in opencode_doc
 
 
 def test_zero_banned_wrappers_in_workflows_and_new_eval_surfaces() -> None:

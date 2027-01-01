@@ -525,6 +525,7 @@
         "pschanely/CrossHair (isolated uvx crosshair-tool==0.0.114)",
         "boxed/mutmut (v3.9.0 isolated WSL report-only)",
         "osprey-oss/deptry",
+        "import-linter/import-linter",
         "aquasecurity/trivy (vuln/secret/misconfig + just license-audit fs/rootfs SPDX wired into just security)",
         "anchore/syft",
         "koalaman/shellcheck",
@@ -2822,7 +2823,7 @@
       "first_patched_version": null,
       "verified_date": "2026-12-30",
       "disposition": "unreachable_in_repo_monitor_for_upstream_patch",
-      "reachability": "pred_contrib=True (src/tier0_sota/research.py:218) operates only on in-process self-trained estimators in offline studies; lgb.Booster(model_file=...) (scripts/run_h121_prewall_study.py:684, scripts/run_h122_prewall_study.py:765) loads only locally generated stage_dir artifacts; zero untrusted external model loading",
+      "reachability": "pred_contrib=True (src/tier0_sota/research.py:220) operates only on in-process self-trained estimators in offline studies; no repository code loads a LightGBM model file",
       "reopen_trigger": "Upgrade after upstream publishes a patched lightgbm release and clears the 7-day cooldown"
     }
   }

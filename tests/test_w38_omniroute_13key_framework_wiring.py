@@ -1,7 +1,7 @@
 """Wave 38 offline deterministic tests for 13-key OmniRoute (`omniroute-direct`) wiring.
 
 Verifies zero-litellm loopback `http://127.0.0.1:20128/v1` admission across all 3 live-proven
-paid provider families (Google Gemini-4, OpenAI GPT-6.3-Astra, Anthropic Claude 5.5 — 0% Fable),
+paid provider families (Google Gemini-4, OpenAI GPT-6.3-Astra, Anthropic Claude — 0% Fable),
 fail-closed rejection of `combo/*`, `auto/*`, non-loopback hosts, forbidden live broker ports,
 legacy models, `claude-fable-5-2`, `< 4096` output caps on Gemini-4 / Anthropic frontier calls,
 and identical enforcement under both `python` and `python -O`.
@@ -68,16 +68,16 @@ _OMNI_ENV: dict[str, str] = {
             "openai/openai/gpt-6.3-astra",
         ),
         (
-            "anthropic/claude-opus-5-5",
+            "anthropic/claude-opus-5-6",
             "anthropic",
-            "anthropic/claude-opus-5-5",
-            "openai/anthropic/claude-opus-5-5",
+            "anthropic/claude-opus-5-6",
+            "openai/anthropic/claude-opus-5-6",
         ),
         (
-            "anthropic/claude-sonnet-5-5",
+            "anthropic/claude-sonnet-5-6",
             "anthropic",
-            "anthropic/claude-sonnet-5-5",
-            "openai/anthropic/claude-sonnet-5-5",
+            "anthropic/claude-sonnet-5-6",
+            "openai/anthropic/claude-sonnet-5-6",
         ),
         (
             "anthropic/claude-haiku-5-5",
@@ -123,18 +123,6 @@ def test_dspy_omniroute_offline_plan_validates_three_families(
     resolved = str(LM15Engine(model_type="chat").resolve(plan["dspy_model"]))
     assert "provider 'openai-chat'" in resolved
     assert f"wire model '{expected_wire_model}'" in resolved
-
-    # Claude 5.6 gets the same plan. Checked here so the IDs that .test_durations pins stay put.
-    if input_model in ("anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5"):
-        assert dsr.resolve_dspy_transport_plan(
-            model=input_model.replace("5-5", "5-6"),
-            transport="omniroute-direct",
-            max_tokens=4096,
-            env=env,
-        ) == {
-            key: value.replace("5-5", "5-6") if isinstance(value, str) else value
-            for key, value in plan.items()
-        }
 
 
 def test_dspy_omniroute_key_precedence_and_no_ambient_openai_key_leak() -> None:
@@ -253,6 +241,8 @@ def test_dspy_direct_google_plan_enforces_key_and_endpoint_isolation() -> None:
         ("anthropic/claude-3-5-haiku-latest", ValueError),
         ("anthropic/claude-sonnet-4-6", ValueError),
         ("anthropic/claude-opus-4-8", ValueError),
+        ("anthropic/claude-opus-5-5", ValueError),
+        ("anthropic/claude-sonnet-5-5", ValueError),
         ("openai/gemini-4-hydrogen", ValueError),
         ("anthropic/gpt-6.3-astra", ValueError),
         ("gemini/claude-opus-5-5", ValueError),

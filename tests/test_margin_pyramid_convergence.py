@@ -706,6 +706,8 @@ def test_live_and_paper_broker_margin_wiring_with_alpaca_sim(tmp_path: pathlib.P
                 now_utc=live_sim.now,
                 farm=live_farm,
                 data_client=_Quotes(),
+                expected_preset_sha256=dry_preview["preset_sha256"],
+                price_limit=Decimal("51"),
             )
     assert live_sim.mutating_call_count == 0
     assert live_sim.calls("submit_order") == []

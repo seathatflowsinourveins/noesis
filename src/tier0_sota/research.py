@@ -1644,16 +1644,12 @@ def falsify_trade_returns(
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             sd_r, sk_val, ku_val = float(np.std(cx, ddof=1)), float(skew(cx)), float(kurtosis(cx))
         if math.isfinite(sk_val) and math.isfinite(ku_val):
-            dsr_res = mstats.deflated_sharpe_ratio_from_statistics(
-                mean_r / sd_r,
-                n_s,
-                n_t,
-                vt,
-                skewness=sk_val,
-                excess_kurtosis=ku_val,
-                frequency="daily",
+            # Bailey and Lopez de Prado (2014): the probabilistic Sharpe ratio against the best
+            # Sharpe ratio expected from n_t trials without skill.
+            luck = mstats.compute_expected_max_sharpe(n_t, vt)
+            dsr_val = mstats.probabilistic_sharpe_ratio(
+                mean_r / sd_r, luck, n_s, sk_val, ku_val + 3.0
             )
-            dsr_val = float(dsr_res.probability)
             try:
                 with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
                     mt_res = mstats.compute_min_trl(

@@ -2,8 +2,8 @@
 """Tracked multi-runtime convergence & parity audit runner (ADR-0033 R5).
 
 Retires the untracked 86.9 KB off-repo Bash convergence scripts by running
-deterministic cross-runtime parity, drift, read-only command surface, and
-OmniRoute router liveness reporting inside Git/CI/ruff/ty/pytest.
+deterministic cross-runtime parity, drift and read-only command surface checks
+inside Git/CI/ruff/ty/pytest.
 
 All checks are strictly read-only and fail-closed on:
 - Forbidden live broker ports (`4001`, `7496`, `8798`, `8796`) via passive `/proc/net/tcp*`.
@@ -12,12 +12,10 @@ All checks are strictly read-only and fail-closed on:
 - `6/6` exact stdio MCP parity (`.mcp.json`, `.claude/settings.json`, `.codex/config.toml`,
   `.gemini/settings.json`, `opencode.json`, `.pi/mcp.json`) & banned `.omp/mcp.json`.
 - Generated runtime agent copy drift (19/19 files from `.claude/agents/*.md`), Codex 16
-  `disabled_tools`, OpenCode V2 19 `paper-gatekeeper` deny rules + OmniRoute model alignment.
+  `disabled_tools`, OpenCode V2 19 `paper-gatekeeper` deny rules, default model, no own provider.
 - Read-only CLI surface checks (`orca-ide`, `codex exec --sandbox read-only`,
   `claude --permission-mode plan --mcp-config .claude/mcp-lanes/gate.mcp.json --strict-mcp-config`,
   `pi --exclude-tools`).
-
-Loopback OmniRoute `:20128/api/health` is informational and measures liveness only.
 """
 
 from __future__ import annotations
@@ -31,25 +29,18 @@ import shutil
 import stat
 import subprocess
 import sys
-import time
 import tomllib
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeGuard
-from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.orca_account_failover import (  # noqa: E402
-    _fetch_loopback_response,
-    _reject_non_finite_json,
-    _resolve_orca_executable,
-    _validate_loopback_base_url,
-)
+from scripts.orca_account_failover import _resolve_orca_executable  # noqa: E402
 from scripts.sync_manifest import (  # noqa: E402
     EXPECTED_RISK_SHA256,
     _parse_orca_yaml,
@@ -61,7 +52,6 @@ from scripts.sync_manifest import (  # noqa: E402
 )
 
 SCHEMA_VERSION = "tier0.multi-runtime-convergence.v1"
-DEFAULT_OMNIROUTE_BASE_URL = "http://127.0.0.1:20128"
 AGENTS_MD_MAX_BYTES = 20_000
 AGY_HARD_BYTE_CAP = 24_000
 FORBIDDEN_LIVE_PORTS: tuple[int, ...] = (4001, 7496, 8798, 8796)
@@ -1015,42 +1005,6 @@ def run_repo_parity_audit(
     }
 
 
-def probe_omniroute_health(base_url: str | None = None) -> dict[str, Any]:
-    """OmniRoute v3.8.54 src/app/api/health/route.ts defines unauthenticated liveness."""
-    if base_url is None:
-        base_url = os.environ.get("OMNIROUTE_BASE_URL", "").strip() or DEFAULT_OMNIROUTE_BASE_URL
-    origin, error = _validate_loopback_base_url(base_url)
-    if origin is None:
-        return {"base_url": "<refused>", "error": error, "reachable": None, "healthy": False}
-
-    # Share transport limits with failover, never its Bifrost catalog or provider policy.
-    started = time.monotonic()
-    status, body, failure = _fetch_loopback_response(
-        f"{origin}/api/health", normalized_origin=origin, timeout_s=3.0, started=started
-    )
-    if failure is not None:
-        error = failure["error"]
-    elif status != 200:
-        error = "unexpected_http_status"
-    else:
-        try:
-            payload = json.loads(body.decode("utf-8"), parse_constant=_reject_non_finite_json)
-        except (ValueError, RecursionError):
-            error = "invalid_health_json"
-        else:
-            if not isinstance(payload, dict) or payload.get("status") != "ok":
-                error = "health_status_not_ok"
-    return {
-        "base_url": origin,
-        "availability_scope": "router_liveness",
-        "http_status": status or None,
-        "reachable": failure["reachable"] if failure else True,
-        "healthy": error is None,
-        "latency_ms": round((time.monotonic() - started) * 1000, 2),
-        "error": error,
-    }
-
-
 def _valid_invocation_id(value: object) -> TypeGuard[str]:
     return (
         isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{32}", value)) and value != "0" * 32
@@ -1069,7 +1023,6 @@ def run_convergence_audit(
     *,
     repo_root: Path = REPO_ROOT,
     offline: bool = False,
-    omniroute_base_url: str | None = None,
     output_path: Path | None = None,
     proc_net_paths: Sequence[Path] = DEFAULT_PROC_NET_PATHS,
     home_dir: Path | None = None,
@@ -1084,7 +1037,6 @@ def run_convergence_audit(
         host_probes = {
             "mode": "offline",
             "orca": {"skipped": True},
-            "omniroute": {"skipped": True},
             "xerj_parity": {"skipped": True},
             "pi_project_trust": {"skipped": True},
             "omp_mcp_portability": {"skipped": True},
@@ -1113,7 +1065,6 @@ def run_convergence_audit(
         host_probes = {
             "mode": "live",
             "orca": _probe_orca_runtime(),
-            "omniroute": probe_omniroute_health(omniroute_base_url),
             "xerj_parity": xerj_parity,
             "pi_project_trust": pi_trust,
             "omp_mcp_portability": omp_mcp,
@@ -1195,58 +1146,6 @@ def _summary_source(report: Mapping[str, Any]) -> tuple[str, str | None]:
     return "unbound", None
 
 
-def _router_summary(
-    omni: Mapping[str, Any], *, offline: bool
-) -> dict[str, str | int | bool | None]:
-    """Allowlist destination and observation, including pre-liveness catalog records."""
-    target, scope, result = "none", "none", "skipped"
-    reachable = None
-    http_status = transport_error = None
-    if not offline and not omni.get("skipped"):
-        origin, _ = _validate_loopback_base_url(omni.get("base_url"))
-        if origin is None:
-            target = result = "refused"
-        else:
-            parsed = urlsplit(origin)
-            host = {"127.0.0.1": "ipv4_loopback", "::1": "ipv6_loopback", "localhost": "localhost"}
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            target = f"{parsed.scheme}_{host[parsed.hostname or '']}:{port}"
-            reachable = omni.get("reachable") is True
-            status = omni.get("http_status")
-            if isinstance(status, int) and 100 <= status <= 599:
-                http_status = status
-            error = omni.get("error")
-            if error in (
-                "request_timeout",
-                "connection_failed",
-                "body_timeout",
-                "body_read_failed",
-                "incomplete_read",
-            ):
-                transport_error = error
-            healthy = omni.get("healthy") is True
-            if omni.get("availability_scope") == "router_liveness":
-                scope = "router_liveness"
-                result = "ok" if healthy else "unhealthy"
-            elif omni.get("availability_scope") == "catalog_only":
-                scope = "catalog_only"
-                result = "eligible" if healthy else "ineligible"
-                if omni.get("error"):
-                    result = "error"
-            else:
-                result = "unknown"
-            if not reachable:
-                result = "unreachable"
-    return {
-        "omniroute_target": target,
-        "omniroute_scope": scope,
-        "omniroute_result": result,
-        "omniroute_reachable": reachable,
-        "omniroute_http_status": http_status,
-        "omniroute_transport_error": transport_error,
-    }
-
-
 def _build_cli_json_summary(report: Mapping[str, Any], *, offline: bool) -> dict[str, Any]:
     """Build a strictly non-sensitive scalar/boolean CLI stdout summary from `report`."""
     raw_checks = _as_mapping(report.get("checks"))
@@ -1256,7 +1155,6 @@ def _build_cli_json_summary(report: Mapping[str, Any], *, offline: bool) -> dict
         if isinstance(entry, Mapping):
             checks_summary[name] = {"ok": bool(entry.get("ok"))}
     raw_hosts = _as_mapping(report.get("host_probes"))
-    omni = _as_mapping(raw_hosts.get("omniroute"))
     xerj = _as_mapping(raw_hosts.get("xerj_parity"))
     pi_trust = _as_mapping(raw_hosts.get("pi_project_trust"))
     omp_mcp = _as_mapping(raw_hosts.get("omp_mcp_portability"))
@@ -1287,7 +1185,6 @@ def _build_cli_json_summary(report: Mapping[str, Any], *, offline: bool) -> dict
         "host_probes": {
             "mode": "offline" if offline else "live",
             "drift_count": drift_count,
-            **_router_summary(omni, offline=offline),
             "xerj_parity_ok": bool(xerj.get("parity_ok")) if not offline else None,
             "pi_parity_ok": bool(pi_trust.get("parity_ok")) if not offline else None,
             "omp_parity_ok": bool(omp_mcp.get("parity_ok")) if not offline else None,
@@ -1299,7 +1196,7 @@ def _build_cli_json_summary(report: Mapping[str, Any], *, offline: bool) -> dict
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for tracked multi-runtime convergence verification."""
     parser = argparse.ArgumentParser(
-        description="Deterministic multi-runtime parity, egress, drift & OmniRoute audit."
+        description="Deterministic multi-runtime parity, egress & drift audit."
     )
     parser.add_argument(
         "--repo-root",
@@ -1309,14 +1206,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--offline",
         action="store_true",
-        help="Skip live CLI/Orca/OmniRoute host probes (deterministic repo-only audit)",
-    )
-    parser.add_argument(
-        "--omniroute-url",
-        help=(
-            "Loopback OmniRoute liveness base URL (GET /api/health, HTTP 200 and status ok). "
-            f"Defaults to OMNIROUTE_BASE_URL or {DEFAULT_OMNIROUTE_BASE_URL}"
-        ),
+        help="Skip live CLI/Orca host probes (deterministic repo-only audit)",
     )
     parser.add_argument(
         "--output",
@@ -1476,7 +1366,6 @@ def main(argv: list[str] | None = None) -> int:
     report = run_convergence_audit(
         repo_root=Path(args.repo_root),
         offline=args.offline,
-        omniroute_base_url=args.omniroute_url,
         output_path=out_path,
     )
 
@@ -1495,11 +1384,7 @@ def main(argv: list[str] | None = None) -> int:
             f"agents_md_bytes={agents_bytes}/{AGENTS_MD_MAX_BYTES} "
             f"mcp_parity={mcp_count} "
             f"invocation_id={summary['invocation_id']} "
-            f"generated_at_utc={summary['generated_at_utc']} "
-            f"omniroute=(target={hosts['omniroute_target']} "
-            f"scope={hosts['omniroute_scope']} result={hosts['omniroute_result']}) "
-            f"omniroute_http_status={hosts['omniroute_http_status']} "
-            f"omniroute_transport_error={hosts['omniroute_transport_error']}"
+            f"generated_at_utc={summary['generated_at_utc']}"
         )
         if report["errors"]:
             for err in report["errors"]:

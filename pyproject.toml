@@ -42,6 +42,7 @@ dev = [
     "deptry>=0.23.0",
     # 2026-12-29: exclude hypothesis 6.179.0-6.182.1 (stateful tests can ignore a later-loaded settings profile; fixed in 6.182.2), preventing uv from locking 6.179.0 once 7d cooldown clears on 2027-01-01T03:14:58Z
     "hypothesis>=6.170.15,!=6.179.0,!=6.179.1,!=6.179.2,!=6.179.3,!=6.179.4,!=6.179.5,!=6.180.0,!=6.181.0,!=6.182.0,!=6.182.1",
+    "import-linter>=2.18",
     "jsonschema==4.26.0",
     "pytest>=9.2.0",
     "pytest-split==0.11.0",
@@ -59,8 +60,7 @@ research = [
     "edgartools[ai]>=6.0.0",
     "fredapi>=0.5.2",
     "lightgbm>=4.5.0",
-    # 2026-12-20: mapie private regression quantile contract (https://pypi.org/project/MAPIE/1.6.0/), re-open when revalidated on 1.7
-    "mapie>=1.6.0,<1.7",
+    "mapie>=1.6.0",
     "shap>=0.54.0",
     "skchange>=0.18.0",
     "sqlglot>=30.35.0",
@@ -72,6 +72,15 @@ readonly-mcp = [
 ]
 test-reports = [
     "allure-pytest==2.16.2",
+]
+# Coverage of the lines a pull request changes: pytest-cov in the ten CI shards, diff-cover in the
+# report job. Not default groups, so a developer's environment stays without them. Two groups, because
+# diff-cover brings chardet, and requests would then use it in the tests, unlike in production.
+coverage = [
+    "pytest-cov==7.1.0",
+]
+diff-coverage = [
+    "diff-cover==12.0.0",
 ]
 evals = [
     "dspy>=3.0.0",
@@ -136,11 +145,14 @@ src = ["src", "tests", "scripts", "evals"]
 extend-exclude = [".claude/skills"]
 
 [tool.ruff.lint]
-select = ["E", "F", "UP", "B", "SIM", "I", "S"]
+# DTZ: ty 1.5.0 does not tell naive datetimes from aware ones.
+select = ["E", "F", "UP", "B", "SIM", "I", "S", "DTZ", "INP001"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101", "S603"]
+"tests/*" = ["DTZ001", "DTZ007", "S101", "S603"]
 "evals/*" = ["S101", "S603"]
+# Import Linter does not read a folder without __init__.py, so src/ must not have one.
+"!src/**.py" = ["INP001"]
 
 [tool.ruff.format]
 exclude = ["src/tier0_sota/risk.py"]
@@ -193,6 +205,76 @@ DEP004 = [
   "sqlglot",
   "yaml",
 ]
+
+# Import Linter follows import statements, also through other files. It does not see a module that
+# is loaded by name. The ast-grep rule no-llm-on-execution-hot-path does, but only in engine.py,
+# risk.py and live/, and only for its own 14 packages. Keep both.
+[tool.importlinter]
+root_package = "tier0_sota"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Engine and live code reach no AI SDK, eval, script or workflow engine"
+type = "forbidden"
+source_modules = ["tier0_sota.engine", "tier0_sota.live"]
+forbidden_modules = [
+    "anthropic",
+    "autogen",
+    "claude_agent_sdk",
+    "crewai",
+    "dagster",
+    "dbos",
+    "dspy",
+    "evals",
+    "google",
+    "httpx2",
+    "inspect_ai",
+    "langchain",
+    "langgraph",
+    "litellm",
+    "mcp",
+    "openai",
+    "pydantic_ai",
+    "scripts",
+]
+
+[[tool.importlinter.contracts]]
+name = "Engine and live code do not reach research, dashboard or job code"
+type = "forbidden"
+source_modules = ["tier0_sota.engine", "tier0_sota.live"]
+forbidden_modules = [
+    "tier0_sota.catalyst_research",
+    "tier0_sota.definitions",
+    "tier0_sota.openbb_backend",
+    "tier0_sota.paper_jev_shadow_advisor",
+    "tier0_sota.research",
+]
+# Debt: only build_l1_replay_audit_v2 needs this import, and only tests call it. The entry lets
+# every import from provenance to research pass. The run fails when it matches nothing.
+ignored_imports = ["tier0_sota.provenance -> tier0_sota.research"]
+
+# Python also runs the __init__.py of every folder on the way to a module. No import statement says
+# so, and Import Linter follows only those (github.com/import-linter/import-linter/issues/203).
+# The contracts above cover live/__init__.py. as_packages = false: here a folder name means its own
+# __init__.py, without the files below it.
+[[tool.importlinter.contracts]]
+name = "The __init__.py files that run with engine and live code reach none of these"
+type = "forbidden"
+as_packages = false
+source_modules = ["tier0_sota", "tier0_sota.terminal", "tier0_sota.tv"]
+forbidden_modules = [
+    "anthropic", "autogen", "claude_agent_sdk", "crewai", "dagster", "dbos", "dspy", "evals",
+    "google", "httpx2", "inspect_ai", "langchain", "langgraph", "litellm", "mcp", "openai",
+    "pydantic_ai", "scripts",
+    "tier0_sota.catalyst_research",
+    "tier0_sota.definitions",
+    "tier0_sota.openbb_backend",
+    "tier0_sota.openbb_backend.**",
+    "tier0_sota.paper_jev_shadow_advisor",
+    "tier0_sota.research",
+]
+# The same debt as above.
+ignored_imports = ["tier0_sota.provenance -> tier0_sota.research"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

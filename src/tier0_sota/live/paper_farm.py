@@ -11841,22 +11841,6 @@ class PaperFarmCoordinator:
             "per_account": per_account,
         }
 
-    def sync_all_lanes(
-        self, *, account: str = "ALL", limit: int = 100, ibkr_gateway_ready: bool = False
-    ) -> dict[str, Any]:
-        """Idempotently sync broker equity & SIP-quoted fill TCA across configured Paper lanes."""
-        synced: dict[str, Any] = {}
-        for acct, lane in self.lanes.items():
-            if account in ("ALL", acct):
-                synced[acct] = lane.sync_broker_fills_and_status(
-                    data_client=self.data_client, limit=limit
-                )
-        if account in ("ALL", IBKR_PAPER_ACCOUNT):
-            synced[IBKR_PAPER_ACCOUNT] = self.ibkr.write_status(
-                gateway_ready=ibkr_gateway_ready, equity=None, observation=True
-            )
-        return synced
-
     def route_situations(
         self,
         item: Mapping[str, Any],
@@ -12529,17 +12513,6 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
                 ),
             },
             "per_account": per_account,
-        }
-
-    def sync_all_lanes(
-        self, *, account: str = "ALL", limit: int = 100, ibkr_gateway_ready: bool = False
-    ) -> dict[str, Any]:
-        """Idempotently sync broker equity and fill TCA for the live lane (no IBKR status)."""
-        del ibkr_gateway_ready
-        return {
-            acct: lane.sync_broker_fills_and_status(data_client=self.data_client, limit=limit)
-            for acct, lane in self.lanes.items()
-            if account in ("ALL", acct)
         }
 
     def dispatch_movers(

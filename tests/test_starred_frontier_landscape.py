@@ -145,6 +145,7 @@ def test_load_causal_sec_catalysts_enforces_strict_pit_and_fail_closed(tmp_path:
     nvda = rep["by_symbol"]["NVDA"]
     assert nvda["recent_8k_count"] == 1
     assert nvda["insider_form4_count"] == 1
+    assert nvda["latest_form"] == "4"  # the newest accepted filing, not the first in the list
     assert nvda["excluded_future_filings"] == 1
     assert nvda["catalyst_score"] == 50.0  # 28 (8-K) + 10 (material 2.02) + 12 (Form 4)
     assert nvda["pit_safe"] is True

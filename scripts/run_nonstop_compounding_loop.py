@@ -848,14 +848,12 @@ def _run_stage_2_reflection(
         mlflow_doc = _as_dict(refl_doc.get("mlflow"))
         xerj_doc = _as_dict(refl_doc.get("xerj"))
         inspect_doc = _as_dict(refl_doc.get("inspect"))
-        dspy_doc = _as_dict(refl_doc.get("dspy"))
         res["manifest_present"] = True
         res["optuna_trials_total"] = optuna_doc.get("trials_total")
         res["mlflow_logged"] = bool(mlflow_doc.get("logged"))
         res["mlflow_run_id"] = mlflow_doc.get("run_id")
         res["xerj_pushed"] = bool(xerj_doc.get("pushed"))
         res["inspect_accuracy"] = inspect_doc.get("accuracy")
-        res["dspy_ok"] = bool(dspy_doc.get("ok"))
         post_s2_sqlite = _resolve_optuna_sqlite_path(optuna_doc, extra_env=extra_env)
         post_s2_study = str(optuna_doc.get("study_name") or "").strip() or None
         if post_s2_sqlite is not None:
@@ -1272,7 +1270,6 @@ def _summarize_stage4_manifests(manifest_dir: Path) -> dict[str, Any]:
             "generated_at_utc": parity_doc.get("generated_at_utc") if parity_doc else None,
             "parity_verdict": parity_verdict,
             "reconciled_fills": reconciled_fills,
-            "total_sim_fills": parity_doc.get("total_sim_fills") if parity_doc else None,
             "realized_notional_weighted_is_bps": (
                 parity_doc.get("realized_notional_weighted_is_bps") if parity_doc else None
             ),
@@ -1395,7 +1392,6 @@ def _run_stage_4_parity_and_workflow_refresh(
 
         parity_doc = run_tca_parity_reconciliation(
             manifests_dir=manifest_dir,
-            data_root=data_root,
             write_manifest=True,
             sync_calibration_manifest=True,
         )
