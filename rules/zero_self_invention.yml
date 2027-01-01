@@ -225,7 +225,6 @@ files: [src/tier0_sota/**/*.py]
 # Official OpenBB backend loopback portal-health probes moved from docker/openbb-backend/ (Item 631).
 ignores:
   - src/tier0_sota/openbb_backend/main.py
-  - src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py
 ---
 id: no-polling-sleep-loop-in-src
 language: python

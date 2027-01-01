@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "77ab03bfaa392462003737f4bb79c5703746f5d829fae2257d2f61aab92a4869"
+    "corpus_sha256": "e20e54447f3c68dd5262492db27e0bed4a175793b6bc2bf71e23a9997bce2830"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -523,7 +523,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 0,
-    "src_files_mapped_ratio": "63/63",
+    "src_files_mapped_ratio": "62/62",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 60,
@@ -1363,7 +1363,6 @@
     "evals/prewall_h112_prereg.json",
     "evals/prewall_h113_prereg.json",
     "evals/prompt_cache_bank.py",
-    "evals/prompt_registry.py",
     "evals/promptfoo_live/DECISION.md",
     "evals/promptfoo_live/cases.json",
     "evals/promptfoo_live/grade_live_harness.cjs",
@@ -1549,7 +1548,6 @@
     "src/tier0_sota/live/xs_ranker.py",
     "src/tier0_sota/openbb_backend/__init__.py",
     "src/tier0_sota/openbb_backend/apps.json",
-    "src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py",
     "src/tier0_sota/openbb_backend/display_store.py",
     "src/tier0_sota/openbb_backend/main.py",
     "src/tier0_sota/openbb_backend/movers.py",

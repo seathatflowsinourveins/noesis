@@ -108,6 +108,8 @@ def test_edgar_workflow_three_live_wiring_fixes(
     assert resolve_live_mlflow_tracking_uri() == "http://127.0.0.1:15000"
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://mlflow:5000/")
     assert resolve_live_mlflow_tracking_uri() == "http://mlflow:5000"
+    https_uri = "https://mlflow.example.com"
+    assert resolve_live_mlflow_tracking_uri(https_uri) == https_uri
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
 
     # Fix 3: AnthropicModelSettings sets max_tokens, no temperature; default single-shot omits
