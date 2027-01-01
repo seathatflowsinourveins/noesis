@@ -74,6 +74,15 @@ readonly-mcp = [
 test-reports = [
     "allure-pytest==2.16.2",
 ]
+# Coverage of the lines a pull request changes: pytest-cov in the ten CI shards, diff-cover in the
+# report job. Not default groups, so a developer's environment stays without them. Two groups, because
+# diff-cover brings chardet, and requests would then use it in the tests, unlike in production.
+coverage = [
+    "pytest-cov==7.1.0",
+]
+diff-coverage = [
+    "diff-cover==12.0.0",
+]
 evals = [
     "dspy>=3.0.0",
     "inspect-ai>=0.3.297",

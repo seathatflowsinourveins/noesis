@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "63f97dcebca1addf1a92dd2b89ecd6db0796eb43cb5134c5244d5b0c486a1774"
+    "corpus_sha256": "e7a4df11d807884777cddc803719212d8748058aafdb6d907402e4164318418e"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -845,6 +845,8 @@
         "pytest",
         "pytest-xdist",
         "pytest-split",
+        "pytest-cov",
+        "diff-cover",
         "time-machine",
         "reviewdog",
         "prek",

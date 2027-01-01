@@ -620,7 +620,8 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "set -euo pipefail env -u INSPECT_LOG_DIR TMPDIR=/tmp uv run --no-sync pytest -n auto "
         '--maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q '
         '--splits "$SHARD_TOTAL" --group "$SHARD_INDEX" --splitting-algorithm least_duration '
-        '--junitxml="$JUNIT_XML_PATH"'
+        '--junitxml="$JUNIT_XML_PATH" '
+        '--cov=src --cov-report=xml:"$COVERAGE_XML_PATH"'
     )
     pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
     assert "scripts/sync_manifest.py --check" in pytest_runs
@@ -629,6 +630,16 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     ]
     assert junit_upload["with"]["name"] == "junit-shard-${{ inputs.shard_index }}"
     assert junit_upload["with"]["if-no-files-found"] == "error"
+    # pytest-cov only warns if it cannot make its report. The upload must fail then.
+    (cov_upload,) = [s for s in pytest_job["steps"] if s.get("name") == "Upload coverage report"]
+    assert cov_upload["with"]["if-no-files-found"] == "error"
+    # Without the file of one shard, the report would list lines that this shard's tests run.
+    report_job = ci_jobs["diff-coverage"]
+    assert report_job["needs"] == [f"pytest-shard-{idx}" for idx in CI_SHARDS]
+    report_command = report_job["steps"][-1]["run"]
+    assert f"/coverage-shard-{{1..{len(CI_SHARDS)}}}.xml" in report_command
+    # HEAD^1 is main in CI's merge commit. Compared with HEAD, every report would be empty.
+    assert "--compare-branch HEAD^1 " in report_command
 
     # Zero custom inline pytest shard plugin/hooks anywhere in .github/workflows/.
     forbidden_hooks = (

@@ -111,7 +111,7 @@ updates:
           - "minor"
           - "patch"
       # Actions that no required job runs: those used only by release.yml, docs.yml,
-      # dependabot-auto-merge.yml or dependency-review.yml.
+      # dependabot-auto-merge.yml, dependency-review.yml or the diff-coverage job in ci.yml.
       actions-elsewhere:
         applies-to: version-updates
         patterns:
