@@ -4720,6 +4720,15 @@ class PaperLaneEntryPlan(BaseModel):
     auto_leverage_plan: dict[str, Any] | None = None
     lossless_protection: dict[str, Any] | None = None
     decisive_confidence_score: Decimal | None = None
+    # The estimate behind the confidence (see SymbolOpportunityConfidence), the number of past
+    # events it rests on, and the stock or fund they belong to. With 0 events nothing was measured.
+    # If the scan did not rank that symbol, the number also counts its reversals.
+    expected_hit_rate_1r: Decimal | None = Field(default=None, exclude_if=lambda p: p is None)
+    n_ignition_events: int | None = Field(default=None, exclude_if=lambda n: n is None)
+    estimate_symbol: str | None = Field(default=None, exclude_if=lambda s: s is None)
+    # One row for each stock or fund the runner was ready to enter after the last scan, in its
+    # order. If several stocks lead to the same fund, only the first of them is here.
+    choice_set: tuple[dict[str, Any], ...] = Field(default=(), exclude_if=lambda rows: not rows)
     decisive_setup_mode: str | None = None
     decisive_warnings: tuple[str, ...] = Field(default=(), exclude_if=lambda tags: not tags)
     confidence_tier: str | None = None
@@ -7298,6 +7307,8 @@ def resolve_lane_entry_plan(
                     _DEC_ONE, catalyst.auto_leverage_multiplier_cap / leverage.leverage_factor
                 )
                 notional *= min(scale, Decimal("0.50")) if catalyst.event_blackout_active else scale
+    # As in _plan_situation: a fund with a rank of its own replaces the numbers of the stock.
+    estimate_symbol = source if src_row.get("playback_scarcity") else underlying_symbol or source
     plan = PaperLaneEntryPlan(
         account=account,
         lane_id=lane_id,
@@ -7319,6 +7330,9 @@ def resolve_lane_entry_plan(
         auto_leverage_plan=auto_lev_plan,
         lossless_protection=lossless_prot,
         decisive_confidence_score=dec_score,
+        expected_hit_rate_1r=opportunity.expected_hit_rate_1r if opportunity is not None else None,
+        n_ignition_events=opportunity.n_ignition_events if opportunity is not None else None,
+        estimate_symbol=estimate_symbol if opportunity is not None else None,
         decisive_setup_mode=dec_mode,
         decisive_warnings=tuple((decisive_decision or {}).get("disarm_reasons") or ())
         if eff_env == "PAPER"

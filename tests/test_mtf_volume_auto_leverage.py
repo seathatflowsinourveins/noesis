@@ -619,6 +619,8 @@ def test_paper_farm_entry_planning_wave12a_compatibility_and_grand_ranking_align
     assert plan.decisive_confidence_score is not None
     assert plan.confidence_tier == "DECISIVE_TIER_S"
     assert plan.symbol_quality_tier == "TIER_1_MEGA_FLAGSHIP_LIQUID"
+    # The rank's hit rate already holds the prior, so the plan keeps it as it is.
+    assert (plan.expected_hit_rate_1r, plan.n_ignition_events) == (Decimal("0.64"), 133)
     assert plan.opportunity_leverage is not None
     assert plan.opportunity_leverage.leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
     assert plan.opportunity_leverage.arm_rth_pyramid_on_open is True
