@@ -3380,8 +3380,9 @@ def compute_shapiq_interactions(
 ) -> dict[str, Any]:
     """Compute Shapley pair interactions of a LightGBM model via shap's exact TreeExplainer.
 
-    They equal shapiq's k-SII of order 2. The model gives one score per row and has no category
-    splits. The frozen H109 pre-registration cites this name.
+    They equal shapiq's k-SII of order 2. The means run over all rows; with shapiq, a row whose
+    effect was exactly 0 did not count (ADR-0028). The model gives one score per row and has no
+    category splits. The frozen H109 pre-registration cites this name.
     """
     import shap
 

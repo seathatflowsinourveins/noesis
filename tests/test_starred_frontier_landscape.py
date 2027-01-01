@@ -277,6 +277,20 @@ def test_compute_shapiq_interactions_extracts_synergistic_pair() -> None:
     assert native == rep
 
 
+def test_compute_shapiq_interactions_averages_over_all_rows() -> None:
+    import lightgbm as lgb
+
+    # In the half of the rows with a = 0, "a" and the pair have no effect. In the others it is 0.5.
+    # shapiq left the zeros out of its result, so the means were 0.5 instead of 0.25.
+    x = np.array([[a, b] for a in (-1.0, 0.0, 0.0, 1.0) for b in (0.0, 1.0)] * 30)
+    model = lgb.LGBMRegressor(n_estimators=1, learning_rate=1.0, n_jobs=1, verbosity=-1)
+    model.fit(x, (x[:, 0] + 2) * x[:, 1])
+    rep = disc.compute_shapiq_interactions(model, x, x[:8], ["a", "b"])
+    assert rep["n_eval_rows"] == 8
+    assert rep["main_effects"] == {"a": 0.25, "b": 1.0}
+    assert rep["top_interaction"]["mean_abs_interaction"] == 0.25
+
+
 def test_compute_shapiq_interactions_refuses_what_shap_gets_wrong() -> None:
     import lightgbm as lgb
 
