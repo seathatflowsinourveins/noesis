@@ -34,8 +34,9 @@ CREATE TABLE fills (
     AND length(ltrim(price, '-')) <= 19  -- DECIMAL(18, 6)
   ),
   closed_at TEXT CHECK (
-    closed_at = strftime('%Y-%m-%dT%H:%M:%S', closed_at) || substr(closed_at, 20, 7) || '+00:00'
+    closed_at IS strftime('%Y-%m-%dT%H:%M:%S', closed_at) || substr(closed_at, 20, 7) || '+00:00'
     AND substr(closed_at, 20, 7) GLOB '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+    AND closed_at >= '0001' AND substr(closed_at, 12, 2) < '24'
   )
 ) STRICT
 """
@@ -135,9 +136,8 @@ def _start(*writers: subprocess.Popen[str]) -> list[int]:
 def _kill(child: subprocess.Popen[str]) -> list[int]:
     """Kill a child at work. Return the rest of what it printed."""
     child.kill()
-    printed = _printed(child)
-    assert child.stderr is not None and child.stderr.read() == ""  # no error of its own
-    return printed
+    assert child.wait(timeout=60) < 0  # the signal ended it: it was still at work
+    return _printed(child)
 
 
 def _finish(child: subprocess.Popen[str]) -> list[int]:
@@ -203,9 +203,7 @@ def test_commit_while_others_read_works_only_in_sqlite(ledger: Path, tmp_path: P
 
 def test_two_writer_processes_lose_no_row(ledger: Path) -> None:
     writers = [_child("rw", ledger, 100, 20, 0.005) for _ in range(2)]
-    ids = _start(*writers)
-    for writer in writers:
-        ids += _finish(writer)
+    ids = _start(*writers) + [row_id for writer in writers for row_id in _finish(writer)]
     assert sorted(ids) == list(range(1, 201)) == _inspect(ledger)
 
 
@@ -289,11 +287,14 @@ def test_price_column_refuses_inexact_values(ledger: Path, value: object) -> Non
         _add(con, "fill-1", value)
 
 
-@pytest.mark.parametrize("value", ["2026-02-30T10:00:00.000000", "2026-02-01T10:00:00.00000x"])
-@pytest.mark.parametrize("end", ["+00:00", "+00:00\0"])
-def test_time_column_refuses_what_python_cannot_read(ledger: Path, value: str, end: str) -> None:
+@pytest.mark.parametrize(
+    "value",
+    ["0000-02-01T10:00:00.000000", "2026-13-01T10:00:00.000000", "2026-02-30T10:00:00.000000"]
+    + ["2026-02-01T24:00:00.000000", "2026-02-01T10:00:00.00000 ", "2026-02-01T10:00:00.000000\0"],
+)
+def test_time_column_refuses_what_python_cannot_read(ledger: Path, value: str) -> None:
     with closing(_open(ledger)) as con, pytest.raises(sqlite3.IntegrityError):
-        _add(con, "fill-1", closed_at=value + end)
+        _add(con, "fill-1", closed_at=f"{value}+00:00")
 
 
 def test_prices_are_rounded_as_duckdb_does_and_added_in_python() -> None:
@@ -323,7 +324,7 @@ def test_sqlite_clock_text_breaks_the_check_for_recent_exits(ledger: Path) -> No
 def test_killed_writer_keeps_confirmed_rows_and_leaves_no_lock(ledger: Path, pause: float) -> None:
     with _child("rw", ledger, 1e9, 20, pause) as writer:
         printed = _start(writer) + _printed(writer, 49) + _kill(writer)
-    assert set(printed) <= set(_inspect(ledger) or [])
+    assert len(printed) >= 50 and set(printed) <= set(_inspect(ledger) or [])
     assert _store(ledger, "after the kill", wait_s=0.0)
 
 
