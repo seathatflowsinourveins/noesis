@@ -7,7 +7,7 @@
 [tools]
 python = "3.13"
 node = "24"
-uv = "0.13"
+uv = "0.14"
 just = "1.60"
 # The TradingView suite parses the Windows console on macOS too.
 powershell = { version = "7.6", os = ["macos"] }
@@ -17,7 +17,7 @@ gitleaks = "8.30"
 trivy = "0.77"
 zizmor = "1.33"
 opa = "1.23"
-syft = "1.57"
+syft = "1.58"
 prek = "0.6"
 ast-grep = "0.51"
 fnox = "1.54"

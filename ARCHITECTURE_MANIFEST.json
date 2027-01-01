@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "aa5c55322ab19212b95b07acd5afe77a68840be1808c09ee4b755484c443d32d"
+    "corpus_sha256": "354bc1d25b1836b51f3867f03fcee27ade70700e80f83e94768ba2fe6b3a9222"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1320,6 +1320,7 @@
     "docs/catalyst_schedule.md",
     "docs/evidence/dec26_l11_3topic_convergence_manifest.v1.json",
     "docs/evidence/grand_reset_12topic_convergence_manifest.v1.json",
+    "docs/evidence/live-ledger/sqlite-wal-plan-20261230.md",
     "docs/evidence/prewall-early-entry/data_wall_receipt.json",
     "docs/evidence/prewall-early-entry/evidence.json",
     "docs/evidence/prewall-early-entry/favorable_first_sensitivity.json",

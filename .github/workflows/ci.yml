@@ -186,7 +186,7 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.11"
+          version: "0.14.0"
           enable-cache: true
           save-cache: false
           cache-dependency-glob: "uv.lock"
@@ -238,7 +238,7 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.11"
+          version: "0.14.0"
           enable-cache: true
           save-cache: false
           cache-dependency-glob: "uv.lock"
@@ -272,7 +272,7 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.11"
+          version: "0.14.0"
           enable-cache: true
           save-cache: false
           cache-dependency-glob: "uv.lock"
@@ -451,7 +451,7 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.11"
+          version: "0.14.0"
           enable-cache: true
           cache-dependency-glob: "uv.lock"
 
@@ -461,7 +461,7 @@ jobs:
       - name: Install Just, Quint and Gitleaks for offline checks
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          version: 2026.12.0
+          version: 2026.12.17
           install_args: --locked just github:quint-co/quint gitleaks
           cache: false
 
@@ -558,7 +558,7 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.11"
+          version: "0.14.0"
           enable-cache: true
           cache-dependency-glob: "uv.lock"
 
@@ -568,7 +568,7 @@ jobs:
       - name: Install Just for recipe tests
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          version: 2026.12.0
+          version: 2026.12.17
           install_args: --locked just
           cache: false
 
@@ -789,10 +789,19 @@ jobs:
           docker buildx build --check -f docker/Dockerfile.xerj .
           docker buildx build --check -f docker/Dockerfile.ibkr-paper .
 
+      # `config -q` reads only the Compose file. Here each program loads its own file, in the image that
+      # compose.sota.yml pins, so an image update is checked against our files too.
+      - name: Validate the collector, Loki, Prometheus and Alertmanager configuration
+        run: |
+          docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull telemetry-exporter validate --config=/etc/otelcol-contrib/config.yaml
+          docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull loki -config.file=/etc/loki/local-config.yaml -verify-config
+          docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull --entrypoint promtool prometheus check config /etc/prometheus/prometheus.yml
+          docker compose -f docker/compose.sota.yml run --rm --no-deps --quiet-pull --entrypoint amtool alertmanager check-config /etc/alertmanager/alertmanager.yml
+
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.11"
+          version: "0.14.0"
           enable-cache: true
           cache-dependency-glob: "uv.lock"
 
@@ -937,7 +946,7 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.11"
+          version: "0.14.0"
           enable-cache: true
           cache-dependency-glob: "uv.lock"
 
