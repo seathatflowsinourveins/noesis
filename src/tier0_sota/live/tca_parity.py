@@ -884,8 +884,10 @@ def run_tca_parity_reconciliation(
     sync_calibration_manifest: bool = True,
 ) -> dict[str, Any]:
     """Compare the measured cost of the paper fills with the cost that the backtests assume."""
-    if sim_cost_bps_1x < 0:
-        raise ValueError(f"sim_cost_bps_1x must be >= 0, got {sim_cost_bps_1x!r}")
+    if not all(c.is_finite() and c >= 0 for c in (sim_cost_bps_1x, sim_cost_bps_2x)):
+        raise ValueError(
+            f"assumed costs must be finite and >= 0, got {sim_cost_bps_1x} and {sim_cost_bps_2x}"
+        )
     run_id = compounding_run_id or str(uuid.uuid4())
     if fills_override is not None:
         override_rows = [dict(r) for r in fills_override]

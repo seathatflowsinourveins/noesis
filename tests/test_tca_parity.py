@@ -127,12 +127,15 @@ def test_tca_parity_holds_measured_cost_and_no_simulated_fills(
     assert (ledger["source"], ledger["paper_markout_60s_bps"]) == ("DUCKDB_PA1", 10.0)
 
 
-def test_tca_parity_refuses_a_negative_assumed_cost(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bad", ["-1", "Infinity", "NaN"])
+def test_tca_parity_refuses_an_impossible_assumed_cost(tmp_path: Path, bad: str) -> None:
     fill = {"symbol": "NVDA", "implementation_shortfall_bps": 5.0, "arrival_price": 120.0}
-    with pytest.raises(ValueError, match="sim_cost_bps_1x must be >= 0"):
-        run_tca_parity_reconciliation(
-            tmp_path, sim_cost_bps_1x=Decimal("-1"), fills_override=[fill]
-        )
+    good = Decimal("6.87")
+    for one, two in ((Decimal(bad), good), (good, Decimal(bad))):
+        with pytest.raises(ValueError, match="assumed costs must be finite and >= 0"):
+            run_tca_parity_reconciliation(
+                tmp_path, sim_cost_bps_1x=one, sim_cost_bps_2x=two, fills_override=[fill]
+            )
     assert not list(tmp_path.iterdir())
 
 
