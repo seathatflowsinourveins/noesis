@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -817,6 +820,23 @@ def test_scanner_scan_emits_and_embeds_grand_market_ranking(
     assert isinstance(plan, paper_farm.PaperLaneEntryPlan)
 
 
+def _leverage_row(volume: tuple[float, float, float]) -> dict[str, Any]:
+    return {
+        "symbol": "NVDA",
+        "last_price": 142.5,
+        "daily_change_pct": 4.0,
+        "dollar_vol": 450_000_000.0,
+        "spread_bps": 3.0,
+        "vwap_dist_pct": 1.0,
+        "vol_buildup_ratio": 1.8,
+        "mtf_summary": {"mtf_alignment_score": 92.0, "intervals_aligned_long": 5},
+        "mtf_intervals_available": 5,
+        "historical_edge_tier": "MIXED_POSITIVE_WINRATE",
+        "n_ignition_events": 35,
+        "ignition_1r_hit_rate": 0.62,
+    } | dict(zip(("bar_vol_ratio", "tod_rvol", "vol_zscore"), volume, strict=True))
+
+
 @pytest.mark.parametrize(
     ("session", "volume", "more", "leverage"),
     [
@@ -843,27 +863,41 @@ def test_leverage_limits_are_the_frozen_numbers(
     session: str, volume: tuple[float, float, float], more: dict[str, Any], leverage: float
 ) -> None:
     """The ten numbers of ADR-0044 at their edges."""
-    row: dict[str, Any] = {
-        "symbol": "NVDA",
-        "last_price": 142.5,
-        "daily_change_pct": 4.0,
-        "dollar_vol": 450_000_000.0,
-        "spread_bps": 3.0,
-        "vwap_dist_pct": 1.0,
-        "vol_buildup_ratio": 1.8,
-        "mtf_summary": {"mtf_alignment_score": 92.0, "intervals_aligned_long": 5},
-        "mtf_intervals_available": 5,
-        "historical_edge_tier": "MIXED_POSITIVE_WINRATE",
-        "n_ignition_events": 35,
-        "ignition_1r_hit_rate": 0.62,
-    }
-    row |= dict(zip(("bar_vol_ratio", "tod_rvol", "vol_zscore"), volume, strict=True)) | more
+    row = _leverage_row(volume) | more
     doc = scanner.build_grand_market_ranking([row], active_session=session)
     (ranked,) = doc["top_candidates"] + doc["disarmed_candidates"]
     assert ranked["auto_leverage_plan"]["target_leverage_factor"] == leverage
     events, rate = row["n_ignition_events"], row["ignition_1r_hit_rate"]
     pulled = (events * rate + 15 * 0.4095) / (events + 15)
     assert ranked["playback_scarcity"]["shrunk_hit_1r_rate"] == pytest.approx(pulled, abs=1e-4)
+
+
+def test_a_study_file_at_the_old_place_changes_no_number(tmp_path: pathlib.Path) -> None:
+    """Until #782 this file could ask for nine recorded events instead of eight."""
+    study = tmp_path / "manifests" / "grand_reversal_playback_study.json"
+    study.parent.mkdir()
+    limits = {"scarcity_and_auto_leverage_gating": {"min_events_for_max_leverage": 9}}
+    study.write_text(
+        json.dumps({"prewall_cutoff_iso": "2026-10-01", "calibrated_thresholds": limits})
+    )
+    code = (
+        "import json, sys\n"
+        "from tier0_sota.live import scanner\n"
+        "row = json.loads(sys.argv[1])\n"
+        "doc = scanner.build_grand_market_ranking([row], active_session='RTH')\n"
+        "print(doc['top_candidates'][0]['auto_leverage_plan']['target_leverage_factor'])\n"
+    )
+    row = _leverage_row((3.0, 1.5, 2.0)) | {"n_ignition_events": 8}
+    # The scanner fixes its data folder when it is imported, so it gets a process of its own.
+    done = subprocess.run(
+        [sys.executable, "-c", code, json.dumps(row)],
+        env=os.environ | {"PYTHONPATH": str(REPO_ROOT / "src"), "TIER0_DATA_ROOT": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+    assert float(done.stdout.split()[-1]) == 2.0
 
 
 def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
