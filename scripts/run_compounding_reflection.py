@@ -1590,7 +1590,13 @@ def _run_reflection(
             return score
 
         study.optimize(_objective, n_trials=len(profile_names))
-        best_trial = study.best_trial
+        # Older trials still count, but only this run's can win: a stored score may rest on another
+        # formula or on fewer trials.
+        this_run = optuna.create_study(direction="maximize")
+        this_run.add_trials(
+            t for t in study.trials if t.user_attrs.get("compounding_run_id") == compounding_run_id
+        )
+        best_trial = this_run.best_trial
         trials_total = len(study.trials)
         best_profile = str(best_trial.params.get("profile") or profile_names[0])
         best_value = best_trial.value

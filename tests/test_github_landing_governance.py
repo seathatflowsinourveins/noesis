@@ -1022,12 +1022,25 @@ def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
         body = _extract_just_os_recipe(just, "pr-review-parallel", os_name)
         assert f'[{os_name}]\npr-review-parallel base="origin/main":' in just
         assert "git rev-parse --verify --end-of-options" in body and "{{base}}" not in body
-        assert "git merge-base HEAD" in body and "changes.patch" in body
+        assert "Commit your changes first" in body and "changes.patch" in body
         (diff,) = [line for line in body.splitlines() if line.startswith("git diff ")]
         assert diff.startswith("git diff --no-ext-diff --no-textconv ")
         assert diff.endswith(" -- . ':!uv.lock' ':!mise.lock' ':!ARCHITECTURE_MANIFEST.json'")
         assert "just --jobs 4 _pr-reviews" in body
 
+    unix = _extract_just_os_recipe(just, "pr-review-parallel", "unix")
+    assert 'just _review-guard "$base_sha" "$head_sha"\n' in unix
+    # PowerShell cannot run the Bash guard, so the Windows body repeats its list of paths.
+    guard = _extract_just_os_recipe(just, "_review-guard", "unix")
+    guarded, repeated = (re.findall(r"':\(glob,icase\)\S+'", text) for text in (guard, body))
+    assert guarded and repeated == guarded
+    # From 7.4 on PowerShell stops at a failed command when this preference is set.
+    assert body.startswith("#Requires -Version 7.4\n")
+    assert "$PSNativeCommandUseErrorActionPreference = $true\n" in body
+    assert "@(git diff --name-only --no-renames $env:PR_REVIEW_BASE $head -- `\n" in body
+    assert 'changes.patch" $env:PR_REVIEW_BASE $head -- . ' in body
+    assert "\nif ($secretHits.Count -gt 0) { throw " in body
+    assert 'changes.patch" | gitleaks stdin --redact --no-banner\njust --jobs 4 ' in body
     assert "[parallel]\n_pr-reviews: _pr-codex _pr-claude _pr-pi _pr-reviewdog" in just
     assert "_pr-codex:\n    just codex-review " in just
     assert "_pr-pi:\n    just review-pi " in just
@@ -1058,6 +1071,7 @@ def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
         "-reporter=local",
         "-filter-mode=added",
         "-fail-level=any",
+        "{{review_base}} HEAD --",
     ):
         assert arg in dog
     assert "|| true" not in dog
@@ -2389,6 +2403,7 @@ def test_pyproject_caps_agree_with_dependabot_holds() -> None:
         if any(s.operator in {"<", "<="} for s in req.specifier):
             capped_deps[req.name.lower()] = spec
     assert {"mcp", "numpy"} <= set(capped_deps)
+    assert set(uv_holds) <= set(capped_deps), "a uv hold without a cap in pyproject.toml"
 
     lines = pyproject_text.splitlines()
     for pkg_name, full_spec in capped_deps.items():
@@ -3555,9 +3570,12 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
         f'printf "systemctl %s\\n" "$*" >> "{log_file}"',
     )
 
+    # Git's own background maintenance must not touch a repository between two snapshots of it.
+    clone = ("clone", "-c", "maintenance.auto=false", "-b", "main", str(origin_bare))
+
     def clone_at_a(target: Path, origin_url: str) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
-        git(tmp_path, "clone", "-b", "main", str(origin_bare), str(target))
+        git(tmp_path, *clone, str(target))
         git(target, "reset", "--hard", sha_a)
         git(target, "update-ref", "refs/remotes/origin/main", sha_a)
         git(target, "remote", "set-url", "origin", origin_url)
@@ -3813,7 +3831,7 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
             checkout = home / "noesis"
             units = home / "units"
             units.mkdir(parents=True)
-            git(home, "clone", "-b", "main", str(origin_bare), str(checkout))
+            git(home, *clone, str(checkout))
             git(checkout, "remote", "set-url", "origin", trusted_https)
             old = git(seed, "rev-parse", "HEAD")
             installed = units / paper
@@ -4010,7 +4028,7 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(
             checkout = home / "noesis"
             units = home / "units"
             units.mkdir(parents=True)
-            git(home, "clone", "-b", "main", str(origin_bare), str(checkout))
+            git(home, *clone, str(checkout))
             git(checkout, "remote", "set-url", "origin", trusted_https)
             if case in {"marker-dir", "release-dir"}:
                 filename = (
@@ -4402,7 +4420,7 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
     full_rev = _extract_just_os_recipe(just, "pr-review-full", "unix")
     for token in (
         "chmod 700",
-        "Refusing protected credential path in review diff",
+        'just _review-guard "$base_sha" "$head_sha"',
         "just codex-review",
         "launch claude bash -c 'env -u ANTHROPIC_API_KEY claude --model claude-opus-5-6 "
         "--effort high -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob",

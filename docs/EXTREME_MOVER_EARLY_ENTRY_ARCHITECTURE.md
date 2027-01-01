@@ -104,5 +104,4 @@ compounding loops (`tier0-early-mover-compound` and `tier0-compounding-loop`)
 are frozen (skipped by `ConditionPathExists=/etc/noesis/item111-d5-research-authorized`)
 and do not write served tuning or calibration files, and fitting uses data up
 to `2026-10-01` with `2026-10-02` to `2026-10-15` not read (exposed and closed
-to further reads). JEV Trader stays in shadow while the planned thin wrapper
-moves evaluation and non-deterministic reflection to Inspect AI, DSPy and GEPA.
+to further reads). JEV stays a shadow advisor.

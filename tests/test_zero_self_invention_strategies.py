@@ -112,23 +112,7 @@ def test_pine_strategies_import_and_enforce_upstream_gates_inside_strategy_entry
         assert "barmerge.lookahead_on" not in src
 
 
-def test_h123_parity_script_and_manifest_lessons_compliant() -> None:
-    """Verify H123 script and PHILOSOPHY_COMPOUNDING_MANIFEST record anti-self-invention."""
-    h123_path = REPO_ROOT / "scripts" / "run_h123_upstream_tv_parity_study.py"
-    assert h123_path.is_file()
-    h123_src = h123_path.read_text(encoding="utf-8")
-    for required_sym in (
-        "ml4t.engineer",
-        "BacktestNode",
-        "falsify_trade_returns",
-        "tv_rating_all",
-        "supertrend_dir",
-        "rvol_at_time",
-        "vwap_stdev",
-        "RTH_EOD_CUTOFF_MINUTE = 954",
-    ):
-        assert required_sym in h123_src, f"Missing {required_sym} in H123 study"
-
+def test_manifest_records_self_invention_lessons() -> None:
     phil = json.loads((REPO_ROOT / "PHILOSOPHY_COMPOUNDING_MANIFEST.json").read_text("utf-8"))
     lessons = phil.get("self_invention_lessons_prevented", [])
     anti_patterns = {item["anti_pattern"] for item in lessons if isinstance(item, dict)}

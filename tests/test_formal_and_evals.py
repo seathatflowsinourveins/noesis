@@ -440,14 +440,19 @@ def test_discovery_env_parameterization() -> None:
 
 
 def test_compounding_reflection_cross_leg_empirical_pbo_and_no_hardcoded_pbo(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import re
 
     import numpy as np
+    import optuna
     from scripts.run_compounding_reflection import run_compounding_reflection
 
-    from tier0_sota.research import cpcv_min_samples, falsify_trade_returns
+    from tier0_sota.research import (
+        cpcv_min_samples,
+        evaluate_six_gate_falsification,
+        falsify_trade_returns,
+    )
 
     src = (REPO_ROOT / "scripts" / "run_compounding_reflection.py").read_text(encoding="utf-8")
     assert not re.search(r"\bpbo\s*=\s*0\.\d+", src), "Hardcoded numeric pbo= must be absent"
@@ -502,10 +507,28 @@ def test_compounding_reflection_cross_leg_empirical_pbo_and_no_hardcoded_pbo(
     assert skf["in_sample_observations"] >= 3 and skf["oos_observations"] >= 2
     assert isinstance(skf["oos_mean_bps"], float)
 
-    # Second run on the same optuna.db must carry cumulative n_trials_total >= 6 (no undercounting).
+    # A stored trial of an older run counts, but its score cannot pick the profile of this run.
+    study = optuna.load_study(
+        study_name=rep["optuna"]["study_name"], storage=rep["optuna"]["storage_url"]
+    )
+    old = next(t for t in study.trials if t.params["profile"] != rep["optuna"]["best_profile"])
+    study.add_trial(
+        optuna.trial.create_trial(params=old.params, distributions=old.distributions, value=99.0)
+    )
+    # Second run on the same optuna.db must carry every earlier trial (no undercounting).
     rep2 = run_compounding_reflection(offline=True, mode="offline", manifest_dir=tmp_path)
-    assert rep2["optuna"]["trials_total"] == 6
-    assert rep2["cross_leg_falsification"]["COMBINED"]["n_trials_total"] >= 6
+    assert rep2["optuna"]["best_profile"] == rep["optuna"]["best_profile"]
+    assert rep2["optuna"]["trials_total"] == 7
+    assert rep2["cross_leg_falsification"]["COMBINED"]["n_trials_total"] >= 7
+
+    # Without a score of its own a run names no winner, whatever the study holds from before.
+    no_score = {"falsification_1x": {"mean_bps": float("nan")}}
+    monkeypatch.setattr(
+        "scripts.run_compounding_reflection.evaluate_six_gate_falsification",
+        lambda **kw: evaluate_six_gate_falsification(**kw) | no_score,
+    )
+    with pytest.raises(ValueError, match="No trials are completed yet"):
+        run_compounding_reflection(offline=True, mode="offline", manifest_dir=tmp_path)
 
 
 def test_dspy_gepa_quantitative_metric_and_live_offline_separation() -> None:

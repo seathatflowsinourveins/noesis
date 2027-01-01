@@ -674,7 +674,6 @@ def scan(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         universe_scanned=12007,
         generated_at_utc=GENERATED_AT,
         output_path=out_file,
-        calibration_study_path=root / "no_calibration_study.json",
         manifest_dir=manifest_dir,
         top_n=15,
         scan_code_digest=SCAN_DIGEST,

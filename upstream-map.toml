@@ -1015,14 +1015,6 @@ secondary_upstreams = ["sqlite3"]
 feature = "Display-owned scanner emission history, feed windows and last usable snapshot"
 why = "SQLite transactions isolate replay-safe alert capture from all trading state"
 
-[files."src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py"]
-how = "integrate"
-upstream = "openbb-workspace"
-adr = "ADR-0021"
-secondary_upstreams = ["grafana", "prometheus"]
-feature = "Portable live-probed native dashboard manifest generator using environment-resolved manifest paths and configurable OpenBB loopback URL"
-why = "Eliminates hardcoded home or drive paths when auditing upstream dashboard surfaces"
-
 
 # Wave 63 Zero-Self-Invention Mandatory Provenance Map (83 evals/ + scripts/ files)
 
@@ -1041,15 +1033,6 @@ adr = "ADR-0054"
 secondary_upstreams = ["fnox", "omniroute"]
 feature = "Canonical file-locked exact-Decimal monthly/daily spend ledger for shared banked-API credit pools"
 why = "Single authoritative local Decimal spend-reservation ledger (stdlib decimal/fcntl) needed because upstream LLM APIs lack programmatic local prepaid-balance endpoints; all duplicate meters must collapse into this SSOT."
-
-[files."evals/banked_api_sota/planner.py"]
-how = "integrate"
-upstream = "pydantic"
-adr = "ADR-0057"
-secondary_upstreams = ["dagster", "decimal"]
-disposition = "frozen_self_invention_debt"
-feature = "Legacy custom banked-API workload catalog & admission planner (frozen in debt register)"
-why = "Custom workload catalog/admission planning engine duplicating Dagster asset/schedule declarations, Pydantic schema loading, and OmniRoute/Bifrost pool routing."
 
 [files."evals/catalyst_research_eval.py"]
 how = "integrate"
@@ -1098,15 +1081,6 @@ adr = "ADR-0054"
 secondary_upstreams = ["prometheus-client"]
 feature = "Atomic versioned GenAI OTel meter receipt producer read by paper-farm performance telemetry"
 why = "Thin 535-LOC off-hot-path bridge emitting OTel gen_ai.* attributes (opentelemetry-sdk==1.46.2, prometheus-client==0.27.0) into genai_otel_meter_receipt.v1.json."
-
-[files."evals/jev_decision_engine.py"]
-how = "integrate"
-upstream = "mapie"
-adr = "ADR-0056"
-secondary_upstreams = ["pydantic", "numpy"]
-disposition = "frozen_self_invention_debt"
-feature = "Frozen JEV engine with MAPIE split-conformal reporting and sealed Decimal receipts"
-why = "MAPIE 1.6.0 supplies absolute scores, corrected regression quantiles and interval bounds. SplitConformalRegressor confirms eligible samples. JEV retains Decimal precision, PIT checks and v1 receipt attestations."
 
 [files."evals/lane_upstream_wiring/verify_lane_wiring.py"]
 how = "integrate"
@@ -1179,13 +1153,6 @@ adr = "ADR-0018"
 secondary_upstreams = ["anthropic", "openai"]
 feature = "Thin Wave 13 Delete-to-Add off-hot-path SDK transport core (httpx2==2.18.2, anthropic==2.17.0, openai==3.76.1)"
 why = "Thin 404-LOC strict allowlist httpx2 client factory and prompt-prefix SHA-256 stability helper wrapping official anthropic==2.17.0 and openai==3.76.1 SDKs."
-
-[files."evals/prompt_registry.py"]
-how = "integrate"
-upstream = "mlflow"
-adr = "ADR-0048"
-feature = "MLflow 3.19.0 Prompt Registry registration CLI for SHA-256-pinned champion prompts"
-why = "Thin 457-LOC wrapper directly invoking upstream mlflow==3.19.0 MlflowClient.register_prompt with loopback URI enforcement."
 
 [files."evals/promptfoo_live/grade_live_harness.cjs"]
 how = "integrate"
@@ -1338,14 +1305,6 @@ adr = "ADR-0046"
 feature = "Thin 35-LOC in-process ADR-0046 sizing calibration startup verification probe"
 why = "Thin verification CLI delegating directly to tier0_sota.calibration.startup_check (tested by test_sizing_calibration.py)."
 
-[files."scripts/check_workstation_parallel_contract.py"]
-how = "integrate"
-upstream = "pytest-xdist"
-adr = "ADR-0057"
-secondary_upstreams = ["mise"]
-feature = "Fail-closed Item 1220 60-vCPU workstation + parallel pytest runtime contract gate"
-why = "Canonical workstation parallelism & thread-cap verifier tested by test_item1220_workstation_parallel_runtime.py."
-
 [files."scripts/configure_paper_farm_ui.sh"]
 how = "integrate"
 upstream = "duckdb"
@@ -1497,15 +1456,6 @@ secondary_upstreams = ["inspect-ai", "mlflow", "polars"]
 feature = "Dual-Flywheel compounding self-reflection & empirical PBO optimization CLI"
 why = "Active CLI integrating pinned inspect-ai==0.3.298, optuna==5.1.0, and mlflow==3.19.0 (invoked by justfile and 10 test suites)."
 
-[files."scripts/run_grand_reversal_playback_study.py"]
-how = "integrate"
-upstream = "polars"
-adr = "ADR-0044"
-secondary_upstreams = ["ml4t-diagnostic", "river", "ruptures", "stumpy", "numpy"]
-disposition = "deprecated_historical_study_archive"
-feature = "Historical ADR-0044 grand pre-wall reversal & NVDA observational playback study (0 test refs, 0 CI/justfile refs)"
-why = "Completed historical pre-wall reversal playback study with zero active tests, zero justfile recipes, and zero workflow consumers (2,084 LOC)."
-
 [files."scripts/run_h110_prewall_study.py"]
 how = "integrate"
 upstream = "nautilus_trader"
@@ -1560,86 +1510,6 @@ disposition = "deprecated_historical_study_archive"
 feature = "Historical frozen H115 pre-wall decoupled dual-leg SSR uptick + inverse-ETF + EOD guard study"
 why = "Completed pre-wall historical hypothesis study H115."
 
-[files."scripts/run_h117_prewall_study.py"]
-how = "integrate"
-upstream = "nautilus_trader"
-adr = "ADR-0016"
-secondary_upstreams = ["polars", "lightgbm", "optuna", "mlflow", "shap", "ml4t-diagnostic"]
-disposition = "deprecated_historical_study_archive"
-feature = "Historical frozen H117 opening-session extreme-mover pre-wall experiment"
-why = "Completed frozen pre-wall historical hypothesis study H117."
-
-[files."scripts/run_h118_prewall_study.py"]
-how = "integrate"
-upstream = "polars"
-adr = "ADR-0035"
-secondary_upstreams = ["numpy"]
-disposition = "deprecated_historical_study_archive"
-feature = "Historical frozen H118 SEC-accepted conviction opening extreme-mover pre-wall study"
-why = "Completed pre-wall historical hypothesis study H118."
-
-[files."scripts/run_h119_prewall_study.py"]
-how = "integrate"
-upstream = "nautilus_trader"
-adr = "ADR-0039"
-secondary_upstreams = ["polars", "lightgbm", "optuna", "mlflow", "shap", "ml4t-diagnostic"]
-disposition = "deprecated_historical_study_archive"
-feature = "Historical frozen H119 decision-regime A/B pre-wall study"
-why = "Completed frozen pre-wall historical hypothesis study H119."
-
-[files."scripts/run_h120_prewall_study.py"]
-how = "integrate"
-upstream = "nautilus_trader"
-adr = "ADR-0039"
-secondary_upstreams = ["polars", "lightgbm", "optuna", "mlflow", "shap", "ml4t-diagnostic"]
-disposition = "deprecated_historical_study_archive"
-feature = "Historical frozen H120 owner-philosophy A/B pre-wall study"
-why = "Completed frozen pre-wall historical hypothesis study H120."
-
-[files."scripts/run_h121_prewall_study.py"]
-how = "integrate"
-upstream = "nautilus_trader"
-adr = "ADR-0037"
-secondary_upstreams = ["polars", "lightgbm", "catboost", "optuna", "mlflow", "shap", "ml4t-diagnostic"]
-disposition = "deprecated_historical_study_archive"
-feature = "Historical frozen H121 multi-feed causal meta-ensemble + conformal adverse-cut A/B pre-wall study"
-why = "Completed frozen pre-wall historical hypothesis study H121."
-
-[files."scripts/run_h122_prewall_study.py"]
-how = "integrate"
-upstream = "nautilus_trader"
-adr = "ADR-0037"
-secondary_upstreams = ["polars", "lightgbm", "optuna", "mlflow", "shap", "ml4t-diagnostic"]
-disposition = "deprecated_historical_study_archive"
-feature = "Historical frozen H122 MTF-sync + passive-midpoint collar + markout/AVWAP pre-wall study"
-why = "Completed frozen pre-wall historical hypothesis study H122."
-
-[files."scripts/run_h123_upstream_tv_parity_study.py"]
-how = "integrate"
-upstream = "nautilus_trader"
-adr = "ADR-0027"
-secondary_upstreams = ["polars", "ml4t-engineer", "ml4t-diagnostic", "optuna", "mlflow"]
-disposition = "deprecated_historical_study_archive"
-feature = "Historical frozen H123 upstream TradingView / Nautilus strategy parity falsification study"
-why = "Completed frozen pre-wall historical parity study H123 (still asserted by tests/test_zero_self_invention_strategies.py)."
-
-[files."scripts/run_h124_h126_positive_skew_study.py"]
-how = "integrate"
-upstream = "nautilus_trader"
-adr = "ADR-0044"
-secondary_upstreams = ["polars", "ml4t-diagnostic", "optuna", "mlflow"]
-disposition = "deprecated_historical_study_archive"
-feature = "Historical frozen H124-H126 pre-wall positive-skew falsification suite"
-why = "Completed frozen pre-wall historical hypothesis suite H124-H126."
-
-[files."scripts/run_parallel_pytest_item1220.sh"]
-how = "integrate"
-upstream = "pytest-xdist"
-adr = "ADR-0057"
-secondary_upstreams = ["pytest-split", "shellcheck"]
-feature = "Item 1220 bounded parallel pytest-xdist + Mode B .test_durations timing gate helper"
-why = "Canonical bounded-thread pytest-xdist / pytest-split execution wrapper tested by test_item1220_workstation_parallel_runtime.py."
-
 [files."scripts/run_promptfoo_live.py"]
 how = "integrate"
 upstream = "promptfoo"
@@ -1690,28 +1560,12 @@ feature = "Display-only TradingView operator CLI (macOS/WSL2/Linux) for Pine v6 
 why = "Delegates ticket validation and local display contracts to tier0_sota.tv.tickets and Pydantic (zero CDP, semi_auto_confirmed=false)."
 
 [self_invention_debt_register]
-ratchet_cap = 6
+ratchet_cap = 4
 policy = "ratchet_only_delete_to_add"
 primary_upstream_replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo"]
 e3_verified_primary_target = "alibaba/open-code-review@v1.14.11 (3e206f47fdebbd38ad1e71b674eb3ba103e53764, Apache-2.0)"
 dropped_pilot_target_note = "Wave 136 PR-5 dropped laude-institute/rev-engine (37 stars, 0 releases) in favor of alibaba/open-code-review (59.8k stars, Apache-2.0)."
-note = "Ratchet-only freeze of 6 remaining legacy custom runners (line counts only in max_loc) scheduled for Delete-to-Add retirement into verified OSI upstreams. Count, ratchet_cap, and per-runner max_loc ceilings may only decrease, never increase, and no new unmapped runner may be admitted."
-
-[[self_invention_debt_register.runners]]
-path = "evals/banked_api_sota/planner.py"
-adr = "ADR-0057"
-status = "frozen_delete_to_add"
-max_loc = 2164
-replacement_targets = ["dagster", "pydantic", "cheaper-inference/OmniRoute"]
-retirement_plan = "Freeze in [self_invention_debt_register]; shrink into <=250-LOC Pydantic v2 schema loader over workloads.json delegating scheduling to Dagster 1.13.31 and spend guards strictly to evals/decimal_meter.py + evals/banked_api_pool_ledger.py."
-
-[[self_invention_debt_register.runners]]
-path = "evals/jev_decision_engine.py"
-adr = "ADR-0056"
-status = "frozen_delete_to_add"
-max_loc = 6084
-replacement_targets = ["mapie", "inspect-ai", "pydantic"]
-retirement_plan = "Freeze at max_loc (zero growth) after MAPIE delegation. Retire remaining prior-shift, serialization, audit and card logic into scikit-learn, native inspect-ai tasks, evals/advisory_contract.py and src/tier0_sota/paper_jev_shadow_advisor.py."
+note = "Ratchet-only freeze of 4 remaining legacy custom runners (line counts only in max_loc) scheduled for Delete-to-Add retirement into verified OSI upstreams. Count, ratchet_cap, and per-runner max_loc ceilings may only decrease, never increase, and no new unmapped runner may be admitted."
 
 [[self_invention_debt_register.runners]]
 path = "evals/pr_review_eval_v2/ast_diff_context.py"
@@ -1774,6 +1628,26 @@ retired_date = "2026-12-20"
 retired_loc = 572
 replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine"]
 retirement_note = "W120 Delete-to-Add retirement: deleted 572-LOC legacy opposite-family seat-planning engine (declarative REVIEW.md holds the review policy; alibaba/open-code-review v1.14.11 is the planned replacement, not in use) and relocated only the tiny shared model-token floor and strict-bool helpers called by dspy_self_reflect.py and meter_and_grade.py into evals/decimal_meter.py; ratcheted ratchet_cap 7 -> 6."
+
+[[self_invention_debt_register.retired_runners]]
+path = "evals/banked_api_sota/planner.py"
+adr = "ADR-0057"
+status = "retired_deleted"
+retired_from_lane = "eval_and_durable_agent"
+retired_date = "2026-12-31"
+retired_loc = 2164
+replacement_targets = ["dagster", "pydantic", "cheaper-inference/OmniRoute"]
+retirement_note = "Deleted without the planned schema loader: no job, recipe, workflow or unit ever called the planner or its catalog. The EDGAR job reserves each paid call in evals/banked_api_pool_ledger.py. Last version: commit 0a263283; ratcheted ratchet_cap 6 -> 5."
+
+[[self_invention_debt_register.retired_runners]]
+path = "evals/jev_decision_engine.py"
+adr = "ADR-0056"
+status = "retired_deleted"
+retired_from_lane = "eval_and_durable_agent"
+retired_date = "2026-12-31"
+retired_loc = 6084
+replacement_targets = ["mapie", "inspect-ai", "pydantic"]
+retirement_note = "Deleted without the planned migration: no job, recipe, workflow or unit ever called the engine. src/tier0_sota/paper_jev_shadow_advisor.py keeps the prior shift. ADR-0056 lists the controls that no longer have code. Last version: commit 0a263283; ratcheted ratchet_cap 5 -> 4."
 
 [official_upstream_org_audit]
 verified_date = "2026-11-27"

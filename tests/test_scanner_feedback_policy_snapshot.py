@@ -223,7 +223,6 @@ def _rank(
         active_session="RTH",
         universe_scanned=len(candidates),
         generated_at_utc=GENERATED_AT,
-        calibration_study_path=tmp_path / "no_calibration_study.json",
         manifest_dir=manifest_dir,
         top_n=25,
         scan_code_digest=SCAN_DIGEST,
