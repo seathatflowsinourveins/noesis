@@ -14,8 +14,6 @@ Verifies:
   while preserving full legacy-model blocking in `lane_upstream_contract.json`.
 - P2 #1: `extract_ast_diff_context` propagates parent-class snippet truncation to
   `result.truncated` and prunes omitted methods from `included_methods`.
-- P2 #2: `run_parallel_pytest_item1220.sh` reports `renice_applied=False` and warns on
-  stderr when `renice` fails or is absent.
 - P2 #3: `evals/edgar_catalyst_workflow.py` and `evals/dspy_self_reflect.py` expose
   working fail-closed CLI entrypoints.
 """
@@ -24,8 +22,6 @@ from __future__ import annotations
 
 import copy
 import json
-import shutil
-import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -295,44 +291,6 @@ def test_p2_1_ast_diff_context_marks_truncated_and_prunes_omitted_methods() -> N
     assert "beta" not in parent.included_methods
     for method_name in parent.included_methods:
         assert f"def {method_name}(" in parent.rendered_code
-
-
-# --- P2 #2: Parallel pytest wrapper renice honesty --------------------------------------------
-
-
-def test_p2_2_parallel_pytest_wrapper_reports_honest_renice_failure(tmp_path: Path) -> None:
-    """When `renice` fails, wrapper sets `renice_applied=False` and emits stderr warning."""
-    fake_bin = tmp_path / "fake-bin"
-    fake_bin.mkdir()
-    fake_renice = fake_bin / "renice"
-    fake_renice.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    fake_renice.chmod(stat.S_IRWXU)
-
-    clean_tmp = tmp_path / "tmp"
-    clean_tmp.mkdir(mode=0o700)
-    env = {
-        "PATH": f"{fake_bin}:/usr/bin:/bin",
-        "HOME": str(tmp_path),
-        "TMPDIR": str(clean_tmp),
-    }
-    proc = subprocess.run(
-        [
-            shutil.which("bash") or "/bin/bash",
-            str(REPO_ROOT / "scripts/run_parallel_pytest_item1220.sh"),
-            "--dry-run",
-            "tests/test_wave5_sentinel_catalyst_planner_wiring.py",
-        ],
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    plan = json.loads(proc.stdout)
-    assert plan["mode"] == "parallel"
-    assert plan["renice_applied"] is False
-    assert "WARN: renice" in proc.stderr
 
 
 # --- P2 #3: EDGAR & DSPy CLI entrypoints ----------------------------------------------------

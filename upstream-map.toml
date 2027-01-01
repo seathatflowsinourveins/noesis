@@ -1305,14 +1305,6 @@ adr = "ADR-0046"
 feature = "Thin 35-LOC in-process ADR-0046 sizing calibration startup verification probe"
 why = "Thin verification CLI delegating directly to tier0_sota.calibration.startup_check (tested by test_sizing_calibration.py)."
 
-[files."scripts/check_workstation_parallel_contract.py"]
-how = "integrate"
-upstream = "pytest-xdist"
-adr = "ADR-0057"
-secondary_upstreams = ["mise"]
-feature = "Fail-closed Item 1220 60-vCPU workstation + parallel pytest runtime contract gate"
-why = "Canonical workstation parallelism & thread-cap verifier tested by test_item1220_workstation_parallel_runtime.py."
-
 [files."scripts/configure_paper_farm_ui.sh"]
 how = "integrate"
 upstream = "duckdb"
@@ -1517,14 +1509,6 @@ secondary_upstreams = ["polars", "mlflow"]
 disposition = "deprecated_historical_study_archive"
 feature = "Historical frozen H115 pre-wall decoupled dual-leg SSR uptick + inverse-ETF + EOD guard study"
 why = "Completed pre-wall historical hypothesis study H115."
-
-[files."scripts/run_parallel_pytest_item1220.sh"]
-how = "integrate"
-upstream = "pytest-xdist"
-adr = "ADR-0057"
-secondary_upstreams = ["pytest-split", "shellcheck"]
-feature = "Item 1220 bounded parallel pytest-xdist + Mode B .test_durations timing gate helper"
-why = "Canonical bounded-thread pytest-xdist / pytest-split execution wrapper tested by test_item1220_workstation_parallel_runtime.py."
 
 [files."scripts/run_promptfoo_live.py"]
 how = "integrate"
