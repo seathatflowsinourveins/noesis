@@ -303,8 +303,7 @@ def test_zero_active_auto_or_combo_routing_defaults_across_repo() -> None:
     assert failover_mod.SOTA_STOCK_COMBOS == ()
     assert not failover_mod._ALLOWLISTED_STOCK_COMBOS
     opencode_doc = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
-    for slug in opencode_doc.get("providers", {}).get("omniroute", {}).get("models", {}):
-        assert not str(slug).lower().startswith(("auto/", "combo/")), slug
+    assert "providers" not in opencode_doc
 
 
 def test_zero_banned_wrappers_in_workflows_and_new_eval_surfaces() -> None:

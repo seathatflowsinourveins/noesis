@@ -1057,7 +1057,10 @@ docker-audit:
       systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer
     fi
     docker run --rm -e TIER0_TAILSCALE_HOST=localhost -v "${PWD}/docker/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-    docker run --rm -v "${PWD}/docker/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro" otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0 validate --config=/etc/otelcol-contrib/config.yaml
+    # The image comes from compose.sota.yml, so this check cannot lag behind it. Not `compose run`: with
+    # Compose 5.1.3 that can take the running stack off its network (ADR-0032 section 4).
+    otel_image="$(docker compose -f docker/compose.sota.yml config --images telemetry-exporter | grep '^otel/')"
+    docker run --rm -v "${PWD}/docker/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro" "$otel_image" validate --config=/etc/otelcol-contrib/config.yaml
     docker system df
 
 # Run full Docker, Bake, Trivy misconfig, systemd-analyze, Caddy, OTel & disk usage audit

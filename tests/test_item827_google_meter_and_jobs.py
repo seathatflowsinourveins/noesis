@@ -23,6 +23,7 @@ import evals.decimal_meter as dm
 import evals.edgar_catalyst_workflow as wf
 import pytest
 import scripts.run_promptfoo_live as pf
+import time_machine
 from evals.banked_api_pool_ledger import PoolLedgerCapExceededError, PoolLedgerError
 from evals.prompt_cache_bank import SecFilingDigest
 from tests.item827_support import (
@@ -900,6 +901,7 @@ def test_both_jobs_refuse_each_forbidden_key_variable(
     assert funded_google_pool.kinds() == ["opening"]
 
 
+@time_machine.travel("2026-12-11T20:00:00+00:00", tick=False)
 def test_edgar_job_runs_google_by_default_and_records_the_ledger_it_started_from(
     funded_google_pool: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1517,6 +1519,7 @@ def test_frontier_google_models_pricing_thinking_bounds_and_metering(tmp_path: P
             }
 
 
+@time_machine.travel("2026-12-11T20:00:00+00:00", tick=False)
 def test_edgar_unit_and_gate_honor_frontier_200_pool_and_env_model(
     funded_google_pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1666,6 +1669,7 @@ def test_banked_api_transport_fail_closed_guards(
         )
 
 
+@time_machine.travel("2026-12-11T20:00:00+00:00", tick=False)
 def test_promptfoo_frontier_configs_pass_paid_contract_and_auto_select() -> None:
     neon_suite = pf.load_paid_google_suite(pf.FRONTIER_NEON_LIVE_CONFIG, model="gemini-4-neon")
     assert len(neon_suite.cases) == 40
