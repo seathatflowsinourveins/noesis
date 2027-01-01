@@ -540,12 +540,12 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
         "claude_code": SotaModelPolicyEntryV1(
             runtime="claude_code",
             family="anthropic",
-            canonical_model="claude-opus-5-5",
-            allowed_models=["claude-opus-5-5", "opus", "opusplan"],
+            canonical_model="claude-opus-5-6",
+            allowed_models=["claude-opus-5-6", "opus", "opusplan"],
             reasoning_effort="xhigh",
             service_tier="oauth-or-banked-sota",
             framework="claude-code",
-            framework_version="2.1.347",
+            framework_version="2.1.354",
         ),
         "codex": SotaModelPolicyEntryV1(
             runtime="codex",
@@ -584,7 +584,7 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             allowed_models=[
                 "google-ai-plan/gemini-4-neon",
                 "openai/gpt-6.3-astra",
-                "anthropic/claude-opus-5-5",
+                "anthropic/claude-opus-5-6",
             ],
             reasoning_effort="high",
             service_tier="native-oauth",
@@ -597,7 +597,7 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             canonical_model="openai/gpt-6.3-astra",
             allowed_models=[
                 "openai/gpt-6.3-astra",
-                "anthropic/claude-opus-5-5",
+                "anthropic/claude-opus-5-6",
                 "google/gemini-4-neon",
             ],
             reasoning_effort="xhigh",
@@ -611,7 +611,7 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             canonical_model="openai/gpt-6.3-astra",
             allowed_models=[
                 "openai/gpt-6.3-astra",
-                "anthropic/claude-opus-5-5",
+                "anthropic/claude-opus-5-6",
                 "google/gemini-4-neon",
             ],
             reasoning_effort="high",

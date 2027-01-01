@@ -898,8 +898,10 @@ ALPACA_LIVE_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "profit_lock_mid": 0.60,
         "profit_lock_high": 0.75,
         "profit_lock_climax": 0.82,
-        "fast_sell_reentry_cooldown_secs": 8.0,
-        "winner_reentry_cooldown_secs": 15.0,
+        # No shorter wait after a win: a stop above the entry can fill below it, and the exit is
+        # then taken for a win (ADR-0039, 2026-12-31 amendment).
+        "fast_sell_reentry_cooldown_secs": 60.0,
+        "winner_reentry_cooldown_secs": 60.0,
         "reentry_cooldown_secs": 60.0,
         "fast_gain_protect_cadence_secs": 0.40,
         "trailing_modify_cadence_secs": 1.0,

@@ -16901,15 +16901,55 @@ def test_wave10_asymmetric_winner_loser_cooldowns_and_live1_micro_cadence(
         assert loss_cd_map["AMD"].is_ready(now + timedelta(seconds=loss_cd - 1)) is False
         assert loss_cd_map["AMD"].is_ready(now + timedelta(seconds=loss_cd)) is True
 
-    # Micro sizing changes winner cooldown but never accelerates LIVE stop modifications.
+    # LIVE waits the full time after a win too, and micro sizing never speeds up its stop changes.
     live_sim = _live_sim(session="RTH")
     live_farm, live_lane = _live_farm(tmp_path / "asym_live", live_sim)
     assert (live_lane.rate_budget.max_rpm, live_lane.rate_budget.exit_reserve_rpm) == (1000, 100)
-    assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=True, qty=1) == 15.0
+    assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=True, qty=1) == 60.0
     assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=False, qty=1) == 60.0
     assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=True, qty=10) == 60.0
     assert execution._lane_trailing_modify_cadence_secs(live_lane, qty=1) == 1.5
     assert execution._lane_trailing_modify_cadence_secs(live_lane, qty=10) == 1.5
+
+    # A stop above the entry can still fill below it in a price gap. The guard then takes the
+    # loss for a win, so on LIVE the wait may not depend on that answer.
+    gapped = execution.Guard(
+        lane=live_lane,
+        client_id="live-gap",
+        symbol="NVDA",
+        side="LONG",
+        initial=Decimal("98.00"),
+        stop=Decimal("101.00"),
+        natr=Decimal("0.015"),
+        entered_session="RTH",
+        triggered=True,
+        lock_tier=1,
+        parent=SimpleNamespace(
+            id="live-gap-entry",
+            status=SimpleNamespace(value="filled"),
+            filled_qty="1",
+            filled_avg_price="100.00",
+        ),
+        child=SimpleNamespace(
+            id="live-gap-stop",
+            status=SimpleNamespace(value="filled"),
+            stop_price="101.00",
+            filled_avg_price="97.00",
+        ),
+    )
+    live_cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+    execution.reconcile_closed_guards_for_reverse_and_reentry(
+        live_farm,
+        prev_guards={"NVDA": gapped},
+        active_guards={},
+        positions=_broker_positions(live_sim),
+        pending_reverses={},
+        reentry_cooldowns=live_cooldowns,
+        session="RTH",
+        now_utc=now,
+    )
+    assert live_cooldowns["NVDA"].is_ready(now + timedelta(seconds=59)) is False
+    assert live_cooldowns["NVDA"].is_ready(now + timedelta(seconds=60)) is True
 
     with monkeypatch.context() as m_off:
         m_off.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "false")
@@ -17526,17 +17566,17 @@ def test_wave12e_dynamic_lossless_profit_stop_fast_sell_reentry_and_adaptive_rat
             == 1.0
         )
 
-    # LIVE1: micro and dynamic sizing keep their fast-sell cooldown but not a faster ratchet.
+    # LIVE1: neither micro nor dynamic sizing shortens the wait or speeds up the ratchet.
     live_sim = _live_sim(session="RTH")
     _, live_lane = _live_farm(tmp_path / "w12e_live", live_sim)
     live_spec = live_lane.order_handle_spec(session="RTH")
-    assert live_spec["fast_sell_reentry_cooldown_secs"] == 8.0
+    assert live_spec["fast_sell_reentry_cooldown_secs"] == 60.0
     assert live_spec["fast_gain_protect_cadence_secs"] == 0.40
     assert (
         execution._lane_reentry_cooldown_secs(
             live_lane, exit_in_profit=True, qty=1, fast_sell_exit=True
         )
-        == 8.0
+        == 60.0
     )
     assert (
         execution._lane_reentry_cooldown_secs(
@@ -17563,13 +17603,13 @@ def test_wave12e_dynamic_lossless_profit_stop_fast_sell_reentry_and_adaptive_rat
             execution._lane_reentry_cooldown_secs(
                 live_lane, exit_in_profit=True, qty=10, fast_sell_exit=True
             )
-            == 8.0
+            == 60.0
         )
         assert (
             execution._lane_reentry_cooldown_secs(
                 live_lane, exit_in_profit=True, qty=10, fast_sell_exit=False
             )
-            == 15.0
+            == 60.0
         )
         assert (
             execution._lane_reentry_cooldown_secs(
