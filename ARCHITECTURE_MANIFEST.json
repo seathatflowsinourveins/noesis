@@ -1836,6 +1836,7 @@
     "tests/test_sizing_calibration.py",
     "tests/test_sota_tracking_and_gh_automation.py",
     "tests/test_sota_upstream_convergence_gate.py",
+    "tests/test_sqlite_ledger_contract.py",
     "tests/test_stage400_ranking_contract_and_scanner_clock.py",
     "tests/test_stage4_drills.py",
     "tests/test_stage_manifest.py",
