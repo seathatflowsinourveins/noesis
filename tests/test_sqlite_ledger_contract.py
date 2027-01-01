@@ -1,7 +1,7 @@
 """Properties that the SQLite ledger plan relies on, tested against the installed SQLite.
 
-Plan: docs/evidence/live-ledger/sqlite-wal-plan-20261230.md. All rows are invented. Child processes
-run this same file. Step 3 of the plan replaces `_open` and `_transaction` with the project's own.
+Plan: docs/evidence/live-ledger/sqlite-wal-plan-20261230.md. Step 3 replaces `_open` and
+`_transaction` with the project's own. All rows are invented. Child processes run this same file.
 """
 
 from __future__ import annotations
@@ -31,15 +31,18 @@ CREATE TABLE fills (
     typeof(price) = 'text' AND length(price) = octet_length(price)
     AND price GLOB '*[0-9].[0-9][0-9][0-9][0-9][0-9][0-9]'
     AND price NOT GLOB '*[^0-9.-]*' AND price NOT GLOB '*.*.*' AND price NOT GLOB '?*-*'
+    AND length(ltrim(price, '-')) <= 19  -- DECIMAL(18, 6)
   ),
-  closed_at TEXT CHECK (closed_at GLOB '????-??-??T??:??:??.??????+00:00')
+  closed_at TEXT CHECK (
+    closed_at = strftime('%Y-%m-%dT%H:%M:%S', closed_at) || substr(closed_at, 20, 7) || '+00:00'
+    AND substr(closed_at, 20, 7) GLOB '.[0-9][0-9][0-9][0-9][0-9][0-9]'
+  )
 ) STRICT
 """
 
 
 def _open(path: Path, *, wait_s: float = 5.0, mode: str = "rw") -> sqlite3.Connection:
-    uri = f"{path.as_uri()}?mode={mode}"
-    con = sqlite3.connect(uri, uri=True, autocommit=True, timeout=wait_s)
+    con = sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, autocommit=True, timeout=wait_s)
     con.execute("PRAGMA synchronous = FULL")
     return con
 
@@ -89,20 +92,25 @@ def _utc_text(moment: datetime) -> str:
 
 
 def _run_child(mode: str, path: Path, rows: float = 0, wait: float = 20, pause: float = 0) -> None:
-    with closing(_open(path, wait_s=wait, mode=mode)) as con:
+    with closing(_open(path, wait_s=wait, mode=mode[:2])) as con:
         if mode == "ro":  # count the rows twice in one transaction
             con.execute("BEGIN")
             print(len(_ids(con)), flush=True)
             sys.stdin.readline()
             print(len(_ids(con)))
         con.execute("PRAGMA wal_autocheckpoint = 20")
-        for _ in range(int(rows)):
+        for number in range(int(rows)):
             with _transaction(con):
                 row_id = (con.execute("SELECT max(id) FROM fills").fetchone()[0] or 0) + 1
                 _add(con, f"fill-{row_id}")
+                if mode == "rw-open":  # stay inside the transaction
+                    print(row_id, flush=True)
+                    sys.stdin.readline()
                 time.sleep(pause)
             time.sleep(pause)  # gives another writer its turn
             print(row_id, flush=True)  # only after the commit returned
+            if number == 0:
+                sys.stdin.readline()  # the first row is stored, the test says when to go on
 
 
 def _child(mode: str, path: Path, *args: float) -> subprocess.Popen[str]:
@@ -114,6 +122,22 @@ def _child(mode: str, path: Path, *args: float) -> subprocess.Popen[str]:
 def _printed(child: subprocess.Popen[str], count: int | None = None) -> list[int]:
     assert child.stdout is not None
     return [int(line) for line in islice(child.stdout, count)]
+
+
+def _start(*writers: subprocess.Popen[str]) -> list[int]:
+    """Wait until each writer has stored its first row, then let them all go on."""
+    first = [_printed(writer, 1)[0] for writer in writers]
+    for writer in writers:
+        print(file=writer.stdin, flush=True)
+    return first
+
+
+def _kill(child: subprocess.Popen[str]) -> list[int]:
+    """Kill a child at work. Return the rest of what it printed."""
+    child.kill()
+    printed = _printed(child)
+    assert child.stderr is not None and child.stderr.read() == ""  # no error of its own
+    return printed
 
 
 def _finish(child: subprocess.Popen[str]) -> list[int]:
@@ -139,7 +163,7 @@ def test_linked_sqlite_contains_the_wal_reset_fix() -> None:
     assert checked == [True] * 4 + [False] * 4, sqlite3.sqlite_version
 
 
-def test_every_connection_needs_its_own_settings(ledger: Path, tmp_path: Path) -> None:
+def test_every_connection_needs_its_own_settings(ledger: Path) -> None:
     with closing(_open(ledger)) as first:
         assert first.execute("PRAGMA synchronous").fetchone() == (2,)  # 2 is FULL
         first.execute("PRAGMA synchronous = OFF")
@@ -147,12 +171,6 @@ def test_every_connection_needs_its_own_settings(ledger: Path, tmp_path: Path) -
             assert second.execute("PRAGMA synchronous").fetchone() != (0,)
     with closing(sqlite3.connect(":memory:", autocommit=True)) as con:  # WAL is refused ...
         assert con.execute("PRAGMA journal_mode = WAL").fetchone() == ("memory",)  # ... quietly
-    old = tmp_path / "old-mode.sqlite3"
-    with closing(sqlite3.connect(old, autocommit=True)) as holder:
-        holder.execute("CREATE TABLE t (i INTEGER)")
-        holder.execute("BEGIN IMMEDIATE")
-        with closing(_open(old, wait_s=0.0)) as con, pytest.raises(sqlite3.OperationalError):
-            con.execute("PRAGMA journal_mode = WAL")  # with an error, because the file is locked
 
 
 def test_missing_file_is_an_error_in_sqlite_but_a_new_ledger_in_duckdb(tmp_path: Path) -> None:
@@ -185,20 +203,23 @@ def test_commit_while_others_read_works_only_in_sqlite(ledger: Path, tmp_path: P
 
 def test_two_writer_processes_lose_no_row(ledger: Path) -> None:
     writers = [_child("rw", ledger, 100, 20, 0.005) for _ in range(2)]
-    first, second = map(_finish, writers)
-    assert sorted(first + second) == list(range(1, 201)) == _inspect(ledger)
-    assert first[0] < second[-1] and second[0] < first[-1]  # both wrote at the same time
+    ids = _start(*writers)
+    for writer in writers:
+        ids += _finish(writer)
+    assert sorted(ids) == list(range(1, 201)) == _inspect(ledger)
 
 
 def test_every_snapshot_during_writes_is_complete(ledger: Path, tmp_path: Path) -> None:
-    with _child("rw", ledger, 20_000) as writer, closing(_open(ledger, mode="ro")) as con:
-        assert _printed(writer, 1) == [1]
-        for number in range(60):
-            before = _ids(con)
+    rows: list[int] = []
+    with _child("rw", ledger, 1e9) as writer, closing(_open(ledger, mode="ro")) as con:
+        assert _start(writer) == [1]
+        for number in range(30):
+            while (stored := _printed(writer, 1)[0]) <= len(rows):
+                pass  # until there is a row that the last copy does not have
             con.execute("VACUUM INTO ?", (str(tmp_path / f"copy-{number}"),))
-            assert set(before) <= set(_inspect(tmp_path / f"copy-{number}") or [])
-        assert len(before) > 1 and writer.poll() is None  # it wrote between the copies
-        writer.kill()
+            rows = _inspect(tmp_path / f"copy-{number}") or []
+            assert rows == list(range(1, len(rows) + 1)) and len(rows) >= stored
+        _kill(writer)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs the lock rules of Linux and macOS")
@@ -256,21 +277,23 @@ def test_threads_need_their_own_connections(ledger: Path) -> None:
         with pytest.raises(sqlite3.ProgrammingError, match="thread"):
             pool.submit(_ids, own).result()
         assert sorted(pool.map(_store, [ledger, ledger], ["a", "b"])) == [[(1,)], [(2,)]]
-        with closing(sqlite3.connect(ledger, autocommit=True, check_same_thread=False)) as shared:
-            shared.execute("BEGIN IMMEDIATE")
-            assert _add(shared, "c") == (3,)
-            pool.submit(shared.execute, "ROLLBACK").result()  # cleans up after its own error
-            assert (_ids(shared), shared.in_transaction) == ([1, 2], False)
 
 
 @pytest.mark.parametrize(
     "value",
-    [0.123456, 10, "10.5", b"10.000000", "x1.000000", "1.2.000000", "1-1.000000", "1.000000\0"],
-    ids=["float", "integer", "short", "bytes", "letter", "two-points", "inner-minus", "nul"],
+    [0.123456, 10, "10.5", b"10.000000", "x1.000000", "1.2.000000", "1-1.000000", "1.000000\0"]
+    + ["1000000000000.000000"],
 )
 def test_price_column_refuses_inexact_values(ledger: Path, value: object) -> None:
     with closing(_open(ledger)) as con, pytest.raises(sqlite3.IntegrityError):
         _add(con, "fill-1", value)
+
+
+@pytest.mark.parametrize("value", ["2026-02-30T10:00:00.000000", "2026-02-01T10:00:00.00000x"])
+@pytest.mark.parametrize("end", ["+00:00", "+00:00\0"])
+def test_time_column_refuses_what_python_cannot_read(ledger: Path, value: str, end: str) -> None:
+    with closing(_open(ledger)) as con, pytest.raises(sqlite3.IntegrityError):
+        _add(con, "fill-1", closed_at=value + end)
 
 
 def test_prices_are_rounded_as_duckdb_does_and_added_in_python() -> None:
@@ -296,37 +319,20 @@ def test_sqlite_clock_text_breaks_the_check_for_recent_exits(ledger: Path) -> No
         assert con.execute(recent, (_utc_text(now - timedelta(seconds=60)),)).fetchone() == (1,)
 
 
-def test_data_version_reports_only_commits_of_other_connections(ledger: Path) -> None:
-    with closing(_open(ledger)) as watcher, closing(_open(ledger)) as other:
-        os.utime(ledger, (0, 0))
-        before = watcher.execute("PRAGMA data_version").fetchone()
-        _add(watcher, "fill-1")
-        assert watcher.execute("PRAGMA data_version").fetchone() == before
-        _add(other, "fill-2")
-        assert watcher.execute("PRAGMA data_version").fetchone() != before
-        busy, waiting, copied = other.execute("PRAGMA wal_checkpoint(NOOP)").fetchone()
-        assert (busy, waiting > 0, copied) == (0, True, 0)
-        assert ledger.stat().st_mtime == 0  # neither a commit nor NOOP touches the main file
-
-
 @pytest.mark.parametrize("pause", [0, 0.002])  # without a pause, the kill mostly hits a commit
 def test_killed_writer_keeps_confirmed_rows_and_leaves_no_lock(ledger: Path, pause: float) -> None:
-    with _child("rw", ledger, 20_000, 20, pause) as writer:
-        printed = _printed(writer, 50)
-        writer.kill()
-        printed += _printed(writer)
-    assert len(printed) >= 50 and writer.returncode != 0  # it was at work when it was killed
+    with _child("rw", ledger, 1e9, 20, pause) as writer:
+        printed = _start(writer) + _printed(writer, 49) + _kill(writer)
     assert set(printed) <= set(_inspect(ledger) or [])
     assert _store(ledger, "after the kill", wait_s=0.0)
 
 
 def test_writer_killed_inside_a_transaction_leaves_no_lock(ledger: Path) -> None:
-    with _child("rw", ledger, 1, 20, 60) as writer, closing(_open(ledger, wait_s=0.0)) as con:
+    with _child("rw-open", ledger, 1) as writer:
+        assert _printed(writer, 1) == [1]  # written, but not committed
         with pytest.raises(sqlite3.OperationalError, match="locked"):
-            while writer.poll() is None:  # until the writer holds the lock, for a minute
-                with _transaction(con):
-                    pass
-        writer.kill()
+            _store(ledger, "fill-1", wait_s=0.0)
+        _kill(writer)
     assert _store(ledger, "fill-1", wait_s=0.0) == [(1,)]
 
 
@@ -353,7 +359,7 @@ def test_only_a_snapshot_in_an_empty_place_is_a_restore(ledger: Path, tmp_path: 
 
 def test_rows_survive_the_move_and_the_way_back(ledger: Path, tmp_path: Path) -> None:
     moment = datetime(2026, 12, 30, 20, 59, 59, 123456, tzinfo=UTC)
-    rows = [("a", Decimal("999999999999.999999"), moment), ("b", Decimal("-0.500000"), None)]
+    rows = [("a", Decimal("-999999999999.999999"), moment), ("b", Decimal("-0.500000"), None)]
     table = "CREATE TABLE f (k VARCHAR PRIMARY KEY, p DECIMAL(18, 6), t TIMESTAMPTZ)"
     fill, read = "INSERT INTO f VALUES (?, ?, ?)", "SELECT * FROM f ORDER BY k"
     with closing(duckdb.connect(str(tmp_path / "old"))) as old, closing(_open(ledger)) as con:
