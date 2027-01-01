@@ -237,12 +237,10 @@ type = "forbidden"
 source_modules = ["tier0_sota.engine", "tier0_sota.live"]
 forbidden_modules = [
     "tier0_sota.catalyst_research",
-    "tier0_sota.decision_quality_calibration",
     "tier0_sota.definitions",
     "tier0_sota.openbb_backend",
     "tier0_sota.paper_jev_shadow_advisor",
     "tier0_sota.research",
-    "tier0_sota.table2_event_enrichment",
 ]
 # Debt: only build_l1_replay_audit_v2 needs this import, and only tests call it. The entry lets
 # every import from provenance to research pass. The run fails when it matches nothing.
@@ -262,13 +260,11 @@ forbidden_modules = [
     "google", "httpx2", "inspect_ai", "langchain", "langgraph", "litellm", "mcp", "openai",
     "pydantic_ai", "scripts",
     "tier0_sota.catalyst_research",
-    "tier0_sota.decision_quality_calibration",
     "tier0_sota.definitions",
     "tier0_sota.openbb_backend",
     "tier0_sota.openbb_backend.**",
     "tier0_sota.paper_jev_shadow_advisor",
     "tier0_sota.research",
-    "tier0_sota.table2_event_enrichment",
 ]
 # The same debt as above.
 ignored_imports = ["tier0_sota.provenance -> tier0_sota.research"]

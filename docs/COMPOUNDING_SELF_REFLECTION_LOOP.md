@@ -168,6 +168,8 @@ The scripts of H117 to H126 and of the grand reversal study are deleted. Keep th
 | H124 to H126 | `run_h124_h126_positive_skew_study.py` | `dossiers/h124_h126_positive_skew_dossier.json` | [#186](https://github.com/seathatflowsinourveins/noesis/pull/186) | `DISCARD`. H125 1 of 6 gates, H124 and H126 0 |
 | Grand reversal playback | `run_grand_reversal_playback_study.py` | `grand_reversal_playback_study.json` | [#181](https://github.com/seathatflowsinourveins/noesis/pull/181) | `DISCARD` as an entry rule ([ADR-0044](adr/ADR-0044.md)) |
 
+**Early-entry scorecard ([#246](https://github.com/seathatflowsinourveins/noesis/pull/246)):** `DISCARD` in all `30` cells at `1x` and `2x` costs, see the [sealed note](evidence/prewall-early-entry/run-20261202.md). No code used the result, so the enrichment and scorecard code is deleted. Commit `83a7a35c` brought it to `main`, and `0a263283` keeps its last version. Neither gives the note's numbers again: they need the exit replay in commits `25b1747f` and `2415888a` of that pull request, which never reached `main`.
+
 ## Weekly Self-Reflection Record (`2026-12-04`)
 
 Orca automation `noesis-weekly-compounding-self-reflection`, branch `reflect/weekly-20261204` from `origin/main` `5c286d0`. Lessons 1-7 were each checked by an independent read-only refuter. Their corrections are applied, and claims they could not verify are labelled open. Lesson 8 comes from three single-pass ADR sweeps with no refuter. Its cited `path:line` items were then reproduced by grep at `5c286d0`, and all `40` checks passed.

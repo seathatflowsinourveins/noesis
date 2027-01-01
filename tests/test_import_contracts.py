@@ -17,9 +17,8 @@ SRC = REPO_ROOT / "src"
 FORBIDDEN = (
     "anthropic, autogen, claude_agent_sdk, crewai, dagster, dbos, dspy, evals, google, httpx2, "
     "inspect_ai, langchain, langgraph, litellm, mcp, openai, pydantic_ai, scripts, "
-    "tier0_sota.catalyst_research, tier0_sota.decision_quality_calibration, "
-    "tier0_sota.definitions, tier0_sota.openbb_backend, tier0_sota.paper_jev_shadow_advisor, "
-    "tier0_sota.research, tier0_sota.table2_event_enrichment"
+    "tier0_sota.catalyst_research, tier0_sota.definitions, tier0_sota.openbb_backend, "
+    "tier0_sota.paper_jev_shadow_advisor, tier0_sota.research"
 )
 
 
@@ -62,7 +61,7 @@ def test_current_code_keeps_the_import_contracts() -> None:
         *(
             (path.relative_to(SRC).as_posix(), ".".join(path.parent.relative_to(SRC).parts))
             for path in sorted(SRC.rglob("__init__.py"))
-            if path.parent.name != "openbb_backend"
+            if not path.is_relative_to(SRC / "tier0_sota" / "openbb_backend")
         ),
     ],
 )
