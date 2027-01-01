@@ -2707,10 +2707,13 @@
       "profit_lock_high_gain_pct": "0.0150",
       "profit_lock_climax_gain_pct": "0.0300",
       "profit_lock_climax_ratio": "0.82",
-      "fast_sell_reentry_cooldown_secs": [
-        5.0,
-        8.0
-      ],
+      "fast_sell_reentry_cooldown_secs": {
+        "paper": [
+          5.0,
+          8.0
+        ],
+        "live": 60.0
+      },
       "loser_cooldown_secs_preserved": true,
       "adaptive_ratchet_cadence_secs": {
         "paper": 0.35,

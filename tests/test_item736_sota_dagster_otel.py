@@ -610,6 +610,13 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     rss = rules_by_alert["Tier0OtelCollectorHighMemoryRss"]
     assert rss["expr"].endswith(f" > {container_mib * 1024**2 * 3 // 4}")
     assert f"{container_mib} MiB" in rss["annotations"]["summary"]
+    # The workstation memory alert reads a metric that the collector leaves off by default.
+    memory_metrics = otel_cfg["receivers"]["host_metrics"]["scrapers"]["memory"]["metrics"]
+    assert memory_metrics["system.memory.utilization"]["enabled"] is True
+    # Compare the whole rule: without `100 *`, for example, it could never fire.
+    assert rules_by_alert["Tier0WorkstationHighMemoryUsed"]["expr"] == (
+        '100 * max(system_memory_utilization_ratio{state="used"}) > 85'
+    )
     refusal_expr = str(rules_by_alert["Tier0OtelCollectorMemoryRefusingData"]["expr"])
     assert "absent(" not in refusal_expr
     assert "otelcol_processor_memory_limiter_refused_log_records_total" in refusal_expr

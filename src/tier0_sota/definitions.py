@@ -859,16 +859,11 @@ def _measure_prewall_lake_disk_gb(lake_dir: Path) -> float:
 
 @asset(deps=[paper_farm_performance_snapshot, sim_vs_paper_parity_reconciliation])
 def shadow_replay_tca_parity_reconciliation() -> dict[str, object]:
-    """Replay live/paper fills through NautilusTrader v2 and emit stratified TCA parity manifest."""
+    """Emit the stratified TCA parity manifest: measured paper cost against assumed cost."""
     from tier0_sota.live.tca_parity import run_tca_parity_reconciliation
 
-    data_root = _resolve_data_root()
-    manifests_dir = data_root / "manifests"
-    return run_tca_parity_reconciliation(
-        manifests_dir=manifests_dir,
-        data_root=data_root,
-        write_manifest=True,
-    )
+    manifests_dir = _resolve_data_root() / "manifests"
+    return run_tca_parity_reconciliation(manifests_dir=manifests_dir, write_manifest=True)
 
 
 _DEFAULT_LAKE_CACHE_TTL_SECONDS = 24 * 3600

@@ -2279,7 +2279,7 @@ def _collect_persymbol_telemetry(
                 paper_tca_map[str(sym).strip().upper()] = row
 
     # Aggregate TCA parity strata uniquely by (symbol, leg, session_bucket).
-    parity_grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+    parity_grouped: dict[tuple[str, str, str], list[bool]] = {}
     for item in parity_doc.get("strata") or []:
         if not isinstance(item, dict):
             continue
@@ -2288,43 +2288,21 @@ def _collect_persymbol_telemetry(
             continue
         leg = str(item.get("leg") or "COMBINED").strip().upper()
         sess = str(item.get("session_bucket") or "RTH").strip().upper()
-        bucket = parity_grouped.setdefault(
-            (sym, leg, sess),
-            {"notional_sum": 0.0, "slip_num": 0.0, "slip_vals": [], "fill_vals": [], "env": []},
-        )
-        notional = max(0.0, _finite_float(item.get("notional_usd")) or 0.0)
-        slip = _finite_float(item.get("slippage_bps_drift"))
-        fill_d = _finite_float(item.get("fill_rate_drift"))
+        env = parity_grouped.setdefault((sym, leg, sess), [])
         env_v = item.get("parity_within_2x_envelope")
-        if slip is not None:
-            bucket["slip_vals"].append(slip)
-            if notional > 0.0:
-                bucket["notional_sum"] += notional
-                bucket["slip_num"] += slip * notional
-        if fill_d is not None:
-            bucket["fill_vals"].append(fill_d)
         if isinstance(env_v, bool):
-            bucket["env"].append(env_v)
+            env.append(env_v)
 
     tca_parity_rows: list[dict[str, Any]] = []
     parity_syms: set[str] = set()
-    for (sym, leg, sess), b in sorted(parity_grouped.items()):
+    for (sym, leg, sess), env in sorted(parity_grouped.items()):
         parity_syms.add(sym)
-        if b["notional_sum"] > 0.0:
-            slip_val = b["slip_num"] / b["notional_sum"]
-        elif b["slip_vals"]:
-            slip_val = sum(b["slip_vals"]) / len(b["slip_vals"])
-        else:
-            slip_val = 0.0
-        fill_val = sum(b["fill_vals"]) / len(b["fill_vals"]) if b["fill_vals"] else 0.0
-        within_2x = 1.0 if (b["env"] and all(b["env"])) else 0.0
+        within_2x = 1.0 if (env and all(env)) else 0.0
         tca_parity_rows.append(
             {
                 "symbol": sym,
                 "leg": leg,
                 "session_bucket": sess,
-                "slippage_drift_bps": slip_val,
-                "fill_rate_drift": fill_val,
                 "within_2x_envelope": within_2x,
             }
         )
@@ -4805,16 +4783,6 @@ _PERSYMBOL_PAPER_GAUGE_SPECS: tuple[tuple[str, str, str], ...] = (
 )
 
 _PERSYMBOL_TCA_PARITY_SPECS: tuple[tuple[str, str, str], ...] = (
-    (
-        "slippage_drift_bps",
-        "tier0_persymbol_tca_slippage_drift_bps",
-        "Sim shadow-replay vs Paper TCA slippage drift (bps)",
-    ),
-    (
-        "fill_rate_drift",
-        "tier0_persymbol_tca_fill_rate_drift",
-        "Sim shadow-replay vs Paper TCA fill-rate drift",
-    ),
     (
         "within_2x_envelope",
         "tier0_persymbol_tca_within_2x_envelope",

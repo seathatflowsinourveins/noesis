@@ -1272,7 +1272,6 @@ def _summarize_stage4_manifests(manifest_dir: Path) -> dict[str, Any]:
             "generated_at_utc": parity_doc.get("generated_at_utc") if parity_doc else None,
             "parity_verdict": parity_verdict,
             "reconciled_fills": reconciled_fills,
-            "total_sim_fills": parity_doc.get("total_sim_fills") if parity_doc else None,
             "realized_notional_weighted_is_bps": (
                 parity_doc.get("realized_notional_weighted_is_bps") if parity_doc else None
             ),
@@ -1395,7 +1394,6 @@ def _run_stage_4_parity_and_workflow_refresh(
 
         parity_doc = run_tca_parity_reconciliation(
             manifests_dir=manifest_dir,
-            data_root=data_root,
             write_manifest=True,
             sync_calibration_manifest=True,
         )

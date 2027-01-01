@@ -1864,38 +1864,6 @@ _OPENCODE_DEFAULT_MODEL: dict[str, str] = {
     "providerID": "google-ai-plan",
     "model": "gemini-4-neon",
 }
-_OPENCODE_DEFAULT_PROVIDERS: dict[str, Any] = {
-    "omniroute": {
-        "name": "OmniRoute Local Router (API-Key-Only Direct Models)",
-        "package": "@opencode/ai/providers/openai-compatible",
-        "settings": {
-            "encoding": "none",
-            "baseURL": "http://127.0.0.1:20128/v1",
-        },
-        "models": {
-            "openai/gpt-6.3-astra": {
-                "name": "OmniRoute Direct GPT-6.3 Astra (API Key)",
-                "limit": {"context": 200000, "output": 64000},
-            },
-            "anthropic/claude-opus-5-6": {
-                "name": "OmniRoute Direct Claude Opus 5.6 (API Key)",
-                "limit": {"context": 200000, "output": 64000},
-            },
-            "anthropic/claude-sonnet-5-6": {
-                "name": "OmniRoute Direct Claude Sonnet 5.6 (API Key)",
-                "limit": {"context": 200000, "output": 64000},
-            },
-            "anthropic/claude-opus-5-5": {
-                "name": "OmniRoute Direct Claude Opus 5.5 (API Key)",
-                "limit": {"context": 200000, "output": 64000},
-            },
-            "gemini/gemini-4-neon": {
-                "name": "OmniRoute Direct Gemini 4 Neon (API Key)",
-                "limit": {"context": 200000, "output": 64000},
-            },
-        },
-    }
-}
 _OPENCODE_GATEKEEPER_READ_ONLY_BUILTINS: tuple[str, ...] = (
     "read",
     "grep",
@@ -2214,8 +2182,8 @@ def render_generated_runtime_agent_files(repo_root: Path) -> dict[Path, str]:
     opencode_doc.pop("plugin", None)
     opencode_doc.pop("instructions", None)
     opencode_doc.pop("provider", None)
+    opencode_doc.pop("providers", None)
     opencode_doc["model"] = dict(_OPENCODE_DEFAULT_MODEL)
-    opencode_doc["providers"] = json.loads(json.dumps(_OPENCODE_DEFAULT_PROVIDERS))
     opencode_doc["agents"] = build_opencode_agents_v2(repo_root)
     rendered[opencode_path] = render_manifest_json(opencode_doc)
     return rendered
@@ -2645,7 +2613,7 @@ def _verify_runtime_worker_parity(
     if not codex_gk_shell_disabled:
         raise ValueError("Codex paper-gatekeeper.toml must set [features] shell_tool = false")
 
-    # 3. OpenCode (opencode.json -> V2 "agents", "providers", "plugins", "permissions")
+    # 3. OpenCode (opencode.json -> V2 "agents", "plugins", "permissions")
     if (
         "agent" in opencode_cfg
         or "plugin" in opencode_cfg
@@ -2653,7 +2621,7 @@ def _verify_runtime_worker_parity(
         or "provider" in opencode_cfg
     ):
         raise ValueError(
-            "opencode.json must use native V2 schema (agents, providers, plugins, mcp.servers; "
+            "opencode.json must use native V2 schema (agents, plugins, mcp.servers; "
             "no legacy agent/plugin/instructions/provider keys)"
         )
     if opencode_cfg.get("model") != _OPENCODE_DEFAULT_MODEL:
@@ -2661,11 +2629,8 @@ def _verify_runtime_worker_parity(
             f"opencode.json model drifted from canonical default: "
             f"{opencode_cfg.get('model')!r} != {_OPENCODE_DEFAULT_MODEL!r}"
         )
-    if opencode_cfg.get("providers") != _OPENCODE_DEFAULT_PROVIDERS:
-        raise ValueError(
-            "opencode.json must define native V2 loopback providers.omniroute matching "
-            "_OPENCODE_DEFAULT_PROVIDERS"
-        )
+    if "providers" in opencode_cfg:
+        raise ValueError("opencode.json must not define custom providers (first-party login only)")
     oc_agents = opencode_cfg.get("agents")
     if not isinstance(oc_agents, dict):
         raise ValueError("opencode.json missing canonical V2 'agents' object")
@@ -3396,7 +3361,6 @@ def build_llm_harness_manifest(
                 "supported_models": [
                     "claude-opus-5-6",
                     "claude-sonnet-5-6",
-                    "claude-opus-5-5",
                     "opus",
                     "sonnet",
                     "haiku",
@@ -3571,6 +3535,7 @@ def build_llm_harness_manifest(
                     "family": "anthropic",
                     "model": "claude-opus-5-6",
                     "fallback_model": "claude-sonnet-5-6",
+                    # AGY 1.6.1 hosts Claude 5.5 only (`agy models`, 2026-12-31).
                     "agy_hosted_compat_model": "claude-opus-5-5",
                     "auth_mode": "native-oauth-only",
                     "native_plugins": ["code-review", "pr-review-toolkit"],
