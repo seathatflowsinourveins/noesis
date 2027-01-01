@@ -3835,6 +3835,9 @@ def _session_open(
         lane.rate_budget = risk.ProtectiveExitRateBudget(180)
     monkeypatch.setattr(execution, "EXIT_WAITING_RUN_CLASS", waiting_class)
     monkeypatch.setattr(execution, "EXIT_WAITING_UNREAD_MAX_SECS", unread_secs)
+    # Before the first order: its age must not depend on how fast the machine is.
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
     # The waiting guards: breached, and either the cancel of each stop accepted and not
     # applied, or each exit order submitted and not accepted.
     unaccepted: set[str] = set()
@@ -3873,8 +3876,6 @@ def _session_open(
         _run(closing)
         (closing_rung,) = _exit_orders(sim, "DDD")
         in_exit.append(closing)
-    clock = _Clock()
-    monkeypatch.setattr(execution, "time", clock)
     if waiting_on == "exit accept" or widened:
         # The ladder's own time for an order not accepted, and the age of an order due for
         # its re-peg, run by the order's age.
