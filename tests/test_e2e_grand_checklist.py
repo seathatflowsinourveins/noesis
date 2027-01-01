@@ -1746,7 +1746,7 @@ elif args[:2] == ["plugin", "list"]:
         # L8/L9/L10 pinned tool version shims
         tool_outputs = {
             "osv-scanner": "osv-scanner version: 2.7.1",
-            "syft": "syft 1.57.2",
+            "syft": "syft 1.58.0",
             "trivy": "Version: 0.76.2",
             "ty": "ty 0.0.113",
             "gitleaks": "v8.30.1",
