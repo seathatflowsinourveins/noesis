@@ -3048,9 +3048,10 @@ pr-governance-audit repo="seathatflowsinourveins/noesis":
     snap = json.loads(pathlib.Path(".github/rulesets/protect-main.json").read_text(encoding="utf-8"))
     open_prs = json.loads(os.environ["OPEN_PRS"])
     errors = []
-    for k in ("allow_auto_merge", "delete_branch_on_merge", "allow_squash_merge", "allow_update_branch"):
-        if repo_cfg.get(k) is not True:
-            errors.append(f"repo.{k}={repo_cfg.get(k)!r} (expected True)")
+    wanted = {"allow_auto_merge": False, "delete_branch_on_merge": True, "allow_squash_merge": True, "allow_update_branch": True}
+    for k, want in wanted.items():
+        if repo_cfg.get(k) is not want:
+            errors.append(f"repo.{k}={repo_cfg.get(k)!r} (expected {want})")
     for k in ("name", "target", "enforcement", "bypass_actors", "conditions"):
         if live.get(k) != snap.get(k):
             errors.append(f"ruleset.{k} mismatch: live={live.get(k)!r} vs snap={snap.get(k)!r}")
@@ -3065,8 +3066,8 @@ pr-governance-audit repo="seathatflowsinourveins/noesis":
                 for sk in ("strict_required_status_checks_policy", "do_not_enforce_on_create"):
                     if lp.get(sk) != sp.get(sk):
                         errors.append(f"required_status_checks.{sk}: {lp.get(sk)!r} != {sp.get(sk)!r}")
-                l_ctx = sorted((c["context"], c["integration_id"]) for c in lp.get("required_status_checks", []))
-                s_ctx = sorted((c["context"], c["integration_id"]) for c in sp.get("required_status_checks", []))
+                l_ctx = sorted((c["context"], c.get("integration_id") or 0) for c in lp.get("required_status_checks", []))
+                s_ctx = sorted((c["context"], c.get("integration_id") or 0) for c in sp.get("required_status_checks", []))
                 if l_ctx != s_ctx:
                     errors.append(f"required_status_checks contexts mismatch: {l_ctx} != {s_ctx}")
             elif lp != sp:
@@ -3076,7 +3077,7 @@ pr-governance-audit repo="seathatflowsinourveins/noesis":
     sys.exit(0 if not errors else 1)
     '
 
-# Fail-closed PR shipping lifecycle via gh CLI: push branch, create/reuse PR, enable auto-merge, link Orca worktree, watch CI
+# Fail-closed PR shipping lifecycle via gh CLI: push branch, create/reuse PR, link Orca worktree, watch CI (lands nothing: ADR-0032)
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
@@ -3101,7 +3102,7 @@ pr-ship title body="":
     sha256sum --check --status <<< "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847  src/tier0_sota/risk.py"
     {{uv_run}} python scripts/sync_manifest.py --check
     git push -u origin "$branch"
-    pr_url="$(gh pr view "$branch" --json url --jq '.url' 2>/dev/null || true)"
+    pr_url="$(gh pr view "$branch" --json url,state --jq 'select(.state == "OPEN").url' 2>/dev/null || true)"
     if [[ -z "$pr_url" ]]; then
       if [[ -n "$body" ]]; then
         pr_url="$(gh pr create --title "$title" --body "$body")"
@@ -3109,7 +3110,6 @@ pr-ship title body="":
         pr_url="$(gh pr create --title "$title" --fill)"
       fi
     fi
-    gh pr merge "$pr_url" --auto --squash
     orca_bin=""
     for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
       [[ -z "$cand" ]] && continue

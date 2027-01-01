@@ -409,6 +409,43 @@ def test_multi_reviewer_recipes_refuse_credentials(repo: Path, recipe: str) -> N
     assert refusal() == "Gitleaks"
 
 
+@POSIX
+@pytest.mark.parametrize(
+    ("path", "text", "starts"),
+    [
+        ("plain.txt", "fixture only\n", True),
+        ("plain.txt", "blocked-payload\n", False),
+        ("deploy/auth.json", "fixture only\n", False),
+    ],
+)
+def test_google_review_reads_the_named_commit_after_the_check(
+    repo: Path, path: str, text: str, starts: bool
+) -> None:
+    # `review-agy` checks nothing itself, so the runbook's commands have to stop before it.
+    runbook = (ROOT / "docs/AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
+    commands = runbook.split("    # Google: ", 1)[1].split("```", 1)[0].split("\n", 1)[1]
+    assert "just review-agy " in commands
+    tools, started = repo / ".git/tools", repo / ".git/started"
+    tools.mkdir()
+    (tools / "agy").write_text(f"#!/bin/sh\n: > '{started}'\n")
+    (tools / "agy").chmod(0o755)
+    (repo / path).parent.mkdir(exist_ok=True)
+    (repo / path).write_text(text)
+    _git(repo, "add", "-f", path)
+    _git(repo, "commit", "-qm", "change")
+    commit = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "--detach", "HEAD^")  # HEAD can move while the check runs.
+    argv = [_executable("bash"), "-c", commands.replace("<commit>", commit)]
+    env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(tools)}
+    run = subprocess.run(argv, cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+    assert started.exists() == starts, run.stderr
+    brief = repo / f"artifacts/{commit}.txt"
+    assert brief.exists() == starts
+    if starts:
+        assert brief.read_text().startswith("Review contract fixture\n")
+        assert "+fixture only" in brief.read_text()
+
+
 def test_review_corpus_and_immutable_defaults() -> None:
     section = (
         (ROOT / "REVIEW.md")

@@ -20,8 +20,7 @@ updates:
       - dependency-name: "mcp"
         versions: [">=3"]
     groups:
-      # Patches get their own group: fetch-metadata reports the highest semver change of a pull
-      # request, so one minor in a shared group would make the whole pull request a minor.
+      # Patches get their own group, so that they don't wait for the proof of a minor.
       uv-patch:
         applies-to: version-updates
         patterns:
@@ -96,7 +95,7 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
     groups:
-      # First match wins: the actions that the four required checks run (ci.yml, security.yml).
+      # First match wins: the actions that the five required checks run (ci.yml, security.yml).
       actions-in-required-checks:
         applies-to: version-updates
         patterns:
@@ -111,7 +110,7 @@ updates:
           - "minor"
           - "patch"
       # Actions that no required job runs: those used only by release.yml, docs.yml,
-      # dependabot-auto-merge.yml, dependency-review.yml or the diff-coverage job in ci.yml.
+      # dependency-review.yml or the diff-coverage job in ci.yml.
       actions-elsewhere:
         applies-to: version-updates
         patterns:

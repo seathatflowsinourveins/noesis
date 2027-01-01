@@ -119,6 +119,7 @@ REQUIRED_PROTECT_MAIN_CONTEXTS: tuple[str, ...] = (
     "Secret Scan (gitleaks)",
     "Filesystem Vulnerability Scan (Trivy)",
     "Workflow Security Audit (zizmor)",
+    "cold-review",
 )
 REQUIRED_LIFECYCLE_RECIPES: tuple[str, ...] = (
     "pr-governance-audit",

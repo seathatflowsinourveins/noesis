@@ -44,6 +44,8 @@ REQUIRED_CHECKS = frozenset(
     }
 )
 GITHUB_ACTIONS_APP_ID = 15368
+# The sixth required check is a commit status. The landing session posts it after its cold reviews.
+REVIEW_STATUS = "cold-review"
 CI_SHARDS = range(1, 11)
 LOCK_PROOF_EVENTS = """contains(fromJSON('["pull_request","merge_group"]'), github.event_name)"""
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
@@ -61,7 +63,6 @@ MISE_PINNED_HOOKS = frozenset(
 # (workflow file, job id) -> the only write scopes that job may hold.
 WRITE_GRANTS: dict[tuple[str, str], frozenset[str]] = {
     ("release.yml", "draft-release"): frozenset({"contents"}),
-    ("dependabot-auto-merge.yml", "enable-auto-merge"): frozenset({"contents", "pull-requests"}),
     ("release.yml", "attest"): frozenset({"id-token", "attestations"}),
 }
 # (workflow file, job id, step name) -> the only step conditional a required job (or its upstream
@@ -111,11 +112,9 @@ def test_ruleset_snapshot_states_the_landing_decision() -> None:
     checks = rules["required_status_checks"]
     assert checks["strict_required_status_checks_policy"] is True
     assert checks["do_not_enforce_on_create"] is False
-    contexts = [check["context"] for check in checks["required_status_checks"]]
-    assert sorted(contexts) == sorted(REQUIRED_CHECKS)
-    assert {check["integration_id"] for check in checks["required_status_checks"]} == {
-        GITHUB_ACTIONS_APP_ID
-    }
+    sources = {c["context"]: c.get("integration_id") for c in checks["required_status_checks"]}
+    assert len(sources) == len(checks["required_status_checks"])
+    assert sources == dict.fromkeys(REQUIRED_CHECKS, GITHUB_ACTIONS_APP_ID) | {REVIEW_STATUS: None}
 
 
 def _needed_job_ids(jobs: dict[str, Any], root_job_id: str) -> set[str]:
@@ -139,6 +138,10 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
     for file_name, doc in workflows.items():
         for job_id, job in doc["jobs"].items():
             producers.setdefault(str(job.get("name", job_id)), []).append((file_name, job_id))
+            # Such a job would count as the review, and a computed name could be anything.
+            names = {str(name).strip().lower() for name in (job_id, job.get("name"))}
+            assert REVIEW_STATUS not in names, (file_name, job_id)
+            assert "${{" not in str(job.get("name")), (file_name, job_id)
     step_conditions: dict[tuple[str, str, str], Any] = {}
     for context in sorted(REQUIRED_CHECKS):
         assert len(producers.get(context, [])) == 1, (context, producers.get(context))
@@ -1928,8 +1931,7 @@ def test_dependabot_covers_every_pinned_ecosystem() -> None:
         assert "exclude-paths" not in update, update["package-ecosystem"]
     for uv in [update for update in updates if update["package-ecosystem"] == "uv"]:
         assert uv["versioning-strategy"] == "lockfile-only", uv["directory"]
-        # fetch-metadata reports the highest semver change of a pull request: patches need a group
-        # of their own for the uv-patch auto-merge rule to ever apply.
+        # A patch does not wait for the proof of a minor.
         assert uv["groups"]["uv-patch"]["update-types"] == ["patch"], uv["directory"]
         assert "patch" not in uv["groups"]["uv-minor"]["update-types"], uv["directory"]
     # Holds: every ignore entry carries, on the comment line just above it, a date, a reason that
@@ -1971,8 +1973,8 @@ def test_dependabot_covers_every_pinned_ecosystem() -> None:
     assert set(docker_groups[0]["patterns"]) == {"ghcr.io/astral-sh/uv"}
     for group in docker_groups[1:]:
         assert "ghcr.io/astral-sh/uv" in set(group.get("exclude-patterns", [])), group
-    # The auto-merge group must name exactly the actions that the required checks (and their
-    # upstream gate jobs) run.
+    # The group actions-in-required-checks must name exactly the actions that the required checks
+    # (and their upstream gate jobs) run.
     workflows = _load_workflows()
     required_workflow_actions: set[str] = set()
     for file_name in ("ci.yml", "security.yml"):
@@ -2200,41 +2202,6 @@ def test_dependabot_docker_compose_excludes_local_versioned_builds_only(tmp_path
         (colliding_docker / alt_name).write_text(service_yaml, encoding="utf-8")
         with pytest.raises(AssertionError, match="tier0-sota-ibkr-paper"):
             _assert_dependabot_docker_compose_local_ignore_policy(config, colliding_docker)
-
-
-def test_dependabot_auto_merge_is_scoped_and_spoof_proof() -> None:
-    workflow_text = (WORKFLOWS_DIR / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
-    doc = _load_workflows()["dependabot-auto-merge.yml"]
-    assert set(_triggers(doc)) == {"pull_request"}
-    (job,) = doc["jobs"].values()
-    # The pull request author, not the actor of the triggering event, identifies Dependabot,
-    # and the job condition is a conjunction, so no clause can widen it.
-    assert "||" not in job["if"]
-    assert "github.event.pull_request.user.login == 'dependabot[bot]'" in job["if"].split(" && ")
-    assert "github.actor" not in workflow_text
-    assert job["permissions"] == {"contents": "write", "pull-requests": "write"}
-    assert len(job["steps"]) == 3
-    harden_step, metadata, merge_step = job["steps"]
-    assert str(harden_step["uses"]).startswith("step-security/harden-runner@")
-    assert "if" not in harden_step
-    assert str(metadata["uses"]).startswith("dependabot/fetch-metadata@")
-    assert metadata["id"] == "metadata"
-    # Default verification: fetch-metadata checks that dependabot[bot] authored the pull request
-    # and its first commit, and that commit's signature; the skip inputs turn those checks off.
-    assert not {"skip-commit-verification", "skip-verification"} & set(metadata.get("with", {}))
-    assert merge_step["run"] == 'gh pr merge --auto --squash "$PR_URL"'
-    # Exactly one group, patch or minor only: no other group, ecosystem or major can qualify.
-    condition = " ".join(str(merge_step["if"]).split())
-    assert condition == (
-        "steps.metadata.outputs.dependency-group == 'actions-in-required-checks'"
-        " && (steps.metadata.outputs.update-type == 'version-update:semver-patch'"
-        " || steps.metadata.outputs.update-type == 'version-update:semver-minor')"
-    )
-    dependabot = yaml.safe_load(
-        (REPO_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
-    )
-    (actions,) = [u for u in dependabot["updates"] if u["package-ecosystem"] == "github-actions"]
-    assert "actions-in-required-checks" in actions["groups"]
 
 
 def test_dependency_review_runs_on_every_pull_request() -> None:
@@ -4425,7 +4392,7 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
     gov_audit = _extract_just_os_recipe(just, "pr-governance-audit", "unix")
     assert "gh api" in gov_audit
     assert ".github/rulesets/protect-main.json" in gov_audit
-    assert "allow_auto_merge" in gov_audit and "delete_branch_on_merge" in gov_audit
+    assert '"allow_auto_merge": False, "delete_branch_on_merge": True' in gov_audit
 
     pr_ship = _extract_just_os_recipe(just, "pr-ship", "unix")
     for token in (
@@ -4433,13 +4400,14 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
         '"$top" == "/mnt/z/noesis"',
         "git status --porcelain",
         "scripts/sync_manifest.py --check",
+        """gh pr view "$branch" --json url,state --jq 'select(.state == "OPEN").url'""",
         "gh pr create",
-        "gh pr merge",
-        "--auto --squash",
         '"$orca_bin" reference add',
         "gh pr checks",
     ):
         assert token in pr_ship, f"pr-ship missing {token!r}"
+    # No recipe lands or arms a pull request (ADR-0032, amendment of 2027-01-01).
+    assert "gh pr merge" not in just
 
     for stack_recipe, subcmd in (
         ("stack-sync", "git-spice repo sync"),
