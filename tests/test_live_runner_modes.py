@@ -389,6 +389,9 @@ def _account_like_the_real_one(session: SimSession) -> FaultInjectingAlpacaSim:
     )
     if session != "RTH":
         sim.set_session(session)
+        # The self-check rounds the difference between the clocks to a millisecond. At the first
+        # instant of a session it could therefore see the session before.
+        sim.advance(1)
         sim.set_price("ARM", "97.00")
     sim.reset_call_log()
     return sim
@@ -427,6 +430,7 @@ def _mixed_positions(session: SimSession) -> FaultInjectingAlpacaSim:
     sim.set_price("QQQ", "404.00")
     if session != "RTH":
         sim.set_session(session)
+        sim.advance(1)  # as in ``_account_like_the_real_one``
     sim.reset_call_log()
     return sim
 
@@ -1577,6 +1581,7 @@ def test_live_self_check_reads_the_ledger_read_only_and_marks_persisted_exits(
 ) -> None:
     session = "AFTER_HOURS"
     sim = _live_sim(session=session)
+    sim.advance(1)  # as in ``_account_like_the_real_one``
     for symbol, qty, entry, price in (
         ("NVDA", 10, "100.00", "100.00"),
         ("AMD", 5, "50.00", "50.00"),
