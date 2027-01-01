@@ -523,7 +523,7 @@
         "reviewdog/reviewdog",
         "Z3Prover/z3 (z3-solver)",
         "pschanely/CrossHair (isolated uvx crosshair-tool==0.0.114)",
-        "boxed/mutmut (v3.9.0 isolated WSL report-only)",
+        "boxed/mutmut (v3.10.0 isolated WSL report-only)",
         "osprey-oss/deptry",
         "import-linter/import-linter",
         "aquasecurity/trivy (vuln/secret/misconfig + just license-audit fs/rootfs SPDX wired into just security)",
@@ -1204,7 +1204,7 @@
           "slug": "boxed/mutmut",
           "spdx": "BSD-3-Clause",
           "status": "admitted_isolated_uvx_cli",
-          "version": "3.9.0",
+          "version": "3.10.0",
           "recipe": "just mutate-risk",
           "wsl_only_fork": true,
           "never_mutates_tracked_risk_py": true,
@@ -2217,7 +2217,7 @@
       },
       "s2_formal_symbolic_mutation": [
         {
-          "tool": "Hypothesis==6.170.24",
+          "tool": "Hypothesis==6.178.0",
           "spdx": "MPL-2.0",
           "note": "File-level weak copyleft, unmodified"
         },
@@ -2236,7 +2236,7 @@
           "isolated_uvx": true
         },
         {
-          "tool": "boxed/mutmut==3.9.0",
+          "tool": "boxed/mutmut==3.10.0",
           "spdx": "BSD-3-Clause",
           "proof_kind": "isolated_wsl_mktemp_report_only",
           "recipe": "just mutate-risk",

@@ -790,7 +790,7 @@ how = "integrate"
 upstream = "pschanely/CrossHair"
 adr = "ADR-0028"
 secondary_upstreams = ["z3-solver", "boxed/mutmut"]
-feature = "Isolated uvx CrossHair PEP-316 bounded symbolic exploration harness (5 contracts + 30 runtime parity cases) complementing exhaustive Z3 SMT UNSAT proofs and isolated WSL report-only mutmut 3.9.0 audit (just mutate-risk) on immutable risk.py with zero mypy in uv.lock"
+feature = "Isolated uvx CrossHair PEP-316 bounded symbolic exploration harness (5 contracts + 30 runtime parity cases) complementing exhaustive Z3 SMT UNSAT proofs and isolated WSL report-only mutmut 3.10.0 audit (just mutate-risk) on immutable risk.py with zero mypy in uv.lock"
 why = "Adds bounded symbolic contract exploration and mutation testing via isolated temporary environments without introducing banned mypy into uv.lock"
 
 [files."docker/prometheus_rules.yml"]

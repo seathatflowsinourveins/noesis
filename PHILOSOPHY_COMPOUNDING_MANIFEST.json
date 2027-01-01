@@ -273,7 +273,7 @@
       "sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
       "smt_verifier": "z3-solver",
       "symbolic_contract_verifier": "pschanely/CrossHair (crosshair-tool==0.0.114 isolated uvx: just crosshair)",
-      "mutation_verifier": "boxed/mutmut==3.9.0 (WSL isolated mktemp -d report-only: just mutate-risk)",
+      "mutation_verifier": "boxed/mutmut==3.10.0 (WSL isolated mktemp -d report-only: just mutate-risk)",
       "symbolic_contract_harness": "evals/symbolic_risk_crosshair.py"
     }
   },
@@ -571,7 +571,7 @@
       "formal_and_mutation_verifiers": {
         "z3_solver": "z3-solver (5/5 UNSAT, just z3)",
         "crosshair": "crosshair-tool==0.0.114 (isolated uvx, just crosshair)",
-        "mutmut": "mutmut==3.9.0 (WSL isolated mktemp -d, just mutate-risk)"
+        "mutmut": "mutmut==3.10.0 (WSL isolated mktemp -d, just mutate-risk)"
       }
     }
   },
