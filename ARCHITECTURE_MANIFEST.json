@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "6df7477176f999fa9f36e1884cc5ac4b3fe394e7613d0bf43252fa9bc1098e2f"
+    "corpus_sha256": "74eb748b23465009790fbcf7af2927122199a630902becc2c477022ac41be64e"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -526,8 +526,8 @@
     "src_files_mapped_ratio": "63/63",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 58,
-      "imported_packages_count": 46,
+      "checked_default_packages": 59,
+      "imported_packages_count": 47,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
         "dagster-webserver",
@@ -844,6 +844,7 @@
         "pytest",
         "pytest-xdist",
         "pytest-split",
+        "time-machine",
         "reviewdog",
         "prek",
         "z3-solver",
@@ -1319,6 +1320,7 @@
     "docs/catalyst_schedule.md",
     "docs/evidence/dec26_l11_3topic_convergence_manifest.v1.json",
     "docs/evidence/grand_reset_12topic_convergence_manifest.v1.json",
+    "docs/evidence/live-ledger/sqlite-wal-plan-20261230.md",
     "docs/evidence/prewall-early-entry/data_wall_receipt.json",
     "docs/evidence/prewall-early-entry/evidence.json",
     "docs/evidence/prewall-early-entry/favorable_first_sensitivity.json",
@@ -1716,7 +1718,6 @@
     "tests/test_finos_live_tier1.py",
     "tests/test_formal_and_evals.py",
     "tests/test_gate1_fail_closed_and_manifest_v2.py",
-    "tests/test_gateway_projection.py",
     "tests/test_gateway_response_stage.py",
     "tests/test_github_landing_governance.py",
     "tests/test_github_review_mcp_controls.py",
@@ -1834,6 +1835,7 @@
     "tests/test_sizing_calibration.py",
     "tests/test_sota_tracking_and_gh_automation.py",
     "tests/test_sota_upstream_convergence_gate.py",
+    "tests/test_sqlite_ledger_contract.py",
     "tests/test_stage400_ranking_contract_and_scanner_clock.py",
     "tests/test_stage4_drills.py",
     "tests/test_stage_manifest.py",
@@ -1863,6 +1865,7 @@
     "tests/test_w13b_live_confirm_preset_sha256.py",
     "tests/test_w14a_runner_expected_preset_sha256.py",
     "tests/test_w14b_mise_provenance_lock.py",
+    "tests/test_w15_live_reentry_wait.py",
     "tests/test_w38_omniroute_13key_framework_wiring.py",
     "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py",
     "tests/test_w42_tiers_review_policy.py",
