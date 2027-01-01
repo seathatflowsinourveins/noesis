@@ -500,6 +500,7 @@ def run_empirical_backtest_from_catalog(
             benchmark_name="SPY (Pre-Wall)",
             bar_adaptive_high_low_ordering=True,
             liquidity_consumption=True,
+            stops_at_market_price=True,
             modules=sim_modules,
             enable_default_sim_modules=enable_default_sim_modules,
         )
@@ -621,6 +622,7 @@ def run_empirical_backtest_from_catalog(
             venue_profile=venue_profile,
             bar_adaptive_high_low_ordering=True,
             liquidity_consumption=True,
+            stops_at_market_price=True,
             modules=sim_modules,
             enable_default_sim_modules=enable_default_sim_modules,
             oto_trigger_mode=nm.OtoTriggerMode.PARTIAL,

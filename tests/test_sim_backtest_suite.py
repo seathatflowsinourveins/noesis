@@ -138,6 +138,7 @@ def test_parquet_catalog_roundtrip_and_official_nautilus_tearsheet(tmp_path: Pat
     assert bt_meta["paper_only"] is True
     assert bt_meta["live_execution_enabled"] is False
     assert bt_meta["venue_fidelity"]["modules"] == []  # nobody asked for the market rules here
+    assert bt_meta["venue_fidelity"]["stops_at_market_price"] is True
     assert bt_meta["total_orders"] >= 2
     assert bt_meta["total_fills"] >= 2
     assert bt_meta["round_trip_trades_count"] >= 1

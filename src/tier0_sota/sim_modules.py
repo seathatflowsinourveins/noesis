@@ -62,7 +62,7 @@ _BPS_DIV = Decimal("10000")
 _BORROW_DAY_COUNT = Decimal("360")
 _RTH_OPEN_ET = time(9, 30)
 _RTH_CLOSE_ET = time(16, 0)
-_SYNTH_BOOK_QTY = 1_000_000
+_SYNTH_BOOK_QTY = 10_000_000_000  # NautilusTrader's size for unlimited books
 
 
 def _ns_to_et_datetime(ts_ns: int) -> datetime:
@@ -1130,6 +1130,7 @@ class UsEquitiesMicrostructureFillModel(FillModel):
         luld_module: LuldHaltReopenModule | None = None,
         borrow_module: ShortBorrowCtbRecallModule | None = None,
         corp_actions_module: PitCorporateActionsModule | None = None,
+        stops_at_market_price: bool = False,
     ) -> None:
         super().__init__()
         if not (0.0 <= prob_fill_on_limit <= 1.0):
@@ -1145,6 +1146,7 @@ class UsEquitiesMicrostructureFillModel(FillModel):
         self.luld_module = luld_module
         self.borrow_module = borrow_module
         self.corp_actions_module = corp_actions_module
+        self.stops_at_market_price = bool(stops_at_market_price)
         self._suppress_next_nautilus_tick_slip = False
 
     def is_limit_filled(self) -> bool:
@@ -1353,6 +1355,17 @@ class UsEquitiesMicrostructureFillModel(FillModel):
                     q_ask = q_ask + _RULE612_PENNY_TICK
             return self._make_single_level_book(instrument, q_bid, max(q_bid, q_ask))
 
+        # 7. Optional: a stop trades at the best price, as in step 6 and with NautilusTrader's
+        #    `BestPriceFillModel`. Otherwise it gets its own price if the bar moves through it.
+        if (
+            self.stops_at_market_price
+            and order.order_type == nm.OrderType.STOP_MARKET
+            and best_bid is not None
+            and best_ask is not None
+        ):
+            return self._make_single_level_book(
+                instrument, best_bid.as_decimal(), best_ask.as_decimal()
+            )
         return None
 
 

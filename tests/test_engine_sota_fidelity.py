@@ -7,12 +7,14 @@ import sys
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 import duckdb
 import numpy as np
 import polars as pl
 import pytest
+from nautilus_trader.execution import BestPriceFillModel
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -77,6 +79,7 @@ def test_build_sota_venue_config_wires_fill_latency_ordering_and_modules() -> No
     assert v_alp.bar_adaptive_high_low_ordering is True
     assert v_alp.liquidity_consumption is True
     assert isinstance(v_alp.fill_model, UsEquitiesMicrostructureFillModel)
+    assert v_alp.fill_model.stops_at_market_price is False
     assert v_alp.latency_model is not None
     assert v_alp.fee_model is not None
     assert len(v_alp.modules) == 4
@@ -91,6 +94,12 @@ def test_build_sota_venue_config_wires_fill_latency_ordering_and_modules() -> No
         cost_bps_per_side=eng.TCA_CALIBRATED_COST_BPS_2X,
     )
     assert meta_1x["cost_bps_per_side"] == pytest.approx(6.87)
+    assert meta_1x["stops_at_market_price"] is False
+    _, _, _, meta_other = eng.build_sota_fill_and_latency_models(
+        fill_model=BestPriceFillModel(),
+        stops_at_market_price=True,
+    )
+    assert meta_other["stops_at_market_price"] is None  # another model decides this itself
     assert meta_2x["cost_bps_per_side"] == pytest.approx(13.74)
     assert meta_2x["prob_slippage"] > meta_1x["prob_slippage"]
     assert meta_1x["insert_latency_nanos"] > meta_2x["insert_latency_nanos"] > 0
@@ -132,6 +141,7 @@ def test_catalog_backtest_node_accepts_full_us_equities_sim_modules(tmp_path: Pa
     assert fid["bar_adaptive_high_low_ordering"] is True
     assert fid["liquidity_consumption"] is True
     assert fid["fill_model_class"] == "UsEquitiesMicrostructureFillModel"
+    assert fid["stops_at_market_price"] is False
     assert fid["latency_model_class"] == "StaticLatencyModel"
     assert set(fid["modules"]) == {
         "PitCorporateActionsModule",
@@ -162,9 +172,22 @@ def test_suite_runner_defaults_to_sota_backtest_node_profile() -> None:
     assert Decimal(args.cost_bps) == eng.TCA_CALIBRATED_COST_BPS_1X
 
 
-@pytest.mark.parametrize("use_backtest_node", [True, False])
+@pytest.mark.parametrize(
+    ("use_backtest_node", "rth_entry_mode", "emulate_oto_stop", "loss_usd"),
+    [
+        (True, "COLLARED_LIMIT_OTO", False, 1_200),  # the stop sells at 94.99
+        (False, "COLLARED_LIMIT_OTO", False, 1_200),
+        (True, "COLLARED_LIMIT_OTO", True, 1_400),  # our strategy sells after the minute, at 93.99
+        (True, "MARKET", True, 1_200),  # this entry's stop is not emulated
+        (False, "MARKET", True, 1_200),
+    ],
+)
 def test_suite_does_not_halt_a_stock_that_trades_on(
-    use_backtest_node: bool, tmp_path: Path
+    use_backtest_node: bool,
+    rth_entry_mode: Literal["MARKET", "COLLARED_LIMIT_OTO"],
+    emulate_oto_stop: bool,
+    loss_usd: int,
+    tmp_path: Path,
 ) -> None:
     """SQQQ is bought at 101 and falls to 95 in one minute. The stop sells, not a later order at 90.
 
@@ -190,11 +213,15 @@ def test_suite_does_not_halt_a_stock_that_trades_on(
         tearsheet_paths=(),
         log_mlflow=False,
         use_backtest_node=use_backtest_node,
+        rth_entry_mode=rth_entry_mode,
+        emulate_oto_stop=emulate_oto_stop,
     )["empirical_backtest"]
     sqqq = result["per_strategy"]["SQQQ"]
     assert sqqq["closed_positions_count"] == 1
-    assert -500 < sqqq["pnl_total_usd"] < 0  # with a guessed halt: -2,251
+    # near the stop's own price (99.33, sold at 99.32): -360, with a guessed halt: -2,251
+    assert sqqq["pnl_total_usd"] == pytest.approx(-loss_usd, abs=100)
     if use_backtest_node:
+        assert result["venue_fidelity"]["stops_at_market_price"] is True
         assert result["venue_fidelity"]["modules"] == [
             "PitCorporateActionsModule",
             "RegShoRule201SsrModule",
