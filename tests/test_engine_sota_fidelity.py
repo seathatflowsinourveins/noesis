@@ -156,7 +156,6 @@ def test_catalog_backtest_node_accepts_full_us_equities_sim_modules(tmp_path: Pa
 def test_suite_runner_defaults_to_sota_backtest_node_profile() -> None:
     """run_sim_backtest_tearsheet_suite defaults to BacktestNode, OTO, breathing & 6.87 bps."""
     sig_emp = inspect.signature(suite.run_empirical_backtest_from_catalog)
-    assert sig_emp.parameters["use_backtest_node"].default is True
     assert sig_emp.parameters["rth_entry_mode"].default == "COLLARED_LIMIT_OTO"
     assert sig_emp.parameters["r_lock_preset"].default == "breathing_compound"
     assert sig_emp.parameters["auto_reverse"].default is True
@@ -164,7 +163,6 @@ def test_suite_runner_defaults_to_sota_backtest_node_profile() -> None:
     assert sig_emp.parameters["cost_bps_per_side"].default == eng.TCA_CALIBRATED_COST_BPS_1X
 
     args = suite._parse_args([])
-    assert args.use_backtest_node is True
     assert args.rth_entry_mode == "COLLARED_LIMIT_OTO"
     assert args.r_lock_preset == "breathing_compound"
     assert args.auto_reverse is True
@@ -173,17 +171,14 @@ def test_suite_runner_defaults_to_sota_backtest_node_profile() -> None:
 
 
 @pytest.mark.parametrize(
-    ("use_backtest_node", "rth_entry_mode", "emulate_oto_stop", "loss_usd"),
+    ("rth_entry_mode", "emulate_oto_stop", "loss_usd"),
     [
-        (True, "COLLARED_LIMIT_OTO", False, 1_200),  # the stop sells at 94.99
-        (False, "COLLARED_LIMIT_OTO", False, 1_200),
-        (True, "COLLARED_LIMIT_OTO", True, 1_400),  # our strategy sells after the minute, at 93.99
-        (True, "MARKET", True, 1_200),  # this entry's stop is not emulated
-        (False, "MARKET", True, 1_200),
+        ("COLLARED_LIMIT_OTO", False, 1_200),  # the stop sells at 94.99
+        ("COLLARED_LIMIT_OTO", True, 1_400),  # our strategy sells after the minute, at 93.99
+        ("MARKET", True, 1_200),  # this entry's stop is not emulated
     ],
 )
 def test_suite_does_not_halt_a_stock_that_trades_on(
-    use_backtest_node: bool,
     rth_entry_mode: Literal["MARKET", "COLLARED_LIMIT_OTO"],
     emulate_oto_stop: bool,
     loss_usd: int,
@@ -212,7 +207,6 @@ def test_suite_does_not_halt_a_stock_that_trades_on(
         data_root=tmp_path,
         tearsheet_paths=(),
         log_mlflow=False,
-        use_backtest_node=use_backtest_node,
         rth_entry_mode=rth_entry_mode,
         emulate_oto_stop=emulate_oto_stop,
     )["empirical_backtest"]
@@ -220,13 +214,12 @@ def test_suite_does_not_halt_a_stock_that_trades_on(
     assert sqqq["closed_positions_count"] == 1
     # near the stop's own price (99.33, sold at 99.32): -360, with a guessed halt: -2,251
     assert sqqq["pnl_total_usd"] == pytest.approx(-loss_usd, abs=100)
-    if use_backtest_node:
-        assert result["venue_fidelity"]["stops_at_market_price"] is True
-        assert result["venue_fidelity"]["modules"] == [
-            "PitCorporateActionsModule",
-            "RegShoRule201SsrModule",
-            "ShortBorrowCtbRecallModule",
-        ]
+    assert result["venue_fidelity"]["stops_at_market_price"] is True
+    assert result["venue_fidelity"]["modules"] == [
+        "PitCorporateActionsModule",
+        "RegShoRule201SsrModule",
+        "ShortBorrowCtbRecallModule",
+    ]
 
 
 # ---------------------------------------------------------------------------
