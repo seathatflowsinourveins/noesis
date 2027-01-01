@@ -5,7 +5,7 @@ from __future__ import annotations
 import socket
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,10 +16,12 @@ import requests
 from alpaca.common.enums import BaseURL
 from alpaca.common.exceptions import APIError
 from requests.adapters import HTTPAdapter
+from tests import test_item835_exit_ladder_reads as ladder
+from tests import test_live_tiers as tiers
 from tests.test_live_tiers import _FAKE_KEY_VALUE, _FAKE_LIVE_KEY_ID, _FAKE_PAPER_KEY_ID
 
+from tier0_sota.live import execution, scanner
 from tier0_sota.live import paper_farm as pf
-from tier0_sota.live import scanner
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 
@@ -220,3 +222,70 @@ def test_the_observer_keeps_its_own_tighter_limits(remaining: float) -> None:
         data._request("GET", "/stocks/quotes/latest")
     connect = min(2.0, remaining / 4)
     assert sent.call_args.args[3] == (connect, min(5.0, remaining - connect))
+
+
+@pytest.mark.parametrize(("priority", "rest_secs"), [(85.0, 4), (10.0, 60)])
+@pytest.mark.parametrize("lost", ["submit", "first read", "second read"])
+def test_a_lost_answer_does_not_let_an_entry_rest_longer(
+    tmp_path: Path, lost: str, priority: float, rest_secs: int
+) -> None:
+    """The limit ends the wait for the answer, but the order already rests at the broker.
+
+    The program rebuilds its guards before ``watch``, so the limit has to survive that too.
+    """
+    no_answer = requests.exceptions.ReadTimeout("no answer")
+    sims = ladder._resting_sims()
+    scan, symbol, _side = tiers._scan_with_one_mover("PRE_MARKET", "LONG")
+    scan["entries"][0]["potential_priority_score"] = priority
+    seen: dict[str, Any] = {}
+
+    def lose_second_read(sim: Any) -> None:
+        answer = sim.get_order_by_id
+
+        def first(*args: Any, **kwargs: Any) -> Any:
+            order = answer(*args, **kwargs)
+            sim.get_order_by_id = answer
+            sim.fail_next("get_order_by_id", no_answer)
+            return order
+
+        sim.get_order_by_id = first
+
+    def enter(ctx: SimpleNamespace) -> None:
+        for sim in sims.values():
+            sim.set_price(symbol, "100.01")
+            if lost == "submit":
+                sim.fail_next("submit_order", no_answer, applied=True)
+            elif lost == "first read":
+                sim.fail_next("get_order_by_id", no_answer)
+            else:
+                lose_second_read(sim)
+        ctx.sip.deliver(symbol, "100.01", datetime.now(UTC))
+
+    def watch(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards[symbol]
+        sim = sims[guard.lane.account]
+        seen["unresolved"] = guard.pending_entry_qty is not None
+        placed = sim.inspect_order(guard.parent.id).created_at
+        for age in (rest_secs - 1, rest_secs):
+            execution.ensure_native_protective_stops(
+                ctx.farm,
+                ctx.guards,
+                session="PRE_MARKET",
+                now_utc=placed + timedelta(seconds=age),
+            )
+            seen[f"cancels after {age} s"] = len(sim.calls("cancel_order_by_id"))
+
+    tiers._run_p3_supervisor(
+        tmp_path,
+        sims,
+        session="PRE_MARKET",
+        ticks=4,
+        script={2: enter, 4: watch},
+        scan_doc=scan,
+        constants={"GUARD_REST_POLL_SECS": 3600.0, "_minute_of_day_et": lambda _now: 11 * 60},
+    )
+    assert seen == {
+        "unresolved": True,
+        f"cancels after {rest_secs - 1} s": 0,
+        f"cancels after {rest_secs} s": 1,
+    }

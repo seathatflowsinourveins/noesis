@@ -3653,6 +3653,7 @@ class Guard:
     last_exit_repeg_reason: str | None = None
     _synthetic_parent: bool = False
     pending_entry_qty: Decimal | None = None
+    pending_entry_rest_secs: float = ENTRY_UNFILLED_REST_CANCEL_SECS
     # One lifecycle = one position from first fill to flat. Its id is part of every client
     # order id this guard sends, so an id is never reused by a later position in the symbol.
     lifecycle_id: str = ""
@@ -18278,6 +18279,7 @@ def _merge_guard_runtime_state(
         guard.archetype = prev.archetype
         guard.lossless_trailing_profile = prev.lossless_trailing_profile
         guard.strategy_assignment = prev.strategy_assignment or guard.strategy_assignment
+        guard.pending_entry_rest_secs = prev.pending_entry_rest_secs
     better = max if guard.side == "LONG" else min
     guard.stop = better(guard.stop, prev.stop)
     guard.lock_tier = max(int(guard.lock_tier), int(prev.lock_tier))
@@ -19141,7 +19143,7 @@ def _reconcile_entry_handoff(
             if exit_reads_only:
                 return
             created = _order_created_utc(parent)
-            due = created and (now - created).total_seconds() >= ENTRY_UNFILLED_REST_CANCEL_SECS
+            due = created and (now - created).total_seconds() >= guard.pending_entry_rest_secs
             if status in _WORKING_ORDER_STATUSES and (
                 identity or (filled is not None and filled > 0) or due
             ):
@@ -19226,6 +19228,7 @@ def _recover_entry_handoff(
     *,
     entry_plan: PaperLaneEntryPlan | None = None,
     macro_regime: int | None = None,
+    rest_secs: float = ENTRY_UNFILLED_REST_CANCEL_SECS,
 ) -> None:
     """Install the journaled guard before any further network read, including a 404."""
     with open_bounded_duckdb(lane.duckdb_path) as db:
@@ -19242,6 +19245,7 @@ def _recover_entry_handoff(
     guard = _pending_entry_guard(
         lane, cid, *row[:-1], None, entry_plan=entry_plan, macro_regime=macro_regime
     )
+    guard.pending_entry_rest_secs = rest_secs
     guard._apply_reconcile_state_payload(row[-1])
     previous = guards.get(guard.symbol)
     if (
@@ -19287,6 +19291,8 @@ def _submit_supervised_entry(
     lane: AlpacaPaperLane,
     guards: dict[str, Guard],
     now: datetime,
+    *,
+    rest_secs: float = ENTRY_UNFILLED_REST_CANCEL_SECS,
     **params: Any,
 ) -> tuple[dict[str, Any] | None, Any]:
     """Exactly one application submit. SDK wire retries retain the request's client id."""
@@ -19314,6 +19320,7 @@ def _submit_supervised_entry(
                 now,
                 entry_plan=params.get("entry_plan"),
                 macro_regime=params.get("macro_regime"),
+                rest_secs=rest_secs,
             )
         raise
 
@@ -26602,6 +26609,11 @@ def run_execution(
                 }
             )
         )
+        entry_rest_secs = (
+            PAPER_PRIORITY_FAST_FILL_TTL_SECS
+            if is_priority_fast_fill
+            else ENTRY_UNFILLED_REST_CANCEL_SECS
+        )
         use_passive_first = adv_watch_entry or (
             allow_repeg and headroom_rpm >= effective_passive_entry_repeg_min_headroom_rpm(lane)
         )
@@ -26815,6 +26827,7 @@ def run_execution(
                 lane,
                 guards,
                 now,
+                rest_secs=entry_rest_secs,
                 symbol=sym,
                 side=side,
                 ref_price=ask if side == "LONG" else bid,
@@ -27029,6 +27042,7 @@ def run_execution(
                 ),
                 auto_leverage_decision=resolved_auto_dec,
                 pyramid_scan_generation=scan_generation,
+                pending_entry_rest_secs=entry_rest_secs,
             )
             macro_doc_entry = (
                 cached_scan_doc.get("macro_regime")
