@@ -3326,9 +3326,6 @@ def build_llm_harness_manifest(
                     "remains 100% native login (interactive_oauth_admitted=false, fail-closed "
                     "exit=3)."
                 ),
-                "windows_autostart": (
-                    "omniroute autostart enable --no-tray (Startup OmniRoute.vbs) + Keep-Up"
-                ),
             },
             "claude_code_interactive_auth": {
                 "mode": "native-oauth-only",
