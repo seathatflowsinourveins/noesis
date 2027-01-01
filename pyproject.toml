@@ -48,6 +48,7 @@ dev = [
     "pytest-xdist>=3.8.0",
     "pyyaml>=6.0.2",
     "ruff>=0.17.3",
+    "time-machine>=3.6.0",
     "ty>=0.0.100",
 ]
 research = [

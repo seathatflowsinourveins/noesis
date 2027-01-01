@@ -2304,16 +2304,11 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
             assert doc.get("features", {}).get("shell_tool") is False
 
     # 2. OpenCode V2 defines the exact same 9 roles with steps, lane denies, default-deny GK,
-    #    native Lane-1 default model, and loopback API-key-only providers.omniroute (zero combos).
+    #    native Lane-1 default model, and no custom provider.
     opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
     assert opencode_cfg.get("plugins") == []
     assert opencode_cfg.get("model") == {"providerID": "google-ai-plan", "model": "gemini-4-neon"}
-    assert (
-        opencode_cfg.get("providers", {}).get("omniroute", {}).get("settings", {}).get("baseURL")
-        == "http://127.0.0.1:20128/v1"
-    )
-    omni_models = opencode_cfg.get("providers", {}).get("omniroute", {}).get("models", {})
-    assert not any(str(k).startswith("auto/") or str(k).startswith("combo/") for k in omni_models)
+    assert "providers" not in opencode_cfg
     assert "plugin" not in opencode_cfg
     assert "provider" not in opencode_cfg
     assert "agent" not in opencode_cfg
@@ -2385,6 +2380,12 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
     )
     with pytest.raises(ValueError, match="paper-gatekeeper"):
         sync_mod._verify_runtime_worker_parity(REPO_ROOT, expected_roles, bash_allow_oc)
+
+    # A provider in the project file would offer models that bypass the first-party logins.
+    with pytest.raises(ValueError, match="custom providers"):
+        sync_mod._verify_runtime_worker_parity(
+            REPO_ROOT, expected_roles, {**opencode_cfg, "providers": {"omniroute": {}}}
+        )
 
     # Strict Claude frontmatter bypass test: removing Bash from disallowedTools while leaving
     # the word 'Bash' in the markdown prose body MUST fail closed.
