@@ -7094,7 +7094,11 @@ def _cloud_evidence(
             except (ValueError, OverflowError):
                 if login.get("checked_at_utc") is not None:
                     success = False
-                stamp = (datetime.min if success else datetime.max).replace(tzinfo=UTC)
+                stamp = (
+                    datetime.min.replace(tzinfo=UTC)
+                    if success
+                    else datetime.max.replace(tzinfo=UTC)
+                )
             logins.append((stamp, success, login))
         for field in _SCRIPT_FIELDS:
             entries = source.get(field, {})
