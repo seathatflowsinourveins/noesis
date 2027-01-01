@@ -4,6 +4,7 @@ PREWALL_LAKE_MANIFEST full sizing, canonical dossiers, and OSI DuckLake L11 ledg
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tomllib
 from datetime import date
@@ -478,3 +479,19 @@ def test_ducklake_l11_watch_admission_and_l10_perspective_hygiene() -> None:
     assert dl_watch["review_due"] is False
     watches_due = defs_mod._evaluate_upstream_watch_triggers(today_utc=date(2027, 3, 5))
     assert watches_due["ducklake_l11_pilot"]["review_due"] is True
+
+
+def test_the_early_entry_evidence_stays_sealed() -> None:
+    evidence = REPO_ROOT / "docs/evidence/prewall-early-entry"
+    sealed = {
+        "evidence.json": "69dadc9f3fe46c2557e71c048756a53675591f46db699602cdd24f5c0b6a02fd",
+        "favorable_first_sensitivity.json": (
+            "d5d201222cb275bdfa37fb94e57ade097ef3997a67c52a34c807ef53d6a392b5"
+        ),
+        "data_wall_receipt.json": (
+            "c5eb84125fb4b48185f4ac696a2dce429fbdcaaead4cc0c9836c3f12dd7d911b"
+        ),
+        "run-20261202.md": "45b726f13ac9dd1f4edc3b55a2ae8b4b043e9b26455865dd4115c20b119276a8",
+    }
+    for name, digest in sealed.items():
+        assert hashlib.sha256((evidence / name).read_bytes()).hexdigest() == digest, name

@@ -764,6 +764,17 @@ def test_decisive_moment_quality_tiers_and_disarm_matrix() -> None:
     assert classify_symbol_liquidity_quality(
         {"symbol": "SMCP", "last_price": 14.0, "dollar_vol": 8_000_000.0, "spread_bps": 28.0}
     ) == ("TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 0.15, True)
+    # ADR-0039: tier 2 from 10 dollars and 15 million a day, tier 1 from 20 dollars and 100 million.
+    for price, dollar_vol, tier in (
+        (9.99, 15e6, "TIER_3"),
+        (10.0, 14.9e6, "TIER_3"),
+        (10.0, 15e6, "TIER_2"),
+        (19.99, 100e6, "TIER_2"),
+        (20.0, 99e6, "TIER_2"),
+        (20.0, 100e6, "TIER_1"),
+    ):
+        row = {"symbol": "SYNTH", "last_price": price, "dollar_vol": dollar_vol, "spread_bps": 8.0}
+        assert classify_symbol_liquidity_quality(row)[0].startswith(tier), row
 
     nvda_dec = evaluate_decisive_moment_and_quality(
         {

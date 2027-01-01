@@ -315,22 +315,6 @@ secondary_upstreams = ["hashlib"]
 feature = "Designated paper-lane JEV shadow calibration advisor (ADR-0048) with Track-1/Track-2 isolation, CPCV PBO/DSR promotion lock, duck-typed calibrator adapter, and pinned atomic JSONL receipt writer"
 why = "Pure-stdlib exact-Decimal paper-only shadow calibration, NO_TRADE abstention, and secret-scrubbed audit persistence without live order-path coupling"
 
-[files."src/tier0_sota/decision_quality_calibration.py"]
-how = "integrate"
-upstream = "pydantic"
-adr = "ADR-0039"
-secondary_upstreams = ["skfolio", "hftbacktest", "statsmodels", "scipy", "mapie", "polars", "numpy"]
-feature = "Offline FIT-only decision-quality scorecard, ADR-0039 tier leverage ceilings with Empirical-Bayes research inputs, and shadow 24/5 preset contracts; historical TABLE2 rows report MANAGED_EXIT_UNAVAILABLE"
-why = "Scores synthetic fixtures through the pinned 6-gate harness and strict models while fencing historical TABLE2 rows against assumed-path fills until native engine fills exist"
-
-[files."src/tier0_sota/table2_event_enrichment.py"]
-how = "integrate"
-upstream = "polars"
-adr = "ADR-0044"
-secondary_upstreams = ["numpy"]
-feature = "Causal decision-time enrichment columns for Table-2 playback events, keyed on event_id: multi-timeframe votes, first-hint volume, quality tier, daily NATR, climax location, and the two-minute observed control price"
-why = "Adds decision-time columns to the single Table-2 exporter's events and creates none; reuses discovery's closed-bar frame and the scanner's tier and decisive scorers with no simulated exit or fill engine"
-
 [files."src/tier0_sota/engine.py"]
 how = "integrate"
 upstream = "nautilus_trader"
@@ -1250,14 +1234,6 @@ secondary_upstreams = ["mise", "shellcheck"]
 feature = "Deterministic WSL2/Linux uv + mise virtual environment bootstrap helper"
 why = "Uses the uv 0.14 minor pin from mise.toml to sync isolated worktree environments."
 
-[files."scripts/build_decision_quality_and_24x5_preset_manifest.py"]
-how = "integrate"
-upstream = "duckdb"
-adr = "ADR-0039"
-secondary_upstreams = ["pydantic"]
-feature = "CLI wrapper building offline FIT decision-quality & 24/5 preset manifests via tier0_sota.decision_quality_calibration"
-why = "Thin CLI adapter over src/tier0_sota/decision_quality_calibration.py and DuckDB==2.0.1."
-
 [files."scripts/build_persymbol_e2e_manifest.py"]
 how = "integrate"
 upstream = "polars"
@@ -1272,7 +1248,7 @@ upstream = "polars"
 adr = "ADR-0040"
 secondary_upstreams = ["pyarrow", "duckdb", "numpy"]
 feature = "Pre-wall per-symbol MTF volume playback quality manifest & Table-2 FIT Parquet exporter"
-why = "Active Polars==2.2.0 + PyArrow==26.0.1 + DuckDB==2.0.1 Table-2 FIT exporter consumed by enrich_table2_playback_events.py, build_decision_quality, justfile, and 6 tests."
+why = "Active Polars==2.2.0 + PyArrow==26.0.1 + DuckDB==2.0.1 playback manifest builder run by the nonstop compounding loop and just e2e-playback. Only tests read its Table-2 FIT export."
 
 [files."scripts/build_sizing_calibration.py"]
 how = "integrate"
@@ -1312,14 +1288,6 @@ adr = "ADR-0021"
 secondary_upstreams = ["grafana", "shellcheck"]
 feature = "Declarative Paper Farm Parquet-to-DuckDB/Grafana UI wiring script"
 why = "Thin 129-LOC shell wrapper verifying risk.py SHA-256 and registering Paper Farm Parquet tables in DuckDB/Grafana."
-
-[files."scripts/enrich_table2_playback_events.py"]
-how = "integrate"
-upstream = "polars"
-adr = "ADR-0040"
-secondary_upstreams = ["pyarrow"]
-feature = "CLI wrapper adding causal decision-time enrichment columns to verified Table-2 FIT Parquet exports"
-why = "Focused 563-LOC Polars==2.2.0 / PyArrow==26.0.1 CLI delegating enrichment logic to tier0_sota.table2_event_enrichment."
 
 [files."scripts/generate_1000rpm_lossless_manifest.py"]
 how = "integrate"
