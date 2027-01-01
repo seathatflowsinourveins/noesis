@@ -2513,7 +2513,6 @@ def _build(tmp_path: Path, candidates: list[dict[str, Any]], **over: Any) -> dic
         "active_session": "RTH",
         "universe_scanned": 12_007,
         "generated_at_utc": GENERATED_AT,
-        "calibration_study_path": tmp_path / "no_calibration_study.json",
         "manifest_dir": None,
         "top_n": 15,
         "scan_code_digest": SCAN_DIGEST,

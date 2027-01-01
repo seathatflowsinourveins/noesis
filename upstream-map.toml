@@ -1488,15 +1488,6 @@ secondary_upstreams = ["inspect-ai", "mlflow", "polars"]
 feature = "Dual-Flywheel compounding self-reflection & empirical PBO optimization CLI"
 why = "Active CLI integrating pinned inspect-ai==0.3.298, optuna==5.1.0, and mlflow==3.19.0 (invoked by justfile and 10 test suites)."
 
-[files."scripts/run_grand_reversal_playback_study.py"]
-how = "integrate"
-upstream = "polars"
-adr = "ADR-0044"
-secondary_upstreams = ["ml4t-diagnostic", "river", "ruptures", "stumpy", "numpy"]
-disposition = "deprecated_historical_study_archive"
-feature = "Historical ADR-0044 grand pre-wall reversal & NVDA observational playback study (0 test refs, 0 CI/justfile refs)"
-why = "Completed historical pre-wall reversal playback study with zero active tests, zero justfile recipes, and zero workflow consumers (2,084 LOC)."
-
 [files."scripts/run_h110_prewall_study.py"]
 how = "integrate"
 upstream = "nautilus_trader"
