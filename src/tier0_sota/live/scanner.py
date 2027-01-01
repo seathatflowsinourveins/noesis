@@ -4027,14 +4027,15 @@ def classify_symbol_liquidity_quality(
         or px < 10.0
         or dollar_vol is None
         or dollar_vol < 15_000_000.0
-        or (spread_bps is not None and spread_bps > 18.0)
+        or spread_bps is None
+        or spread_bps > 18.0
     ):
         return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 0.15, True
     if (
         not neg_edge
         and px >= 20.0
         and dollar_vol >= 100_000_000.0
-        and (spread_bps is None or spread_bps <= 8.0)
+        and spread_bps <= 8.0
         and (is_flagship_or_lc or dollar_vol >= 100_000_000.0)
     ):
         return "TIER_1_MEGA_FLAGSHIP_LIQUID", 1.00, False
