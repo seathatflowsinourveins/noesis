@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "e20e54447f3c68dd5262492db27e0bed4a175793b6bc2bf71e23a9997bce2830"
+    "corpus_sha256": "63f97dcebca1addf1a92dd2b89ecd6db0796eb43cb5134c5244d5b0c486a1774"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1437,7 +1437,6 @@
     "scripts/check.ps1",
     "scripts/check.sh",
     "scripts/check_sizing_calibration_consumer.py",
-    "scripts/check_workstation_parallel_contract.py",
     "scripts/configure_paper_farm_ui.sh",
     "scripts/enrich_table2_playback_events.py",
     "scripts/generate_1000rpm_lossless_manifest.py",
@@ -1479,7 +1478,6 @@
     "scripts/run_live_paper_farm.ps1",
     "scripts/run_multi_runtime_convergence.py",
     "scripts/run_nonstop_compounding_loop.py",
-    "scripts/run_parallel_pytest_item1220.sh",
     "scripts/run_promptfoo_live.py",
     "scripts/run_sim_backtest_tearsheet_suite.py",
     "scripts/run_stage4_drills.py",
