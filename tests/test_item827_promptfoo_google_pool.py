@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 import scripts.run_promptfoo_live as pf
+import time_machine
 import yaml
 from evals.decimal_meter import DailyBudgetExceededError
 from tests.item827_support import (
@@ -53,6 +54,7 @@ def _assert_nothing_was_spent(pool: Any, fake: Any) -> None:
     assert pool.kinds() == ["opening"]
 
 
+@time_machine.travel("2026-12-11T20:00:00+00:00", tick=False)
 def test_the_tracked_google_config_passes_the_paid_contract() -> None:
     """The feasibility check of the spec: 40 cases, starvation-proof 5120/3072 bound under $2.00."""
     suite = pf.load_paid_google_suite(pf.DEFAULT_LIVE_CONFIG, model=pf.DEFAULT_GOOGLE_MODEL_ID)
@@ -66,6 +68,21 @@ def test_the_tracked_google_config_passes_the_paid_contract() -> None:
     assert suite.suite_worst_case_usd == (
         Decimal(285_151) * Decimal("1.50") + Decimal(40 * 5120) * Decimal("7.50")
     ) / Decimal(1_000_000)
+
+
+@time_machine.travel("2027-01-12T00:00:00+00:00", tick=False)
+def test_from_12_january_the_tracked_google_config_exceeds_two_dollars() -> None:
+    """Google then charges 1.25 times the input price for writing its cache."""
+    suite = pf.load_paid_google_suite(pf.DEFAULT_LIVE_CONFIG, model=pf.DEFAULT_GOOGLE_MODEL_ID)
+    assert suite.suite_worst_case_usd == Decimal("2.070658125")
+    with pytest.raises(DailyBudgetExceededError, match="whole-suite worst case USD 2.070658125"):
+        pf.run_promptfoo_suite(
+            daily_budget_usd=Decimal("2.00"),
+            offline=False,
+            dry_run=True,
+            provider="google",
+            model=pf.DEFAULT_GOOGLE_MODEL_ID,
+        )
 
 
 def test_the_anthropic_config_is_kept_beside_the_google_default() -> None:

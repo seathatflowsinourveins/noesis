@@ -1053,7 +1053,7 @@ def _lane_reentry_cooldown_secs(
     qty: int | Decimal | None = None,
     fast_sell_exit: bool = False,
 ) -> float:
-    """Asymmetric re-entry cooldown: fast-sell gain protect < winner < strict loser cut."""
+    """Re-entry cooldown. PAPER: fast-sell gain protect < winner < strict loser cut. LIVE: 60 s."""
     if lane is None:
         return RAPID_REENTRY_COOLDOWN_SECS
     if lane.environment == "LIVE":
