@@ -37,20 +37,20 @@ jobs:
           persist-credentials: false
 
       - name: Install Open Policy Agent
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
-          version: 2026.12.0
+          version: 2026.12.18
           install_args: --locked opa
           cache: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.11"
+          version: "0.14.0"
           enable-cache: false
 
       # A base policy that fails its own tests cannot judge the head. This tests
-      # the base checkout only; a PR's own policy edits are tested after merge.
+      # the base checkout only; ci.yml runs the Rego tests on a PR's own policy.
       - name: Test the base policy
         shell: bash
         run: |

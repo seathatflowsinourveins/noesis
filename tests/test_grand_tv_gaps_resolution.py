@@ -571,7 +571,6 @@ def test_overnight_nested_scanner_presets(tmp_path, monkeypatch):
         reversal_by_symbol={
             "CBRS": {"reversal_stage": "AT_DECISIVE_REVERSAL", "reconcile_confidence": 0.55}
         },
-        calibration_study_path=tmp_path / "absent.json",
         generated_at_utc="2026-12-08T15:00:00+00:00",
     )
     [ranked] = ranking["top_candidates"] + ranking["disarmed_candidates"]

@@ -246,7 +246,6 @@ _SHA1_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _DECIMAL_STR_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_ISO_DATE_RANGE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})$")
 _DEFAULT_ENGINE_PACKAGES: Final[tuple[str, ...]] = (
     "nautilus_trader",
     "hftbacktest",
@@ -1712,36 +1711,6 @@ def _utc_day_start_ns(day: date) -> int:
     return int(datetime(day.year, day.month, day.day, 0, 0, 0, tzinfo=UTC).timestamp()) * (
         1_000_000_000
     )
-
-
-def _utc_day_end_ns(day: date) -> int:
-    return (
-        int(datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=UTC).timestamp())
-        * 1_000_000_000
-        + 999_999_999
-    )
-
-
-def _parse_iso_date_range(
-    value: Any, *, field_name: str, max_end_date: date
-) -> tuple[date, date] | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise ValueError(f"{field_name} must be a YYYY-MM-DD..YYYY-MM-DD string, got {value!r}")
-    match = _ISO_DATE_RANGE_RE.fullmatch(value)
-    if match is None:
-        raise ValueError(f"{field_name} must match YYYY-MM-DD..YYYY-MM-DD, got {value!r}")
-    start_d = date.fromisoformat(match.group(1))
-    end_d = date.fromisoformat(match.group(2))
-    if start_d > end_d:
-        raise ValueError(f"{field_name} start ({start_d}) exceeds end ({end_d})")
-    if end_d > max_end_date:
-        raise ValueError(
-            f"{field_name} end ({end_d.isoformat()}) exceeds allowed cutoff "
-            f"({max_end_date.isoformat()})"
-        )
-    return start_d, end_d
 
 
 def _require_exact_bool(value: Any, *, expected: bool, path: str) -> None:
@@ -3383,10 +3352,6 @@ class LegKindMatrixV2(BaseModel):
     @property
     def combined_passive_fills(self) -> int:
         return sum(leg.l1.passive_fills for leg in (self.LONG, self.SHORT) if leg.l1 is not None)
-
-    @property
-    def combined_events_replayed(self) -> int:
-        return sum(leg.l1.events_replayed for leg in (self.LONG, self.SHORT) if leg.l1 is not None)
 
 
 class UnifiedSotaBacktestManifestV2(BaseModel):

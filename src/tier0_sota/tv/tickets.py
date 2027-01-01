@@ -6930,13 +6930,6 @@ def _wl_aliases(obj: Any) -> tuple[Any, ...]:
     return tuple(obj.get(k) for k in ("cloud_watchlist_id", "watchlist_id", "id"))
 
 
-def _wl_role_aliases(container: Any, role: str) -> tuple[Any, ...]:
-    if not isinstance(container, Mapping):
-        return ()
-    wls = container.get("watchlists")
-    return _wl_aliases(wls.get(role) if isinstance(wls, Mapping) else None)
-
-
 def _resolve_authorized_watchlist_id(*candidates: Any, label: str) -> str | None:
     """Validate watchlist IDs against canonical authorized destinations (reject retired/drift)."""
     found: list[str] = []
@@ -7101,7 +7094,11 @@ def _cloud_evidence(
             except (ValueError, OverflowError):
                 if login.get("checked_at_utc") is not None:
                     success = False
-                stamp = (datetime.min if success else datetime.max).replace(tzinfo=UTC)
+                stamp = (
+                    datetime.min.replace(tzinfo=UTC)
+                    if success
+                    else datetime.max.replace(tzinfo=UTC)
+                )
             logins.append((stamp, success, login))
         for field in _SCRIPT_FIELDS:
             entries = source.get(field, {})

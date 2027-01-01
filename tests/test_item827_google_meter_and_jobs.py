@@ -805,13 +805,13 @@ def test_both_schedule_configs_default_to_google_and_schedules_stay_stopped(
             == "gemini-4-neon"
         )
         monkeypatch.delenv(env_var, raising=False)
-    for schedule in (
-        defs.weekday_pydantic_dbos_edgar_catalyst_schedule,
-        defs.weekday_promptfoo_regression_schedule,
-    ):
-        assert schedule.default_status == DefaultScheduleStatus.STOPPED
-    assert "0.127.0" in (defs.promptfoo_regression_job.description or "")
-    assert "0.126.0" not in (defs.promptfoo_regression_job.description or "")
+    schedule = defs.weekday_pydantic_dbos_edgar_catalyst_schedule
+    assert schedule.default_status == DefaultScheduleStatus.STOPPED
+    # Without Dagster's form, the class itself refuses a misspelled setting. It stays read-only.
+    with pytest.raises(ValueError, match="daily_budget"):
+        defs.PromptfooRegressionScheduleConfig.model_validate({"daily_budget": "1"})
+    with pytest.raises(ValueError, match="frozen"):
+        defs.PromptfooRegressionScheduleConfig().model = "x"  # ty: ignore[invalid-assignment]
 
 
 def test_op_guard_names_google_and_refuses_an_unknown_provider(
@@ -878,7 +878,7 @@ def test_both_jobs_refuse_in_the_op_when_the_ledger_is_missing(
     with pytest.raises(PoolLedgerError, match="does not exist"):
         defs.pydantic_dbos_edgar_catalyst_job.execute_in_process()
     with pytest.raises(PoolLedgerError, match="does not exist"):
-        defs.promptfoo_regression_job.execute_in_process()
+        defs.promptfoo_regression_op(defs.PromptfooRegressionScheduleConfig())
     assert entered == []
 
 
@@ -896,7 +896,7 @@ def test_both_jobs_refuse_each_forbidden_key_variable(
     with pytest.raises(PermissionError, match=name):
         defs.pydantic_dbos_edgar_catalyst_job.execute_in_process()
     with pytest.raises(PermissionError, match=name):
-        defs.promptfoo_regression_job.execute_in_process()
+        defs.promptfoo_regression_op(defs.PromptfooRegressionScheduleConfig())
     assert entered == []
     assert funded_google_pool.kinds() == ["opening"]
 
@@ -1078,8 +1078,10 @@ def test_promptfoo_job_refuses_before_the_google_provider_or_ledger(
     _job_env(monkeypatch)
     fake = install_fake_promptfoo(tmp_path, config_path=pf.DEFAULT_LIVE_CONFIG)
     monkeypatch.setenv("PATH", f"{fake.bin_path.parent}{os.pathsep}{os.environ['PATH']}")
+    # The timer's own line, with the real function and the real runner.
+    code = compile(_unit_inline_python(_unit(_PROMPTFOO_SERVICE)), _PROMPTFOO_SERVICE, "exec")
     with pytest.raises(PermissionError, match="GOOGLE_HTTP_STATUS_UNAVAILABLE"):
-        defs.promptfoo_regression_job.execute_in_process()
+        exec(code, {})  # noqa: S102
     assert fake.invocations() == []
     assert pool.kinds() == ["opening"]
 
@@ -1089,15 +1091,9 @@ def test_promptfoo_job_still_refuses_an_unconfigured_pool_for_anthropic(
 ) -> None:
     _job_env(monkeypatch)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-banked-key-not-real")
-    run_config = {
-        "ops": {
-            "promptfoo_regression_op": {
-                "config": {"provider": "anthropic", "model": "claude-opus-5-6"}
-            }
-        }
-    }
+    config = defs.PromptfooRegressionScheduleConfig(provider="anthropic", model="claude-opus-5-6")
     with pytest.raises(dm.DailyBudgetExceededError, match="no banked-API pool headroom"):
-        defs.promptfoo_regression_job.execute_in_process(run_config=run_config)
+        defs.promptfoo_regression_op(config)
 
 
 # --- The unit files -------------------------------------------------------------------------------
