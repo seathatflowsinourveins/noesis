@@ -513,7 +513,7 @@
     },
     "fitness_bound_accepted_ratio": "56/56",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "d921f4c8fbba6e547fe1cdcc53ec77c1e40e8fbd2c3957a322c55cc0b3570618"
+    "corpus_sha256": "d40502e2d836d8462dd4ce8f973763512e92b4db72056f39b188531c70fe739f"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1137,7 +1137,6 @@
     ".github/dependabot.yml",
     ".github/pull_request_template.md",
     ".github/rulesets/protect-main.json",
-    ".github/test-durations-delta.xml",
     ".github/trivy-license-fs.yaml",
     ".github/trivy-license-rootfs.yaml",
     ".github/workflows/_pytest-shard.yml",
