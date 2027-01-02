@@ -34,7 +34,7 @@ from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim
 from tests.test_live_tiers import _live_lane
 
 from tier0_sota import conviction, risk
-from tier0_sota.live import compounding_feedback, execution
+from tier0_sota.live import compounding_feedback, execution, scanner
 from tier0_sota.live import paper_farm as pf
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
@@ -201,6 +201,58 @@ def test_observer_write_status_preserves_live_writer_pid_and_runner_id(tmp_path:
 # ---------------------------------------------------------------------------
 # 2. PAPER_NEVER_GATED feedback + Bug 9 D(ii) K2 -1.50% parity
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("history", "spikes"),
+    [
+        ({"n_ignition_events": 1, "n_reconcile_events": 10}, 1),
+        ({"early_extreme_volume_events": 1, "climax_reverse_events": 10}, 1),
+        ({"ignition_events": 0, "playback_event_count": 11}, 0),
+        # As in the ranking, the total stands in for a missing number and is the upper limit.
+        ({"playback_event_count": 11}, 11),
+        ({"n_ignition_events": 35, "n_reconcile_events": 12, "playback_event_count": 2}, 2),
+    ],
+)
+def test_an_order_without_a_rank_does_not_count_reversals_as_volume_spikes(
+    tmp_path: Path, history: dict[str, int], spikes: int
+) -> None:
+    """Only the history of a scanned stock has both numbers. Its row has their total."""
+    farm, _ = _make_farm(tmp_path)
+    leader = _strong_leader_row("NVDA")
+    edge = history | {"ignition_1r_hit_rate": 0.55, "ignition_stop_survival_rate": 0.8}
+    (scanned,), _, _ = scanner.compute_first_hint_unusual_volume_movers(
+        [leader], historical_edge_by_symbol={"NVDA": edge}
+    )
+    assert scanned["playback_event_count"] == history.get("playback_event_count", 11)
+    assert "n_ignition_events" not in scanned
+    row = leader | {k: scanned[k] for k in ("playback_event_count", "historical_context")}
+    opportunity = pf.build_opportunity_from_mover_row(row)
+    assert opportunity is not None
+    assert opportunity.n_ignition_events == spikes
+
+    def order(source: dict[str, Any]) -> tuple[int, str]:
+        plan = farm.route_situations(source, {"NVDA": source}, macro_regime=1, session="RTH")
+        assert isinstance(plan, pf.PaperLaneEntryPlan)
+        assert plan.opportunity_leverage is not None
+        return plan.qty, plan.opportunity_leverage.leverage_tier
+
+    qty, tier = order(row)
+    assert (qty, tier) == order(row | {"n_ignition_events": spikes})
+    assert (tier == "SCARCE_OR_LOW_CONFIDENCE") is (spikes < 8)
+
+
+@pytest.mark.parametrize("name", ["n_ignition_events", "playback_event_count"])
+@pytest.mark.parametrize(
+    ("in_row", "in_history", "spikes"), [(9, None, 9), (None, 9, 9), (9, 12, 9), (0, 12, 0)]
+)
+def test_a_count_in_the_row_of_a_stock_comes_before_its_history(
+    name: str, in_row: int | None, in_history: int | None, spikes: int
+) -> None:
+    row = _strong_leader_row("NVDA") | {name: in_row, "historical_context": {name: in_history}}
+    opportunity = pf.build_opportunity_from_mover_row(row)
+    assert opportunity is not None
+    assert opportunity.n_ignition_events == spikes
 
 
 def test_paper_never_gated_feedback_quarantine_and_live_fail_closed(tmp_path: Path) -> None:
