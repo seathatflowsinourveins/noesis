@@ -1323,6 +1323,7 @@
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/evidence/dec26_l11_3topic_convergence_manifest.v1.json",
+    "docs/evidence/delisted-history/coverage-20261230.md",
     "docs/evidence/grand_reset_12topic_convergence_manifest.v1.json",
     "docs/evidence/live-ledger/sqlite-wal-plan-20261230.md",
     "docs/evidence/prewall-early-entry/data_wall_receipt.json",
