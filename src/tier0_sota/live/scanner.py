@@ -8161,9 +8161,11 @@ class ExtremeMoverScanner:
         self,
         syms: Sequence[str],
         now_utc: datetime,
-        feed: DataFeed,
     ) -> dict[str, float]:
-        """Load or batch-fetch split-adjusted 20-day median ADV cached per ET day."""
+        """Load or batch-fetch split-adjusted 20-day median ADV cached per ET day.
+
+        Always from all exchanges: the night feed knows only the night trades of one venue.
+        """
         unique_syms = sorted({str(s).strip().upper() for s in syms if s and str(s).strip()})
         if not unique_syms:
             return {}
@@ -8203,7 +8205,7 @@ class ExtremeMoverScanner:
                         timeframe=TimeFrame.Day,
                         start=start_utc,
                         end=end_utc,
-                        feed=feed,
+                        feed=DataFeed.SIP,
                         adjustment=Adjustment.SPLIT,
                     )
                     data_map = fetch_stock_bars_paginated(dc, req, budgeter=budgeter)
@@ -8643,7 +8645,7 @@ class ExtremeMoverScanner:
                 chosen["quote_reject_reason"] = "NOT_NEWER_THAN_REJECTION"
                 record_rejection(sym, "NOT_NEWER_THAN_REJECTION")
 
-        adv20_map = self._load_or_fetch_adv20(sorted(adv_targets), now_utc, feed)
+        adv20_map = self._load_or_fetch_adv20(sorted(adv_targets), now_utc)
 
         qualifying: list[dict[str, Any]] = []
         early_candidates: list[dict[str, Any]] = []

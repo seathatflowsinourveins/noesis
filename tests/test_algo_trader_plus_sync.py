@@ -539,6 +539,35 @@ def test_sip_23x5_2100_et_handoff_in_scanner_and_execution(tmp_path: Path) -> No
     assert (ok_boats, reason_boats) == (False, "SESSION_OR_FEED_MISMATCH")
 
 
+def test_the_evening_scan_takes_the_usual_volume_from_all_exchanges(tmp_path: Path) -> None:
+    """From 20:00 to 21:00 the scan reads the night venue, which has a fraction of the volume."""
+    now = datetime(2027, 1, 3, 20, 25, tzinfo=_NY).astimezone(UTC)
+    volume = {DataFeed.BOATS: 60_000.0, DataFeed.SIP: 5_000_000.0}
+
+    def bars(req: Any) -> SimpleNamespace:
+        days = [
+            SimpleNamespace(timestamp=now - timedelta(days=day), volume=volume[req.feed])
+            for day in range(20, 0, -1)
+        ]
+        return SimpleNamespace(data=dict.fromkeys(req.symbol_or_symbols, days))
+
+    cache = tmp_path / "adv20.json"
+    sc = scanner.ExtremeMoverScanner(
+        data_client=SimpleNamespace(get_stock_snapshot=lambda _req: {}, get_stock_bars=bars),
+        trading_client=SimpleNamespace(
+            get_all_assets=lambda _req: [
+                SimpleNamespace(symbol="NVDA", tradable=True, exchange="NASDAQ")
+            ]
+        ),
+        enable_sec_pit_catalysts=False,
+        universe_cache_path=tmp_path / "universe.json",
+        adv20_cache_path=cache,
+    )
+    assert sc.scan(now_utc=now)["market_data_feed"] == "boats"
+    # Every scan until midnight takes the volume from this file.
+    assert json.loads(cache.read_text())["adv20"]["NVDA"] == volume[DataFeed.SIP]
+
+
 def test_live_mtf_sync_buffer_and_capability_guarded_stream_sync() -> None:
     """LiveMTFSyncBuffer & sync_market_data_streams support trade-only mocks, batches, and '*'."""
     buf = execution.LiveMTFSyncBuffer()
@@ -679,7 +708,6 @@ def test_build_mtf_sync_frame_prewall_violation_and_df10_reconciliation(tmp_path
     adv20 = sc._load_or_fetch_adv20(
         ["SLGL", "MRNA"],
         datetime(2026, 10, 15, 14, 0, tzinfo=UTC),
-        DataFeed.SIP,
     )
     assert adv20["SLGL"] == pytest.approx(120_000.0)  # Post-wall 2026-10-16 row ignored!
     assert adv20["MRNA"] == pytest.approx(3_500_000.0)
