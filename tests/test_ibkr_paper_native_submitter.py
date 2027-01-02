@@ -7,12 +7,14 @@ import gc
 import json
 import os
 import threading
-from datetime import UTC, datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
+from zoneinfo import ZoneInfo
 
 import duckdb
 import pytest
@@ -61,7 +63,7 @@ from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
 
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
-from tier0_sota.live import execution, performance, runner
+from tier0_sota.live import execution, ibkr_submitter, performance, runner
 from tier0_sota.live.ibkr_submitter import (
     IBKR_NATIVE_CLIENT_ID,
     IBKR_PAPER_ACCOUNT,
@@ -313,6 +315,338 @@ def test_fail_closed_live_ports_probe_client_id_and_non_du_refusal(
         validate_ibkr_paper_endpoint(port=4002, account_id=acct)
 
 
+# ET minute at which each session starts, until the next mark, on days around US market holidays.
+_XNYS_GATED_SCHEDULE: dict[date, tuple[tuple[str, str], ...]] = {
+    # Sunday before MLK Day stays closed; MLK Day opens EARLY at 18:00 for Tuesday (FAQ 377201257).
+    date(2026, 1, 18): (("00:00", "CLOSED"),),
+    date(2026, 1, 19): (("00:00", "CLOSED"), ("18:00", "EARLY"), ("21:00", "OVERNIGHT")),
+    date(2026, 11, 25): (
+        ("00:00", "OVERNIGHT"),
+        ("03:50", "CLOSED"),
+        ("04:00", "PRE_MARKET"),
+        ("09:30", "RTH"),
+        ("16:00", "AFTER_HOURS"),
+        ("20:00", "CLOSED"),  # Thanksgiving eve
+    ),
+    date(2026, 11, 26): (("00:00", "CLOSED"), ("18:00", "EARLY"), ("21:00", "OVERNIGHT")),
+    date(2026, 11, 27): (  # 13:00 early close; no Friday evening session
+        ("00:00", "OVERNIGHT"),
+        ("03:50", "CLOSED"),
+        ("04:00", "PRE_MARKET"),
+        ("09:30", "RTH"),
+        ("13:00", "AFTER_HOURS"),
+        ("17:00", "CLOSED"),
+    ),
+    date(2026, 12, 6): (("00:00", "CLOSED"), ("18:00", "EARLY"), ("21:00", "OVERNIGHT")),
+    date(2026, 12, 7): (
+        ("00:00", "OVERNIGHT"),
+        ("03:50", "CLOSED"),
+        ("04:00", "PRE_MARKET"),
+        ("09:30", "RTH"),
+        ("16:00", "AFTER_HOURS"),
+        ("20:00", "EARLY"),
+        ("21:00", "OVERNIGHT"),
+    ),
+    date(2026, 12, 24): (
+        ("00:00", "OVERNIGHT"),
+        ("03:50", "CLOSED"),
+        ("04:00", "PRE_MARKET"),
+        ("09:30", "RTH"),
+        ("13:00", "AFTER_HOURS"),
+        ("17:00", "CLOSED"),
+    ),
+    date(2026, 12, 25): (("00:00", "CLOSED"),),
+}
+
+
+def _et_utc(day: date, hhmm: str) -> datetime:
+    clock = datetime.strptime(hhmm, "%H:%M").time()
+    return datetime.combine(day, clock, ZoneInfo("America/New_York")).astimezone(UTC)
+
+
+def _check_xnys_gated_schedule_and_calendar_faults() -> None:
+    """Holiday/early-close schedule, bound decisions, and fail-closed malformed calendars."""
+    for day, marks in _XNYS_GATED_SCHEDULE.items():
+        starts = [_et_utc(day, hhmm) for hhmm, _ in marks]
+        ends = [*starts[1:], _et_utc(day, "23:59") + timedelta(minutes=1)]
+        for (hhmm, expected), start, end in zip(marks, starts, ends, strict=True):
+            for at in (start, end - timedelta(minutes=1)):
+                decision = ibkr_submitter._IbkrCalendarDecision(at)
+                assert (decision.session, decision.verified) == (expected, True), (day, hhmm)
+                assert ibkr_submitter._classify_active_ibkr_session_at_et(at) == expected
+                contract = resolve_ibkr_session_order_contract(expected, now_utc=at)
+                assert contract.ibkr_session == expected, (day, hhmm)
+                assert contract.admitted is (expected != "CLOSED"), (day, hhmm)
+
+    # A decision only answers for the instant it was resolved at, and it cannot be asserted.
+    early_at = _et_utc(date(2026, 11, 26), "18:30")
+    pause_at = datetime(2026, 11, 27, 8, 55, tzinfo=UTC)  # 03:55 ET transition pause
+    early = ibkr_submitter._IbkrCalendarDecision(early_at)
+    bound = resolve_ibkr_session_order_contract("EARLY", now_utc=early_at, calendar_decision=early)
+    assert (bound.admitted, bound.venue) == (True, "EARLY")
+    for forged, now, reason in (
+        (early, pause_at, "IBKR_SESSION_CALENDAR_UNVERIFIED"),
+        (early, early_at + timedelta(microseconds=1), "IBKR_SESSION_CALENDAR_UNVERIFIED"),
+        (early, None, "IBKR_SESSION_CALENDAR_UNVERIFIED"),
+        ("EARLY", pause_at, "IBKR_SESSION_CALENDAR_UNVERIFIED"),
+        ("EARLY", early_at, "IBKR_SESSION_CALENDAR_UNVERIFIED"),
+        (replace(early, refused=True), early_at, "IBKR_SESSION_CALENDAR_UNVERIFIED"),
+        (replace(early, now_utc=pause_at), pause_at, "SESSION_CLOSED_NO_IBKR_ROUTE"),
+    ):
+        refused = resolve_ibkr_session_order_contract(
+            "EARLY", now_utc=now, calendar_decision=cast(Any, forged)
+        )
+        assert (refused.admitted, refused.refusal_reason) == (False, reason), (forged, now)
+    for asserted in ({"session": "EARLY"}, {"verified": True}):
+        with pytest.raises(TypeError):
+            cast(Any, ibkr_submitter._IbkrCalendarDecision)(pause_at, **asserted)
+
+    # Malformed upstream bounds and reports are refused inside the guard, never raised.
+    rth_at = _et_utc(date(2026, 12, 7), "10:30")
+    real_bounds = eng.us_equity_session_bounds_et
+    real_report = eng.session_calendar_consistency
+    good = real_bounds(date(2026, 12, 7))
+    assert good is not None
+    bad_bounds: tuple[Any, ...] = (
+        {},
+        None,
+        SimpleNamespace(source="upstream"),
+        replace(good, source="fallback"),
+        replace(good, regular_open=cast(Any, None)),
+        replace(good, regular_close=good.pre_open),
+        real_bounds(date(2026, 12, 8)),
+        replace(good, post_close=good.post_close.replace(hour=19)),
+        replace(good, post_close=good.post_close.replace(tzinfo=None)),
+        replace(good, regular_open=good.regular_open.replace(second=1)),
+    )
+    holiday_report = real_report(date(2026, 11, 26))
+    rth_report = real_report(date(2026, 12, 7))
+    xnys = rth_report["exchange_calendars_xnys"]
+    nyse = rth_report["pandas_market_calendars_nyse"]
+    closed_nyse = holiday_report["pandas_market_calendars_nyse"]
+    bad_reports: tuple[Any, ...] = (
+        # Every field of the report and of both calendar records has to agree, on any day.
+        *(rth_report | {"reason": reason} for reason in ("regular_close_mismatch", "", None)),
+        *(
+            rth_report | {"pandas_market_calendars_nyse": nyse | {field: value}}
+            for field, value in (
+                ("error", "OSError"),
+                ("error", ""),
+                ("is_session", False),
+                ("is_session", 1),
+                ("pre_open_hm", 420),
+                ("regular_open_hm", 571),
+                ("regular_close_hm", 720),
+                ("post_close_hm", 960),
+                ("post_close_hm", 1200.0),
+                ("post_close_hm", None),
+            )
+        ),
+        *(
+            rth_report
+            | {"pandas_market_calendars_nyse": {k: v for k, v in nyse.items() if k != field}}
+            for field in nyse
+        ),
+        *(
+            rth_report | {"exchange_calendars_xnys": {k: v for k, v in xnys.items() if k != field}}
+            for field in xnys
+        ),
+        rth_report | {"exchange_calendars_xnys": xnys | {"regular_open_hm": 600}},
+        rth_report | {"pandas_market_calendars_nyse": None},
+        *({k: v for k, v in rth_report.items() if k != field} for field in ("reason", "source")),
+        holiday_report | {"reason": "session_mismatch"},
+        holiday_report | {"pandas_market_calendars_nyse": closed_nyse | {"error": "OSError"}},
+        holiday_report | {"pandas_market_calendars_nyse": closed_nyse | {"post_close_hm": 1200}},
+        rth_report | {"day": "2026-12-08"},
+        rth_report | {"exchange_calendars_xnys": xnys | {"in_range": False}},
+        rth_report | {"exchange_calendars_xnys": xnys | {"in_range": 1}},
+        rth_report | {"exchange_calendars_xnys": xnys | {"regular_close_hm": 780}},
+        *(
+            rth_report | {"bounds_hm": bounds_hm}
+            for bounds_hm in (
+                None,
+                {},
+                [240, 570, 960],
+                [240, 570, 780, 1200],
+                [240.0, 570, 960, 1200],
+                [True, 570, 960, 1200],
+                ["240", "570", "960", "1200"],
+            )
+        ),
+        None,
+        {},
+        *(holiday_report | {"is_session": flag} for flag in (None, 0, 1, "true", "false")),
+        holiday_report | {"consistent": 1},
+        holiday_report | {"consistent": False},
+        holiday_report | {"source": "fallback"},
+        holiday_report | {"bounds_hm": [240, 570, 960, 1200]},
+    )
+    for name, bad_values in (
+        ("us_equity_session_bounds_et", bad_bounds),
+        ("session_calendar_consistency", bad_reports),
+    ):
+        # At noon on the holiday only that day's report counts, so its own defect must refuse it.
+        noon = () if name == "us_equity_session_bounds_et" else (early_at - timedelta(hours=6),)
+        for bad in bad_values:
+            for at in (rth_at, early_at, *noon):
+                with pytest.MonkeyPatch.context() as mp:
+                    mp.setattr(eng, name, lambda _day, bad=bad: bad)
+                    decision = ibkr_submitter._IbkrCalendarDecision(at)
+                    assert (decision.session, decision.verified) == ("CLOSED", False), (name, bad)
+                    for label in ("RTH", "EARLY", "OVERNIGHT", "CLOSED"):
+                        refused = resolve_ibkr_session_order_contract(label, now_utc=at)
+                        assert (refused.ibkr_session, refused.admitted) == ("CLOSED", False)
+    # The early close is the costly one: 18:30 ET stays closed although the forged bounds say 20:00.
+    early_close = real_bounds(date(2026, 11, 27))
+    assert early_close is not None
+    forged_close = replace(early_close, post_close=early_close.post_close.replace(hour=20))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(eng, "us_equity_session_bounds_et", lambda _day: forged_close)
+        decision = ibkr_submitter._IbkrCalendarDecision(_et_utc(date(2026, 11, 27), "18:30"))
+        assert (decision.session, decision.verified) == ("CLOSED", False)
+        # A report forged to match still contradicts the calendars' record of the day.
+        forged_report = real_report(date(2026, 11, 27)) | {"bounds_hm": [240, 570, 780, 1200]}
+        mp.setattr(eng, "session_calendar_consistency", lambda _day: forged_report)
+        decision = ibkr_submitter._IbkrCalendarDecision(_et_utc(date(2026, 11, 27), "18:30"))
+        assert (decision.session, decision.verified) == ("CLOSED", False)
+        # The same patch with the day's own evidence is accepted, so the refusals above are earned.
+        mp.setattr(eng, "us_equity_session_bounds_et", lambda _day: good)
+        mp.setattr(eng, "session_calendar_consistency", lambda _day: rth_report)
+        decision = ibkr_submitter._IbkrCalendarDecision(rth_at)
+        assert (decision.session, decision.verified) == ("RTH", True)
+
+    # A fault at any table read of the decision ends it, even one the engine would retry away.
+    real_rows = eng._nyse_extended_hours_rows
+    for on_call in range(1, 5):
+        eng._session_day.cache_clear()
+        reads: list[int] = []
+
+        def _flaky_rows(on_call: int = on_call, reads: list[int] = reads) -> Any:
+            reads.append(1)
+            if len(reads) == on_call:
+                raise OSError("one-shot table read")
+            return real_rows()
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(eng, "_nyse_extended_hours_rows", _flaky_rows)
+            faulted = ibkr_submitter._IbkrCalendarDecision(early_at)
+            assert len(reads) == on_call
+            healed = ibkr_submitter._IbkrCalendarDecision(early_at + timedelta(seconds=1))
+        assert (faulted.session, faulted.verified) == ("CLOSED", False)
+        assert (healed.session, healed.verified) == ("EARLY", True)
+
+    # So does one inside the report's own read, which the engine retries, when the day's record was
+    # dropped between the checks. Dropping it is refused by itself: the report is then unchecked.
+    sunday_at = _et_utc(date(2026, 12, 6), "18:30")
+    for at, clear_after, fail_on in (
+        (early_at, False, 3),
+        (early_at, True, 3),
+        (early_at, True, None),
+        (sunday_at, False, 3),
+        (sunday_at, True, 3),
+    ):
+        eng._session_day.cache_clear()
+        reads = []
+
+        def _report_after_clear(day: date, clear_after: bool = clear_after) -> dict[str, Any]:
+            eng._session_day.cache_clear()
+            report = real_report(day)
+            if clear_after:
+                eng._session_day.cache_clear()
+            return report
+
+        def _failing_rows(fail_on: int | None = fail_on, reads: list[int] = reads) -> Any:
+            reads.append(1)
+            if len(reads) == fail_on:
+                raise OSError("one-shot table read")
+            return real_rows()
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(eng, "_nyse_extended_hours_rows", _failing_rows)
+            mp.setattr(eng, "session_calendar_consistency", _report_after_clear)
+            faulted = ibkr_submitter._IbkrCalendarDecision(at)
+        assert (faulted.session, faulted.verified) == ("CLOSED", False)
+        healed = ibkr_submitter._IbkrCalendarDecision(at + timedelta(microseconds=1))
+        assert (healed.session, healed.verified) == ("EARLY", True)
+
+    # A CLOSED returned for a failed check stays a refusal when it is passed back in. A caller's own
+    # CLOSED hint may still open Sunday's EARLY session (asserted by the calling test).
+    lookups: list[date] = []
+
+    def _glitch_once(day: date) -> dict[str, Any]:
+        lookups.append(day)
+        if len(lookups) == 1:
+            raise RuntimeError("one-shot report")
+        return real_report(day)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(eng, "session_calendar_consistency", _glitch_once)
+        label = classify_ibkr_session_et("EARLY", now_utc=early_at)
+        # It reads as an ordinary CLOSED, and any text copy still says that the check failed.
+        assert label == "CLOSED" and label in ("CLOSED",) and {"CLOSED": 1}[label] == 1
+        assert label != "EARLY" and (label != "CLOSED") is False
+        for copy in (
+            label,
+            str(label),
+            f"{label}",
+            label.strip(),
+            label.upper(),
+            label.lower(),
+            json.loads(json.dumps(label)),
+            json.loads(json.dumps({"session": label}))["session"],
+        ):
+            for at in (early_at, _et_utc(date(2026, 12, 6), "18:30"), None):
+                chained = resolve_ibkr_session_order_contract(copy, now_utc=at)
+                assert (chained.ibkr_session, chained.admitted) == ("CLOSED", False)
+                assert chained.refusal_reason == "IBKR_SESSION_CALENDAR_UNVERIFIED"
+                copy = json.loads(json.dumps(chained.ibkr_session))
+        assert len(lookups) == 1
+
+    # Decisions bind to physical instants. In a repeated hour, datetimes compare equal within one
+    # timezone and never compare equal across two.
+    first = datetime(2019, 1, 1, 1, 5, tzinfo=ZoneInfo("Africa/Sao_Tome"))
+    second = first.replace(fold=1)
+    local = datetime(2026, 10, 29, 23, 30, tzinfo=ZoneInfo("Africa/Cairo"))
+    same = local.astimezone(UTC)
+    assert first == second
+    assert local != same
+    for held_at, now, admitted in (
+        (first, second, False),
+        (local, same, True),
+        (same, local, True),
+    ):
+        held = ibkr_submitter._IbkrCalendarDecision(held_at)
+        assert (held.session, held.verified) == ("AFTER_HOURS", True)
+        offered = resolve_ibkr_session_order_contract(
+            "AFTER_HOURS", now_utc=now, calendar_decision=held
+        )
+        assert offered.admitted is admitted, (held_at, now)
+    # A naive clock and an hour that spring-forward skips name no instant at all.
+    # Neither do the ends of the datetime range, which other time zones cannot express.
+    for unusable in (
+        same.replace(tzinfo=None),
+        datetime(2026, 3, 8, 2, 30, tzinfo=ZoneInfo("America/New_York")),
+        datetime.min.replace(tzinfo=UTC),
+        datetime.min.replace(tzinfo=ZoneInfo("Asia/Tokyo")),
+        datetime.max.replace(tzinfo=ZoneInfo("America/New_York")),
+    ):
+        decision = ibkr_submitter._IbkrCalendarDecision(unusable)
+        assert (decision.session, decision.verified) == ("CLOSED", False)
+        for own in (None, decision):
+            refused = resolve_ibkr_session_order_contract(
+                "AFTER_HOURS", now_utc=unusable, calendar_decision=own
+            )
+            assert refused.refusal_reason == "IBKR_SESSION_CALENDAR_UNVERIFIED"
+
+    # A day past the rolling XNYS range has only the weekday fallback, which is not a verdict.
+    beyond = eng.get_xnys_calendar().last_session.date() + timedelta(days=1)
+    while beyond.weekday() >= 5:
+        beyond += timedelta(days=1)
+    for hhmm in ("02:00", "10:30", "17:30", "21:30"):
+        decision = ibkr_submitter._IbkrCalendarDecision(_et_utc(beyond, hhmm))
+        assert (decision.session, decision.verified) == ("CLOSED", False), hhmm
+
+
 def test_dec6_early_weekday_schedule_friday_refusal_and_per_session_contracts() -> None:
     # Sunday Dec 6, 2026 18:15 ET & 20:30 ET -> EARLY session (18:00-21:00 ET FAQ).
     sun_1815_et = datetime(2026, 12, 6, 23, 15, tzinfo=UTC)
@@ -425,6 +759,9 @@ def test_dec6_early_weekday_schedule_friday_refusal_and_per_session_contracts() 
         c_closed = resolve_ibkr_session_order_contract("OVERNIGHT", now_utc=tue_pause_et)
         assert c_closed.ibkr_session == "CLOSED"
         assert c_closed.admitted is False
+
+    # #657 Part B: the same schedule gated by the verified XNYS/NYSE calendars.
+    _check_xnys_gated_schedule_and_calendar_faults()
 
 
 def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconnect_and_354(

@@ -79,7 +79,9 @@ from tier0_sota.live.ibkr_submitter import (
     IBKR_NATIVE_CLIENT_ID,
     IbkrNativePaperSubmitter,
     IbkrPaperTransport,
+    _IbkrCalendarDecision,
     _normalize_transport_read,
+    _utc_epoch_us,
     inspect_nautilus_ibkr_capabilities,
     is_ibkr_native_submitter_auto_wire_enabled,
     resolve_ibkr_paper_account_id,
@@ -235,6 +237,8 @@ CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX = "OWNER_CONFIDENCE_SCALED_LIVE_"
 _DEFAULT_LIVE_MAX_NOTIONAL_PCT = Decimal("0.20")
 _DEFAULT_LIVE_RISK_PER_TRADE_PCT = Decimal("0.0050")
 _DEFAULT_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT = Decimal("0.60")
+# Epochs before 2000-01-01 are relative pacing counters (drills start one at 0 or 1000 seconds).
+_WALL_CLOCK_MIN_EPOCH_S = 946_684_800.0
 _NON_PAPER_REFUSAL = "Refused non-paper execution; paper_only=True required."
 PROSPECTIVE_PAPER_UNFITTED_PRIOR = "PROSPECTIVE_PAPER_UNFITTED_PRIOR"
 
@@ -10412,6 +10416,44 @@ def _ibkr_policy_tags(
     )
 
 
+def _resolve_ibkr_planner_clock(
+    now_s: float | None, now_utc: datetime | None
+) -> tuple[float, datetime | None] | None:
+    """Return ``(charge epoch, routing clock)`` for one IBKR plan, or None for unusable clocks.
+
+    A plan is routed and charged at one instant, so two clocks have to name the same one, to the
+    microsecond. Otherwise a later epoch would evict the budget that a plan at the earlier instant
+    is held to. The routing clock is None for a pacing counter below ``_WALL_CLOCK_MIN_EPOCH_S`` and
+    when neither clock is given, because neither names a session.
+    """
+    epoch: float | None = None
+    if now_s is not None:
+        if isinstance(now_s, bool) or not isinstance(now_s, (int, float)):
+            return None
+        try:
+            epoch = float(now_s)
+        except OverflowError:
+            return None
+        if not math.isfinite(epoch) or epoch < 0.0:
+            return None
+    if epoch is None and now_utc is None:
+        return datetime.now(UTC).timestamp(), None
+    if now_utc is None and epoch is not None and epoch < _WALL_CLOCK_MIN_EPOCH_S:
+        return epoch, None
+    try:
+        from_epoch = None if epoch is None else datetime.fromtimestamp(epoch, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+    route_at = from_epoch if now_utc is None else now_utc
+    instant_us = _utc_epoch_us(route_at)
+    if route_at is None or instant_us is None or instant_us < 0:
+        return None
+    if from_epoch is not None and _utc_epoch_us(from_epoch) != instant_us:
+        return None
+    route_at = route_at.astimezone(UTC)
+    return route_at.timestamp(), route_at
+
+
 @dataclass
 class IbkrPaperAdapter:
     """IBKR :4002 Paper adapter wired to pinned NautilusTrader 2.0.0rc10 native submitter."""
@@ -10430,6 +10472,8 @@ class IbkrPaperAdapter:
     counters: dict[str, int] = field(init=False)
     runner_id: str = field(default_factory=lambda: _PAPER_FARM_RUNNER_ID, init=False)
     _budget_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    # Held while a snapshot is applied and its status written, and while the submitter is replaced.
+    _reconcile_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.paper_only or self.live_execution_enabled:
@@ -10497,27 +10541,45 @@ class IbkrPaperAdapter:
         include_early_supported: bool = False,
         synthetic_exit_route_verified: bool = True,
     ) -> IbkrNativePaperSubmitter:
-        """Attach a verified DU* paper-only NautilusTrader 2.0.0rc10 native submitter."""
-        self.submitter = IbkrNativePaperSubmitter(
-            manifest_dir=self.manifest_dir,
-            duckdb_path=self.duckdb_path,
-            account_id=account_id,
-            transport=transport,
-            rate_budget=self.rate_budget,
-            breaker=self.breaker,
-            symbol_lock=self.symbol_lock,
-            host="127.0.0.1",
-            port=self.port,
-            client_id=self.client_id,
-            paper_only=self.paper_only,
-            live_execution_enabled=self.live_execution_enabled,
-            synthetic_supervisor_armed=synthetic_supervisor_armed,
-            early_permission_verified=early_permission_verified,
-            overnight_permission_verified=overnight_permission_verified,
-            include_early_supported=include_early_supported,
-            synthetic_exit_route_verified=synthetic_exit_route_verified,
-        )
-        return self.submitter
+        """Attach a verified DU* paper-only NautilusTrader 2.0.0rc10 native submitter.
+
+        One that replaces another on the same account takes over what that one knew: protection
+        still owed for late fills, refused instants, and which broker snapshot is the latest.
+        """
+        # No snapshot may be applied to the old submitter once the new one has read the journal.
+        with self._reconcile_lock:
+            old = self.submitter
+            prior = old if isinstance(old, IbkrNativePaperSubmitter) else None
+            if prior is not None:
+                prior.set_retired(True)
+            try:
+                submitter = IbkrNativePaperSubmitter(
+                    manifest_dir=self.manifest_dir,
+                    duckdb_path=self.duckdb_path,
+                    account_id=account_id,
+                    transport=transport,
+                    rate_budget=self.rate_budget,
+                    breaker=self.breaker,
+                    symbol_lock=self.symbol_lock,
+                    host="127.0.0.1",
+                    port=self.port,
+                    client_id=self.client_id,
+                    paper_only=self.paper_only,
+                    live_execution_enabled=self.live_execution_enabled,
+                    synthetic_supervisor_armed=synthetic_supervisor_armed,
+                    early_permission_verified=early_permission_verified,
+                    overnight_permission_verified=overnight_permission_verified,
+                    include_early_supported=include_early_supported,
+                    synthetic_exit_route_verified=synthetic_exit_route_verified,
+                )
+            except Exception:
+                if prior is not None:
+                    prior.set_retired(False)
+                raise
+            if prior is not None and prior.account_id == submitter.account_id:
+                submitter.take_over(prior)
+            self.submitter = submitter
+            return submitter
 
     def auto_attach_native_submitter(
         self,
@@ -10702,6 +10764,19 @@ class IbkrPaperAdapter:
             and doc.get("first_broker_exercise_qualified") is True
         )
 
+    def _calendar_decision(
+        self, now_utc: datetime | None, session: str | None = None
+    ) -> _IbkrCalendarDecision | None:
+        """The native submitter's fault-latched calendar decision at ``now_utc``.
+
+        Sizing, routing, submission and the status written afterwards share it. None (no native
+        submitter, or no clock given) leaves the session contract to its own calendar lookup. A
+        ``session`` label returned by a failed calendar check latches that instant as well.
+        """
+        if now_utc is None or not isinstance(self.submitter, IbkrNativePaperSubmitter):
+            return None
+        return self.submitter.calendar_decision(now_utc=now_utc, session=session)
+
     def submitter_block_reason(self, *, now_utc: datetime | None = None) -> str | None:
         """Return explicit fail-closed reason why native IBKR submission is unavailable."""
         if self.submitter is None:
@@ -10765,6 +10840,14 @@ class IbkrPaperAdapter:
             raise PermissionError("IBKR live execution prohibited; paper_only=True required.")
         if self.port in eng.FORBIDDEN_LIVE_IBKR_PORTS or self.port not in (4002, 7497):
             raise PermissionError(f"Refused IBKR port {self.port}; Paper permits :4002 / :7497.")
+        clock = _resolve_ibkr_planner_clock(now_s, now_utc)
+        if clock is None:
+            return None
+        ts_s, route_at = clock
+        native = self.submitter if isinstance(self.submitter, IbkrNativePaperSubmitter) else None
+        if native is not None and now_s is None and now_utc is None:
+            route_at = datetime.fromtimestamp(ts_s, UTC)
+        calendar_decision = self._calendar_decision(route_at, session)
         if session not in ("RTH", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT", "EARLY"):
             return None
         if not is_exit and not self.daily_breaker_allows_entry():
@@ -10807,28 +10890,36 @@ class IbkrPaperAdapter:
             != (IBKR_PAPER_ACCOUNT, sym, side, ref_d, session, natr_d)
         ):
             return None
-        ts_s = now_s if now_s is not None else datetime.now(UTC).timestamp()
         contract = resolve_ibkr_session_order_contract(
             session,
-            now_utc=now_utc,
+            now_utc=route_at,
             include_early_supported=(
                 self.submitter.include_early_supported if self.submitter is not None else False
             ),
+            calendar_decision=calendar_decision,
         )
         if not contract.admitted:
             return None
-        if entry_plan is not None:
-            if sym in self.symbol_lock.snapshot() or not _paper_lane_available(self, ts_s):
+        # Another thread may latch a calendar fault at this instant until the claim is made.
+        with (
+            nullcontext(True)
+            if native is None or route_at is None or calendar_decision is None
+            else native.hold_calendar_decision(calendar_decision, now_utc=route_at)
+        ) as verified:
+            if not verified:
                 return None
-        else:
-            if not is_exit and not self.symbol_lock.try_claim(sym, IBKR_PAPER_ACCOUNT):
-                return None
-            with self._budget_lock:
-                allowed = self.rate_budget.try_consume(ts_s, is_exit=is_exit)
-            if not allowed:
-                if not is_exit:
-                    self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
-                return None
+            if entry_plan is not None:
+                if sym in self.symbol_lock.snapshot() or not _paper_lane_available(self, ts_s):
+                    return None
+            else:
+                if not is_exit and not self.symbol_lock.try_claim(sym, IBKR_PAPER_ACCOUNT):
+                    return None
+                with self._budget_lock:
+                    allowed = self.rate_budget.try_consume(ts_s, is_exit=is_exit)
+                if not allowed:
+                    if not is_exit:
+                        self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
+                    return None
         sched, sp_map = eng.select_pooled_trailing_schedule(natr_d)
         prof_session = "OVERNIGHT" if contract.ibkr_session == "EARLY" else contract.ibkr_session
         prof = eng.get_session_protection_profile(prof_session, sp_map)
@@ -10854,7 +10945,7 @@ class IbkrPaperAdapter:
             else None
         )
         qty, sizing = self._size_entry(
-            now_utc or datetime.fromtimestamp(ts_s, UTC),
+            route_at or datetime.fromtimestamp(ts_s, UTC),
             lim_d,
             stop_d,
             risk_d,
@@ -10945,10 +11036,12 @@ class IbkrPaperAdapter:
         natr_d = _to_finite_decimal(natr_pct, "natr_pct")
         risk_d = _to_finite_decimal(risk_per_trade_pct, "risk_per_trade_pct")
         max_not_d = _to_finite_decimal(max_notional_pct, "max_notional_pct")
+        calendar_decision = self._calendar_decision(ref_now, session)
         contract = resolve_ibkr_session_order_contract(
             session,
             now_utc=ref_now,
             include_early_supported=self.submitter.include_early_supported,
+            calendar_decision=calendar_decision,
         )
         if not contract.admitted:
             return {
@@ -11033,6 +11126,7 @@ class IbkrPaperAdapter:
             trailing_schedule=sched,
             limit_collar_bps=float(prof.limit_collar_bps),
             reverse_scan_decision=reverse_scan_decision,
+            calendar_decision=calendar_decision,
         )
         self._sync_submitter_counters()
         if res.get("admitted") is True:
@@ -11057,6 +11151,7 @@ class IbkrPaperAdapter:
                 tcp_reachable=True,
                 observation=True,
                 now_utc=ref_now,
+                calendar_decision=calendar_decision,
             )
         return (
             sizing
@@ -11104,15 +11199,22 @@ class IbkrPaperAdapter:
     ) -> dict[str, Any]:
         """Surface IBKR error codes fail-closed and persist updated telemetry."""
         if self.submitter is not None:
+            eff_now = now_utc or datetime.now(UTC)
+            calendar_decision = self._calendar_decision(eff_now)
             out = self.submitter.handle_ibkr_error(
-                error_code, message, client_order_id=client_order_id, now_utc=now_utc
+                error_code,
+                message,
+                client_order_id=client_order_id,
+                now_utc=eff_now,
+                calendar_decision=calendar_decision,
             )
             self._sync_submitter_counters()
             self.write_status(
-                gateway_ready=self.is_gateway_ready(now_utc=now_utc),
+                gateway_ready=self.is_gateway_ready(now_utc=eff_now),
                 equity=None,
                 observation=True,
-                now_utc=now_utc,
+                now_utc=eff_now,
+                calendar_decision=calendar_decision,
             )
             return out
         key = f"ibkr_error_{int(error_code)}"
@@ -11133,20 +11235,25 @@ class IbkrPaperAdapter:
         """Evaluate and execute an armed synthetic collared-LIMIT exit via the native submitter."""
         if self.submitter is None:
             return {"admitted": False, "status": "REFUSED", "reason": "IBKR_SUBMITTER_UNARMED"}
+        eff_now = now_utc or datetime.now(UTC)
+        # One decision for the exit and the status written after it, so the two cannot disagree.
+        calendar_decision = self._calendar_decision(eff_now, session)
         res = self.submitter.trigger_synthetic_protective_exit(
             symbol=symbol,
             mark_price=mark_price,
             session=session,
-            now_utc=now_utc,
+            now_utc=eff_now,
             force=force,
             client_order_id=client_order_id,
+            calendar_decision=calendar_decision,
         )
         self._sync_submitter_counters()
         self.write_status(
-            gateway_ready=self.is_gateway_ready(now_utc=now_utc),
+            gateway_ready=self.is_gateway_ready(now_utc=eff_now),
             equity=None,
             observation=True,
-            now_utc=now_utc,
+            now_utc=eff_now,
+            calendar_decision=calendar_decision,
         )
         return res
 
@@ -11159,25 +11266,27 @@ class IbkrPaperAdapter:
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """Reconcile IBKR orders, unique execId fills (into DuckDB TCA), and coverage."""
-        if self.submitter is None:
+        sub = self.submitter
+        if sub is None:
             return {
                 "reconciled": False,
                 "read_available": False,
                 "reason": "IBKR_SUBMITTER_UNARMED",
             }
-        raw_orders = (
-            open_orders if open_orders is not None else self.submitter.transport.fetch_open_orders()
-        )
-        fetch_all_fn = getattr(self.submitter.transport, "fetch_all_orders", None)
+        # Time and number the read before it starts: a slow read must not pass for a recent one.
+        # Only the native submitter keeps its reads in order; a stand-in has none to keep.
+        eff_now = now_utc or datetime.now(UTC)
+        native = sub if isinstance(sub, IbkrNativePaperSubmitter) else None
+        read_order = {} if native is None else {"read_no": native.begin_reconciliation()}
+        raw_orders = open_orders if open_orders is not None else sub.transport.fetch_open_orders()
+        fetch_all_fn = getattr(sub.transport, "fetch_all_orders", None)
         raw_all_orders = (
             open_orders
             if open_orders is not None
             else (fetch_all_fn() if callable(fetch_all_fn) else None)
         )
-        raw_execs = (
-            executions if executions is not None else self.submitter.transport.fetch_executions()
-        )
-        raw_pos = positions if positions is not None else self.submitter.transport.fetch_positions()
+        raw_execs = executions if executions is not None else sub.transport.fetch_executions()
+        raw_pos = positions if positions is not None else sub.transport.fetch_positions()
         oo_ok, orders_in, oo_err = _normalize_transport_read(raw_orders)
         if raw_all_orders is not None:
             ao_ok, all_orders_in, ao_err = _normalize_transport_read(raw_all_orders)
@@ -11185,42 +11294,59 @@ class IbkrPaperAdapter:
             ao_ok, all_orders_in, ao_err = True, None, None
         ex_ok, execs_in, ex_err = _normalize_transport_read(raw_execs)
         pos_ok, pos_in, pos_err = _normalize_transport_read(raw_pos)
-        if not (oo_ok and ao_ok and ex_ok and pos_ok):
-            fail_reason = oo_err or ao_err or ex_err or pos_err or "IBKR_TRANSPORT_READ_UNAVAILABLE"
-            self.submitter.last_read_fault = fail_reason
-            self.write_status(
-                gateway_ready=self.is_gateway_ready(now_utc=now_utc),
-                equity=None,
-                observation=True,
-                now_utc=now_utc,
+        with self._reconcile_lock:
+            if self.submitter is not sub:
+                return {
+                    "reconciled": False,
+                    "read_available": True,
+                    "reason": "IBKR_SUBMITTER_REPLACED",
+                    "unprotected_shares_count": sub.unprotected_shares_count,
+                }
+            if not (oo_ok and ao_ok and ex_ok and pos_ok):
+                fail_reason = (
+                    oo_err or ao_err or ex_err or pos_err or "IBKR_TRANSPORT_READ_UNAVAILABLE"
+                )
+                if native is None:
+                    sub.last_read_fault = fail_reason
+                if native is None or native.record_read_fault(fail_reason, **read_order):
+                    self.write_status(
+                        gateway_ready=self.is_gateway_ready(now_utc=now_utc),
+                        equity=None,
+                        observation=True,
+                        now_utc=now_utc,
+                    )
+                return {
+                    "reconciled": False,
+                    "read_available": False,
+                    "reason": fail_reason,
+                    "open_orders_available": oo_ok,
+                    "all_orders_available": ao_ok,
+                    "executions_available": ex_ok,
+                    "positions_available": pos_ok,
+                    "unprotected_shares_count": sub.unprotected_shares_count,
+                }
+            calendar_decision = self._calendar_decision(eff_now)
+            summary = sub.reconcile_broker_state(
+                open_orders=orders_in,
+                all_orders=all_orders_in,
+                executions=execs_in,
+                positions=pos_in,
+                record_tca_fn=self.record_broker_fill,
+                now_utc=eff_now,
+                calendar_decision=calendar_decision,
+                **read_order,
             )
-            return {
-                "reconciled": False,
-                "read_available": False,
-                "reason": fail_reason,
-                "open_orders_available": oo_ok,
-                "all_orders_available": ao_ok,
-                "executions_available": ex_ok,
-                "positions_available": pos_ok,
-                "unprotected_shares_count": self.submitter.unprotected_shares_count,
-            }
-        summary = self.submitter.reconcile_broker_state(
-            open_orders=orders_in,
-            all_orders=all_orders_in,
-            executions=execs_in,
-            positions=pos_in,
-            record_tca_fn=self.record_broker_fill,
-            now_utc=now_utc,
-        )
-        self._sync_submitter_counters()
-        self.write_status(
-            gateway_ready=self.is_gateway_ready(now_utc=now_utc),
-            equity=None,
-            observation=True,
-            now_utc=now_utc,
-            count_read_available=True,
-        )
-        return {"reconciled": True, "read_available": True, **summary}
+            self._sync_submitter_counters()
+            if summary.get("reconciled", True):
+                self.write_status(
+                    gateway_ready=self.is_gateway_ready(now_utc=eff_now),
+                    equity=None,
+                    observation=True,
+                    now_utc=eff_now,
+                    count_read_available=True,
+                    calendar_decision=calendar_decision,
+                )
+            return {"reconciled": True, "read_available": True, **summary}
 
     def _sync_submitter_counters(self) -> None:
         if self.submitter is None:
@@ -11327,9 +11453,9 @@ class IbkrPaperAdapter:
             gen_dt = datetime.fromisoformat(raw_ts)
         except ValueError:
             return None
-        if gen_dt.tzinfo is None:
-            return None
         ref_now = now_utc or datetime.now(UTC)
+        if gen_dt.tzinfo is None or ref_now.tzinfo is None:
+            return None
         age_s = (ref_now - gen_dt).total_seconds()
         if age_s < -5.0 or age_s > max_age_secs:
             return None
@@ -11434,6 +11560,7 @@ class IbkrPaperAdapter:
         observation: bool = False,
         now_utc: datetime | None = None,
         count_read_available: bool = False,
+        calendar_decision: _IbkrCalendarDecision | None = None,
     ) -> dict[str, Any]:
         with _status_file_lock(self.status_path):
             return self._write_status_locked(
@@ -11444,6 +11571,7 @@ class IbkrPaperAdapter:
                 observation=observation,
                 now_utc=now_utc,
                 count_read_available=count_read_available,
+                calendar_decision=calendar_decision,
             )
 
     def _write_status_locked(
@@ -11456,6 +11584,7 @@ class IbkrPaperAdapter:
         observation: bool,
         now_utc: datetime | None,
         count_read_available: bool = False,
+        calendar_decision: _IbkrCalendarDecision | None = None,
     ) -> dict[str, Any]:
         prior: dict[str, Any] = {}
         if self.status_path.is_file():
@@ -11473,8 +11602,9 @@ class IbkrPaperAdapter:
             except (OSError, json.JSONDecodeError):
                 prior = {}
         self._sync_submitter_counters()
+        shared = {} if calendar_decision is None else {"calendar_decision": calendar_decision}
         sub_snap = (
-            self.submitter.telemetry_snapshot(now_utc=now_utc)
+            self.submitter.telemetry_snapshot(now_utc=now_utc, **shared)
             if self.submitter is not None
             else None
         )
