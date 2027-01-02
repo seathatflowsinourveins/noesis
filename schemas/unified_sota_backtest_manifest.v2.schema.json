@@ -8308,6 +8308,7 @@
       "additionalProperties": false,
       "required": [
         "markout_horizon_ns",
+        "event_order",
         "order_outcomes",
         "gate1_ineligible_reasons",
         "set_gate1_eligible"
@@ -8322,6 +8323,12 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "event_order": {
+          "enum": [
+            "trade-first",
+            null
           ]
         },
         "order_outcomes": {
@@ -8377,6 +8384,9 @@
           },
           "then": {
             "properties": {
+              "event_order": {
+                "const": "trade-first"
+              },
               "order_outcomes": {
                 "minItems": 1,
                 "items": {

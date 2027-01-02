@@ -421,6 +421,7 @@ def _v2_manifest_pair() -> tuple[dict[str, Any], dict[str, Any]]:
                 "horizon_best_bid": 116.0,
                 "horizon_best_ask": 116.02,
                 "exchange_model": "NoPartialFillExchange",
+                "event_order": "trade-first",
                 "failing_stage": None,
                 "end_of_data": False,
                 "engine_error": False,
@@ -4040,6 +4041,20 @@ def test_todays_real_evidence_shape_yields_no_merit(tmp_path: Path) -> None:
     found = {item["name"]: item["found"] for item in record["inputs"]}
     assert found[merit.RECONCILIATION_FILE] is False and found[merit.LIVE_LEDGER] is False
     assert found[merit.DOSSIER_FILE] is True and found[merit.STAGE4_FILE] is True
+
+
+def test_a_sealed_manifest_pair_from_the_old_event_order_is_refused() -> None:
+    """Before 2026-12-31 a replay could count shares twice. Its manifests state no event order."""
+    dossier, parent = _dossier(), None
+    assert merit._validate_v2_key_a_dossier(dossier) == (True, None)
+    for manifest in (dossier["fit_manifest"], dossier["holdout_manifest"]):
+        for leg in ("LONG", "SHORT"):
+            del manifest["legs"]["primary"][leg]["l1"]["replay_audit"]["event_order"]
+        manifest["parent_manifest_sha256"] = parent
+        parent = prov.compute_unified_manifest_v2_sha256(manifest)
+        manifest["manifest_sha256"] = parent
+    refused = (False, "UNIFIED_V2_MANIFEST_SCHEMA_INVALID")
+    assert merit._validate_v2_key_a_dossier(dossier) == refused
 
 
 def test_demoted_short_leg_counts_only_rows_decided_after_its_demotion(tmp_path: Path) -> None:

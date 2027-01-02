@@ -370,7 +370,11 @@ GATE1_ORDER_EVIDENCE_KEYS: tuple[str, ...] = (
     "horizon_best_bid",
     "horizon_best_ask",
     "exchange_model",
+    "event_order",
 )
+# How a replay feeds events with equal times to hftbacktest. Results stored before 2026-12-31 come
+# from the other order. They state none, so they are never eligible.
+L1_EVENT_ORDER = "trade-first"
 Gate1IneligibleReason = Literal[
     "missing_replay_evidence",
     "entry_outside_tape",
@@ -480,6 +484,9 @@ def _order_gate1_ineligibility(evidence: Any) -> Gate1IneligibleReason | None:
             return "missing_replay_evidence"
     # R6 F1: every order must carry its own direction.
     if evidence.get("side") not in ("BUY", "SELL"):
+        return "missing_replay_evidence"
+    event_order = evidence["event_order"]
+    if not isinstance(event_order, str) or event_order != L1_EVENT_ORDER:
         return "missing_replay_evidence"
     if evidence["exchange_model"] not in HFTBACKTEST_EXCHANGE_MODELS:
         return "unknown_exchange_model"
@@ -611,7 +618,8 @@ def verify_gate1_fixed_horizon_eligibility(
        clock (R7 P1-1) or an endpoint past the pre-wall cutoff (R7 P1-5) is
        `requested_endpoint_mismatch`;
     4. a valid two-sided book at that point (finite `0 < best_bid <= best_ask`); and
-    5. a recorded exchange model in `HFTBACKTEST_EXCHANGE_MODELS` (either model is eligible);
+    5. a recorded exchange model in `HFTBACKTEST_EXCHANGE_MODELS` (either model is eligible) and
+       the current event order (`L1_EVENT_ORDER`, else `missing_replay_evidence`);
     6. (R6) its own `side` (`BUY`/`SELL`) equal to the aggregate's/set's side, the caller's
        `entry_ts_ns` equal to `horizon_start_ts_ns`, a recorded `clock_after_order_submit_ns`
        not past the requested endpoint (else `requested_endpoint_mismatch`: the book could only
@@ -731,6 +739,7 @@ def _single_order_replay_audit(
         "horizon_best_bid": horizon_best_bid,
         "horizon_best_ask": horizon_best_ask,
         "exchange_model": exchange_model,
+        "event_order": L1_EVENT_ORDER,
         "entry_outside_tape": bool(entry_outside_tape),
         "passive_order_submitted": bool(passive_order_submitted),
         "passive_filled": bool(passive_filled),
@@ -853,11 +862,13 @@ def evaluate_hftbacktest_queue_markout(
     _assert_prewall_request(entry_ts_ns, horizon_ns)
     q_ts, bp, bs, ap, as_ = (q_s[col].to_numpy() for col in ("t_ns", "bp", "bs", "ap", "as"))
     t_ts, tp, tq = (t_s[col].to_numpy() for col in ("t_ns", "p", "s"))
+    # One integer type for both. NumPy compares Int64 with UInt64 as floats, in steps of 256 ns.
+    q_ts, t_ts = q_ts.astype(np.int64), t_ts.astype(np.int64)
     nq, nt = q_s.height, t_s.height
     bchg, achg = np.flatnonzero(bp[1:] != bp[:-1]) + 1, np.flatnonzero(ap[1:] != ap[:-1]) + 1
     ev: Any = np.zeros(2 * nq + int(bchg.size) + int(achg.size) + nt, dtype=hft.event_dtype)
     evs, ets, lts, pxs, qts = ev["ev"], ev["exch_ts"], ev["local_ts"], ev["px"], ev["qty"]
-    base, pos, l_q = hft.EXCH_EVENT | hft.LOCAL_EVENT, 0, q_ts + FEED_LATENCY_NS
+    base, pos, l_q = hft.EXCH_EVENT | hft.LOCAL_EVENT, nt, q_ts + FEED_LATENCY_NS
     for eside, pxa, qta, chg in ((hft.BUY_EVENT, bp, bs, bchg), (hft.SELL_EVENT, ap, as_, achg)):
         kind = hft.DEPTH_EVENT | base | eside
         if nc := int(chg.size):
@@ -867,10 +878,13 @@ def evaluate_hftbacktest_queue_markout(
         sq = slice(pos, pos + nq)
         evs[sq], ets[sq], lts[sq], pxs[sq], qts[sq] = kind, q_ts, l_q, pxa, qta
         pos += nq
-    qi = np.clip(np.searchsorted(q_ts, t_ts, side="right") - 1, 0, nq - 1)
+    # At equal times a trade goes before the depth update it caused; the other way round hftbacktest
+    # counts the traded shares twice (its `data/utils/tardis.py`). So trades lead the stable sort,
+    # and the quote before a trade decides its side.
+    qi = np.clip(np.searchsorted(q_ts, t_ts, side="left") - 1, 0, nq - 1)
     t_side = np.where(tp >= 0.5 * (bp[qi] + ap[qi]), hft.BUY_EVENT, hft.SELL_EVENT)
-    evs[pos:], pxs[pos:], qts[pos:] = hft.TRADE_EVENT | base | t_side, tp, tq
-    ets[pos:], lts[pos:] = t_ts, t_ts + FEED_LATENCY_NS
+    evs[:nt], pxs[:nt], qts[:nt] = hft.TRADE_EVENT | base | t_side, tp, tq
+    ets[:nt], lts[:nt] = t_ts, t_ts + FEED_LATENCY_NS
     ev = np.ascontiguousarray(ev[np.argsort(ets, kind="mergesort")])
     t0, t_end = int(ev[0]["local_ts"]), int(ev[-1]["local_ts"])
     qm_label = (
@@ -3143,8 +3157,11 @@ def _l1_frame_sha256(df: pl.DataFrame) -> str:
 
 
 def _l1_replay_input_sha256(symbol: str, entry_ts_ns: int | None, quotes: str, trades: str) -> str:
-    """R11 P1-1: digest binding one replayed order to its symbol, decision and frame contents."""
-    body = json.dumps([symbol, entry_ts_ns, quotes, trades], separators=(",", ":"))
+    """R11 P1-1: digest binding one replayed order to its symbol, decision and frame contents.
+
+    With the event order in it, a result from another order never matches and is replayed.
+    """
+    body = json.dumps([L1_EVENT_ORDER, symbol, entry_ts_ns, quotes, trades], separators=(",", ":"))
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
