@@ -144,7 +144,7 @@ Both WSL audits reject coverage receipts more than 120 seconds old or more than 
 A change lands when the cold reviews of its exact last commit found no P0 and no P1 and every check is green. The session that wrote it sees it through and lands it. The owner merges nothing by hand. GitHub enforces it with the required checks, one of which is the commit status `cold-review`, and refuses to merge while a review thread is open ([ADR-0032](adr/ADR-0032.md#2027-01-01-amendment-the-review-decides-and-the-change-lands-at-once)).
 
 1. Open the pull request against `main` with `gh pr create`. A change that needs the owner's confirmation (last row of the table below) needs `--draft`, because GitHub doesn't merge a draft. Don't use `just pr-ship` for it, which opens every pull request ready.
-2. Start the reviews that the table asks for on the exact last commit. Two reviews run at the same time and don't see each other. A cold reviewer doesn't know your conversation and only reads. Before and after each run, `git status --short` must print nothing and `git rev-parse HEAD` must print that commit, or a clean verdict doesn't count. Findings count all the same. Write the commit next to the verdict yourself, because not every reviewer is told. Get the latest `main` first: with an old one, a change that undoes something newer looks empty. If `git merge-base --is-ancestor origin/main HEAD` then fails, the branch is behind `main`, for example because you took it over. Update it with the first three commands of step 6 before the reviews start, because GitHub doesn't merge a branch that is behind. The review always compares with `origin/main`, also for a branch that stands on another one.
+2. Start the reviews that the table asks for on the exact last commit. Two reviews run at the same time and don't see each other. A cold reviewer doesn't know your conversation and only reads. Before and after an OpenAI or Anthropic run, `git status --short` must print nothing and `git rev-parse HEAD` must print that commit, or a clean verdict doesn't count. Findings count all the same. Write the commit next to the verdict yourself, because not every reviewer is told. Get the latest `main` first: with an old one, a change that undoes something newer looks empty. If `git merge-base --is-ancestor origin/main HEAD` then fails, the branch is behind `main`, for example because you took it over. Update it with the first three commands of step 6 before the reviews start, because GitHub doesn't merge a branch that is behind. The review always compares with `origin/main`, also for a branch that stands on another one.
 
     ```bash
     git fetch origin main
@@ -152,13 +152,15 @@ A change lands when the cold reviews of its exact last commit found no P0 and no
     just review-codex-diff    # OpenAI
     just review-claude        # Anthropic
 
-    # Google: these commands belong together
-    just _review-guard origin/main <commit> && mkdir -p artifacts &&
+    # Google: these commands belong together, run them from the top folder of your checkout
+    git worktree add --detach ../review-<commit> origin/main && (cd ../review-<commit> &&
+      just _review-guard origin/main <commit> && mkdir -p artifacts &&
       { git show "$(git merge-base origin/main <commit>):REVIEW.md" && git diff --no-ext-diff --no-textconv origin/main...<commit>; } > artifacts/<commit>.txt &&
-      just review-agy "Review commit <commit>. artifacts/<commit>.txt holds the rules of main, then the change. Only read files in this folder and run no command. End with the numbers of P0 and P1."
+      just review-agy "Review commit <commit>. artifacts/<commit>.txt holds the rules of main, then the change. The other files in this folder are those of main, without the change. Only read files in this folder and run no command. End with the numbers of P0 and P1.")
+    git worktree remove ../review-<commit>
     ```
 
-    The first two recipes look for credentials themselves. Claude gets the rules of `main` with the change. Codex reads `REVIEW.md` in the folder, so if the change edits that file, its verdict counts only if it also holds under the rules of `main`. Git ignores `artifacts/`. A refused command ends the Google review without an answer. An answer without a verdict is no review, also when the command reports success.
+    The first two recipes look for credentials themselves. Claude gets the rules of `main` with the change. Codex reads `REVIEW.md` in the folder, so if the change edits that file, its verdict counts only if it also holds under the rules of `main`. The Google commands make a checkout of `origin/main` for the review, so that `_review-guard`, the rules of Gitleaks, `review-agy` and the rules that Gemini loads come from `main` and not from the change. Run them only once at a time for a commit, because a second run deletes the folder of the first. Git ignores `artifacts/`. A refused command ends the Google review without an answer. An answer without a verdict is no review, also when the command reports success.
 
     | Change | Cold reviews | It lands after |
     |---|---|---|

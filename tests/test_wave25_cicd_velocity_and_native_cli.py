@@ -427,23 +427,27 @@ def test_google_review_reads_the_named_commit_after_the_check(
     assert "just review-agy " in commands
     tools, started = repo / ".git/tools", repo / ".git/started"
     tools.mkdir()
-    (tools / "agy").write_text(f"#!/bin/sh\n: > '{started}'\n")
+    (tools / "agy").write_text(
+        f"#!/bin/sh\n{{ printf '%s\\n' \"$@\"; cat artifacts/*.txt; }} > '{started}'\n"
+    )
     (tools / "agy").chmod(0o755)
     (repo / path).parent.mkdir(exist_ok=True)
     (repo / path).write_text(text)
-    _git(repo, "add", "-f", path)
+    (repo / ".git/info/exclude").write_text("artifacts/\n")
+    # The change also breaks its own guard, and the commands start in its checkout.
+    (repo / "justfile").write_text("_review-guard *args:\n\nreview-agy *args:\n    agy {{args}}\n")
+    _git(repo, "add", "-f", path, "justfile")
     _git(repo, "commit", "-qm", "change")
     commit = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "checkout", "-q", "--detach", "HEAD^")  # HEAD can move while the check runs.
     argv = [_executable("bash"), "-c", commands.replace("<commit>", commit)]
     env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(tools)}
     run = subprocess.run(argv, cwd=repo, env=env, capture_output=True, text=True, timeout=60)
     assert started.exists() == starts, run.stderr
-    brief = repo / f"artifacts/{commit}.txt"
-    assert brief.exists() == starts
+    assert not (repo.parent / f"review-{commit}").exists()
     if starts:
-        assert brief.read_text().startswith("Review contract fixture\n")
-        assert "+fixture only" in brief.read_text()
+        prompt, brief = started.read_text().split("Review contract fixture\n")
+        assert f"Review commit {commit}. artifacts/{commit}.txt holds the rules" in prompt
+        assert "+fixture only" in brief
 
 
 def test_review_corpus_and_immutable_defaults() -> None:
