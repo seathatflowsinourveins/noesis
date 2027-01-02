@@ -772,7 +772,7 @@
         {
           "name": "pandas-market-calendars",
           "package": "pandas-market-calendars",
-          "pinned_version": "5.7.2",
+          "pinned_version": "5.7.3",
           "upstream_repo_url": "https://github.com/rsheftel/pandas_market_calendars",
           "upstream_map_layer": "L1",
           "parity_source": "uv_lock",
@@ -869,7 +869,7 @@
         {
           "name": "skfolio",
           "package": "skfolio",
-          "pinned_version": "1.18.0",
+          "pinned_version": "1.18.5",
           "upstream_repo_url": "https://github.com/skfolio/skfolio",
           "upstream_map_layer": "L5",
           "parity_source": "uv_lock",
@@ -1228,7 +1228,7 @@
         {
           "name": "zensical",
           "package": "zensical",
-          "pinned_version": "0.1.7",
+          "pinned_version": "0.1.8",
           "peer_wave26_version": "0.1.5",
           "upstream_repo_url": "https://github.com/zensical/zensical",
           "upstream_map_layer": "L6",
