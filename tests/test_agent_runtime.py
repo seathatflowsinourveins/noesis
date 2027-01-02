@@ -498,7 +498,7 @@ def _validate_orca_yaml_doc(doc: object) -> list[str]:
 
 
 def test_landing_table_asks_for_reviews_and_keeps_live_changes_with_the_owner() -> None:
-    """ADR-0032: who reviews what, and what needs the owner. This file also runs for docs alone."""
+    """ADR-0032: who reviews what, and what needs the owner."""
     runbook = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
     section = runbook.split("### Landing a change\n", 1)[1].split("\n### ", 1)[0]
     table = [line.strip(" |").split(" | ") for line in section.splitlines() if "|" in line[:5]]

@@ -69,6 +69,9 @@
       "Filesystem Vulnerability Scan (Trivy)",
       "Workflow Security Audit (zizmor)"
     ],
+    "required_commit_statuses": [
+      "cold-review"
+    ],
     "dot_github_org_seal_lock": {
       "org_repo": "native-agent-stack/.github",
       "current_head_sha": "868a03f",

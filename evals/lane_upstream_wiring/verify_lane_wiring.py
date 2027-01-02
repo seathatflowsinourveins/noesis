@@ -630,6 +630,11 @@ def validate_contract_dict(raw: Mapping[str, Any]) -> dict[str, LaneContract]:
         raise ContractValidationError(
             f"global_clean_merge_gate_rules missing required CI checks: {sorted(missing_checks)}"
         )
+    # No CI job: the landing session posts this status after its cold reviews.
+    if gate_rules.get("required_commit_statuses") != ["cold-review"]:
+        raise ContractValidationError(
+            "global_clean_merge_gate_rules.required_commit_statuses must be ['cold-review']"
+        )
 
     seal_lock = gate_rules.get("dot_github_org_seal_lock")
     if not isinstance(seal_lock, Mapping) or seal_lock.get("write_locked") is not True:

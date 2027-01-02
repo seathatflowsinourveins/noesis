@@ -746,6 +746,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             ("pull_request", b"M\x00.gemini/foo.md\x00", 0, "false"),
             ("pull_request", b"M\x00GEMINI.md\x00", 0, "false"),
             ("pull_request", b"M\x00AGENTS.md\x00", 0, "false"),
+            ("pull_request", b"M\x00docs/AGENT_HARNESS_RUNBOOK.md\x00", 0, "false"),
             ("pull_request", b"M\x00docs/diagram.png\x00", 0, "false"),
             ("pull_request", b"M\x00.claude/skills/vcp-screener/SKILL.md\x00", 0, "false"),
             ("pull_request", b"", 0, "false"),
