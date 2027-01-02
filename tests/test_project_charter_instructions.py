@@ -111,7 +111,8 @@ _REQUIRED_CHARTER_AFFIRMATIVE_CLAUSES: tuple[tuple[str, re.Pattern[str]], ...] =
         re.compile(
             r"(?m)^- Involve the owner ONLY for:\n"
             r"  1\. Private login or 2FA,\n"
-            r"  2\. Live-capital limits or broker orders,\n"
+            r"  2\. Live switches, live-capital limits or broker orders, "
+            r"and any change on the trading host,\n"
             r"  3\. Card liability,\n"
             r"  4\. Destructive host or trading restarts,\n"
             r"  5\. Consent for an attended physical window\.$"
@@ -145,8 +146,10 @@ _REQUIRED_CHARTER_AFFIRMATIVE_CLAUSES: tuple[tuple[str, re.Pattern[str]], ...] =
         ),
     ),
     (
-        "serial_pr_slot",
-        re.compile(r"(?m)^- Hold a change only on a real functional failure; .*serial PR slot\.$"),
+        "landing_steps",
+        re.compile(
+            r'(?m)^- Land changes as "Landing a change" in `docs/AGENT_HARNESS_RUNBOOK\.md` says\.$'
+        ),
     ),
     (
         "native_auth_runtimes",
