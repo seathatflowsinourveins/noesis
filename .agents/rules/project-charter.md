@@ -25,7 +25,7 @@ Antigravity-only non-authoritative companion to root `AGENTS.md`. Root `AGENTS.m
   - Protect secrets and account or email identifiers,
   - Run `gitleaks`,
   - Test both passing and rejecting behavior.
-- Preserve immutable `src/tier0_sota/risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `docs/adr/ADR-0002.md` (`02f0a66adebb1edd42d5eca42da8df6e5f76be068778e888159d3d620e1130c2`), source entitlements, the FIT/holdout boundary (fit, tuning, and discovery `<= 2026-10-01` inclusive; `2026-10-02` through `2026-10-15` sealed and unread, including discovery and enumeration), the USD 25 floor in each credit pool, and zero card liability.
+- Preserve immutable `src/tier0_sota/risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `docs/adr/ADR-0002.md` (`5331327d75aaa92763f0a947fb4c7010c19c3251d3d235b24dbc22e328572a9a`), source entitlements, the FIT/holdout boundary (fit, tuning, and discovery `<= 2026-10-01` inclusive; `2026-10-02` through `2026-10-15` sealed and unread, including discovery and enumeration), the USD 25 floor in each credit pool, and zero card liability.
 - Respect installed trading exclusions and the owner's declared attended or maintenance exclusion windows.
 - Hold a change only on a real functional failure; reuse valid evidence, resolve routine timing exceptions within owner authority, and land qualified source through the existing serial PR slot.
 
@@ -73,7 +73,7 @@ Verify supported versions before adoption or upgrade and record whether each cap
 | Research & Display | TradingView | Pine v6 + `TvAlertV1` bridge (zero CDP `:9223`) | `exercised` | `pine/pure_upstream/*.pine`, `src/tier0_sota/tv/bridge.py` |
 | Analysis | DoubleML | `doubleml 0.11.5` | `exercised` | `uv.lock`, `src/tier0_sota/research.py` |
 | Analysis | MAPIE | `mapie 1.6.0` | `exercised` | `uv.lock`, `src/tier0_sota/research.py` |
-| Analysis | skfolio | `skfolio 1.18.0` | `exercised` | `uv.lock`, `src/tier0_sota/research.py` |
+| Analysis | skfolio | `skfolio 1.18.5` | `exercised` | `uv.lock`, `src/tier0_sota/research.py` |
 | Analysis | SHAP | `shap 0.54.1` | `exercised` | `uv.lock`, `src/tier0_sota/discovery.py` |
 | Analysis | River | `river 0.27.0` | `exercised` | `uv.lock`, `src/tier0_sota/discovery.py` |
 | Analysis | ml4t | `ml4t-diagnostic 0.2.1`, `ml4t-engineer 0.2.2` | `exercised` | `uv.lock`, `src/tier0_sota/` |
