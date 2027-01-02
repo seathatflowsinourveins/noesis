@@ -44,6 +44,8 @@ REQUIRED_CHECKS = frozenset(
     }
 )
 GITHUB_ACTIONS_APP_ID = 15368
+# Required by a ruleset of its own. No CI job: the landing session posts it after the cold reviews.
+REVIEW_STATUS = "cold-review"
 CI_SHARDS = range(1, 11)
 LOCK_PROOF_EVENTS = """contains(fromJSON('["pull_request","merge_group"]'), github.event_name)"""
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
@@ -118,6 +120,29 @@ def test_ruleset_snapshot_states_the_landing_decision() -> None:
     }
 
 
+def test_cold_review_ruleset_asks_for_the_review_without_a_bypass() -> None:
+    main = json.loads(RULESET_SNAPSHOT.read_text(encoding="utf-8"))
+    review = json.loads(RULESET_SNAPSHOT.with_name("cold-review.json").read_text(encoding="utf-8"))
+    assert review == {
+        "name": REVIEW_STATUS,
+        "target": "branch",
+        "enforcement": "active",
+        "bypass_actors": [],
+        "conditions": {"ref_name": {"exclude": [], "include": ["refs/heads/main"]}},
+        "rules": [
+            {
+                "type": "required_status_checks",
+                "parameters": {
+                    "do_not_enforce_on_create": False,
+                    "required_status_checks": [{"context": REVIEW_STATUS}],
+                    "strict_required_status_checks_policy": True,
+                },
+            }
+        ],
+    }
+    assert review["conditions"] == main["conditions"]
+
+
 def _needed_job_ids(jobs: dict[str, Any], root_job_id: str) -> set[str]:
     seen: set[str] = set()
     stack = [root_job_id]
@@ -139,6 +164,10 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
     for file_name, doc in workflows.items():
         for job_id, job in doc["jobs"].items():
             producers.setdefault(str(job.get("name", job_id)), []).append((file_name, job_id))
+            # Such a job would count as the review, and a computed name could be anything.
+            names = {str(name).strip().lower() for name in (job_id, job.get("name"))}
+            assert REVIEW_STATUS not in names, (file_name, job_id)
+            assert "${{" not in str(job.get("name")), (file_name, job_id)
     step_conditions: dict[tuple[str, str, str], Any] = {}
     for context in sorted(REQUIRED_CHECKS):
         assert len(producers.get(context, [])) == 1, (context, producers.get(context))
