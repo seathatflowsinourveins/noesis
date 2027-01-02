@@ -1138,6 +1138,7 @@
     ".github/CODEOWNERS",
     ".github/dependabot.yml",
     ".github/pull_request_template.md",
+    ".github/rulesets/cold-review.json",
     ".github/rulesets/protect-main.json",
     ".github/trivy-license-fs.yaml",
     ".github/trivy-license-rootfs.yaml",
