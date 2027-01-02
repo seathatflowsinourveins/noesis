@@ -154,7 +154,6 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         ".github/workflows/docs.yml",
         ".github/workflows/release.yml",
         ".github/workflows/compounding-sota-audit.yml",
-        ".github/workflows/dependabot-auto-merge.yml",
         ".github/workflows/dependency-review.yml",
         ".github/workflows/pr-auto-update.yml",
         ".github/dependabot.yml",

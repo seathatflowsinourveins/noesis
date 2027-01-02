@@ -497,6 +497,33 @@ def _validate_orca_yaml_doc(doc: object) -> list[str]:
     return errors
 
 
+def test_landing_table_asks_for_reviews_and_keeps_live_changes_with_the_owner() -> None:
+    """ADR-0032: who reviews what, and what needs the owner."""
+    runbook = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
+    section = runbook.split("### Landing a change\n", 1)[1].split("\n### ", 1)[0]
+    table = [line.strip(" |").split(" | ") for line in section.splitlines() if "|" in line[:5]]
+    ordinary, money, rules, live = table[2:]
+    two_families = "One run each of two families that did not write it"
+    assert ordinary == [
+        "Ordinary",
+        "One run of a model family that did not write the change",
+        "A clean review",
+    ]
+    assert money[1:] == rules[1:] == [two_families, "Two clean reviews"]
+    assert live[1:] == [
+        two_families,
+        "Two clean reviews and the owner's direct confirmation outside GitHub",
+    ]
+    for row, kinds in (
+        (money, ("live and paper trading", "exits", "sizing", "the backtest", "workflows")),
+        (rules, ("Rules and prompts for agents", "this section", "`policy/`", "releases")),
+        (rules, ("weakens or removes a check or adds an exception",)),
+        (live, ("Live switches", "larger or more live orders", "trading host", "would set off")),
+    ):
+        assert [kind for kind in kinds if kind not in row[0]] == []
+    assert "If more than one row fits, the lowest one counts." in section
+
+
 def test_orca_recorded_version_strings_agree() -> None:
     """ADR-0033 Step 5: Orca CLI version recorded across all 5 repository files must agree."""
     orca_yaml = (REPO_ROOT / "orca.yaml").read_text(encoding="utf-8")

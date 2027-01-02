@@ -409,6 +409,47 @@ def test_multi_reviewer_recipes_refuse_credentials(repo: Path, recipe: str) -> N
     assert refusal() == "Gitleaks"
 
 
+@POSIX
+@pytest.mark.parametrize(
+    ("path", "text", "starts"),
+    [
+        ("plain.txt", "fixture only\n", True),
+        ("plain.txt", "blocked-payload\n", False),
+        ("deploy/auth.json", "fixture only\n", False),
+    ],
+)
+def test_google_review_reads_the_named_commit_after_the_check(
+    repo: Path, path: str, text: str, starts: bool
+) -> None:
+    # `review-agy` checks nothing itself, so the runbook's commands have to stop before it.
+    runbook = (ROOT / "docs/AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
+    commands = runbook.split("    # Google: ", 1)[1].split("```", 1)[0].split("\n", 1)[1]
+    assert "just review-agy " in commands
+    tools, started = repo / ".git/tools", repo / ".git/started"
+    tools.mkdir()
+    (tools / "agy").write_text(
+        f"#!/bin/sh\n{{ printf '%s\\n' \"$@\"; cat artifacts/*.txt; }} > '{started}'\n"
+    )
+    (tools / "agy").chmod(0o755)
+    (repo / path).parent.mkdir(exist_ok=True)
+    (repo / path).write_text(text)
+    (repo / ".git/info/exclude").write_text("artifacts/\n")
+    # The change also breaks its own guard, and the commands start in its checkout.
+    (repo / "justfile").write_text("_review-guard *args:\n\nreview-agy *args:\n    agy {{args}}\n")
+    _git(repo, "add", "-f", path, "justfile")
+    _git(repo, "commit", "-qm", "change")
+    commit = _git(repo, "rev-parse", "HEAD")
+    argv = [_executable("bash"), "-c", commands.replace("<commit>", commit)]
+    env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(tools)}
+    run = subprocess.run(argv, cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+    assert started.exists() == starts, run.stderr
+    assert not (repo.parent / f"review-{commit}").exists()
+    if starts:
+        prompt, brief = started.read_text().split("Review contract fixture\n")
+        assert f"Review commit {commit}. artifacts/{commit}.txt holds the rules" in prompt
+        assert "+fixture only" in brief
+
+
 def test_review_corpus_and_immutable_defaults() -> None:
     section = (
         (ROOT / "REVIEW.md")

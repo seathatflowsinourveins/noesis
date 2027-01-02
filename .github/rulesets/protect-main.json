@@ -57,6 +57,9 @@
           {
             "context": "Workflow Security Audit (zizmor)",
             "integration_id": 15368
+          },
+          {
+            "context": "cold-review"
           }
         ],
         "strict_required_status_checks_policy": true

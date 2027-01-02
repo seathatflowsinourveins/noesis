@@ -13,7 +13,7 @@ Antigravity-only non-authoritative companion to root `AGENTS.md`. Root `AGENTS.m
 - Verify current upstream documentation, project pins (`pyproject.toml`, `uv.lock`, `mise.toml`, `upstream-map.toml`), and behavior through the normal entry point; take the next qualified action and report measured results.
 - Involve the owner ONLY for:
   1. Private login or 2FA,
-  2. Live-capital limits or broker orders,
+  2. Live switches, live-capital limits or broker orders, and any change on the trading host,
   3. Card liability,
   4. Destructive host or trading restarts,
   5. Consent for an attended physical window.
@@ -27,7 +27,7 @@ Antigravity-only non-authoritative companion to root `AGENTS.md`. Root `AGENTS.m
   - Test both passing and rejecting behavior.
 - Preserve immutable `src/tier0_sota/risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `docs/adr/ADR-0002.md` (`5331327d75aaa92763f0a947fb4c7010c19c3251d3d235b24dbc22e328572a9a`), source entitlements, the FIT/holdout boundary (fit, tuning, and discovery `<= 2026-10-01` inclusive; `2026-10-02` through `2026-10-15` sealed and unread, including discovery and enumeration), the USD 25 floor in each credit pool, and zero card liability.
 - Respect installed trading exclusions and the owner's declared attended or maintenance exclusion windows.
-- Hold a change only on a real functional failure; reuse valid evidence, resolve routine timing exceptions within owner authority, and land qualified source through the existing serial PR slot.
+- Land changes as "Landing a change" in `docs/AGENT_HARNESS_RUNBOOK.md` says.
 
 ## 3. Native vs. Banked-API Authentication Split
 

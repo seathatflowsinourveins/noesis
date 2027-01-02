@@ -20,7 +20,7 @@ Pure-stdlib declarative governance contract (`lane_upstream_contract.json`) and 
 
 ## 3. Clean Merge Gate Rules
 
-Every PR across all lanes must satisfy:
+These are the minimum for every PR across all lanes. [Landing a change](../../docs/AGENT_HARNESS_RUNBOOK.md#landing-a-change) says which changes need two reviews or the owner's confirmation, and adds the required status `cold-review`:
 1. Opposite-family adversarial code review (`google` <-> `openai` <-> `anthropic`) with **`0` P0** and **`0` P1** findings.
 2. Zero `--admin` merge bypass (`gh pr merge --squash --delete-branch` only) and zero `--no-verify` commit bypass.
 3. Zero legacy model downgrades (`gemini-2.*`, `gpt-6.[0-2]*`, `claude-4*`, etc.), banned wrappers (`OMC`, `OMX`, `OMO`, `OpenClaw`, `BMAD-METHOD`), or excluded packages.

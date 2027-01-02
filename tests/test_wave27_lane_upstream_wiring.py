@@ -71,6 +71,12 @@ def test_structured_cooldown_holds_and_org_seal_rules(tmp_path: Path) -> None:
     assert rules["forbid_admin_bypass"] is True
     assert rules["forbid_no_verify"] is True
     assert rules["require_squash_delete_branch"] is True
+    # The CI jobs and the commit status together are exactly what GitHub requires.
+    ruleset = json.loads((REPO_ROOT / ".github/rulesets/protect-main.json").read_text("utf-8"))
+    (required,) = [r for r in ruleset["rules"] if r["type"] == "required_status_checks"]
+    assert sorted(c["context"] for c in required["parameters"]["required_status_checks"]) == sorted(
+        rules["required_github_checks"] + rules["required_commit_statuses"]
+    )
     assert rules["dot_github_org_seal_lock"]["write_locked"] is True
     assert rules["dot_github_org_seal_lock"]["seal_reference"] == "msg_b5659d23366f"
     assert "weekly_cap_model" not in rules["targeted_selective_claude"]
@@ -414,6 +420,12 @@ def test_negative_control_rejects_floor_neutering_and_schema_hardening_bypasses(
     bool_p0["global_clean_merge_gate_rules"]["max_p0_findings"] = False
     with pytest.raises(ContractValidationError, match="exact integer 0"):
         validate_contract_dict(bool_p0)
+
+    # The cold review stays required, although it is a commit status and no CI job.
+    no_review = copy.deepcopy(raw)
+    del no_review["global_clean_merge_gate_rules"]["required_commit_statuses"]
+    with pytest.raises(ContractValidationError, match="required_commit_statuses"):
+        validate_contract_dict(no_review)
 
     # Claiming an upstream layer without matching repos fails.
     empty_layer = copy.deepcopy(raw)
