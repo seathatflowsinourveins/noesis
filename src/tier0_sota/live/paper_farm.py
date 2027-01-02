@@ -6240,22 +6240,16 @@ def build_opportunity_from_mover_row(
         or _DEC_ZERO
     )
 
-    n_ign = _first_optional_int(
-        row,
-        "n_ignition_events",
-        "early_extreme_volume_events",
-        "playback_event_count",
-        "ignition_events",
-    )
+    # As in the ranking: a total also counts the reversals, so it only stands in for a missing
+    # number of spikes, and no number of spikes is above it.
+    spike_keys = ("n_ignition_events", "early_extreme_volume_events", "ignition_events")
+    n_ign = _first_optional_int(row, *spike_keys)
     if n_ign is None:
-        n_ign = _first_optional_int(
-            hist_ctx,
-            "n_ignition_events",
-            "early_extreme_volume_events",
-            "playback_event_count",
-            "ignition_events",
-        )
-    n_ign_val = max(0, n_ign or 0)
+        n_ign = _first_optional_int(hist_ctx, *spike_keys)
+    total = _first_optional_int(row, "playback_event_count")
+    if total is None:
+        total = _first_optional_int(hist_ctx, "playback_event_count")
+    n_ign_val = max(0, min((n for n in (n_ign, total) if n is not None), default=0))
 
     n_rec = _first_optional_int(row, "n_reconcile_events", "climax_reverse_events")
     if n_rec is None:
